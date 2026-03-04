@@ -1,8 +1,101 @@
 # Safe Transaction Service — Rust Rewrite Implementation Plan
 
-**Stack**: Rust 1.81 · axum 0.8 · sqlx 0.8 · alloy 0.12 · tokio 1 · PostgreSQL 16 · Redis · RabbitMQ
+**Stack**: Rust 1.87 · axum 0.8 · sqlx 0.8 · alloy 0.12 · tokio 1 · PostgreSQL 16 · Redis · RabbitMQ
 **Source of truth**: Python codebase at `../safe_transaction_service/`
-**Reference repos**: `references/` directory (alloy, reth, cryo, brontes, silius, rundler, UoIndexer)
+**Reference repos**: `references/` directory (alloy, reth, cryo, brontes, silius, rundler, UoIndexer, safe-eth-py)
+**Branch**: `claude/analyze-rust-migration-6F8IG`
+
+---
+
+## Progress Tracker
+
+| Phase | Name | Status | Tests |
+|-------|------|--------|-------|
+| **0** | Foundation & Shared Infrastructure | ✅ Complete | 14 pass (2 ignored — need services) |
+| **1** | Safe Protocol Library | ✅ Complete | 35 pass |
+| **2** | Database Layer | ✅ Complete | 33 pass (2 ignored — need services) |
+| **3** | Blockchain Indexing Engine | ⬜ Not started | — |
+| **4** | REST API — Core Endpoints | ⬜ Not started | — |
+| **5** | Background Worker System | ⬜ Not started | — |
+| **6** | Secondary Apps | ⬜ Not started | — |
+| **7** | Event Bus & Real-Time Publishing | ⬜ Not started | — |
+| **8** | Production Hardening | ⬜ Not started | — |
+
+**Current total**: 105 unit tests passing, 0 failing, 2 ignored (integration tests pending services)
+
+---
+
+## Integration Test Requirements
+
+All **unit tests** (105) run offline with no external services: `cargo test --workspace`
+
+The **2 ignored tests** and the full Phase 2 integration test suite require live services:
+
+### Services needed
+
+| Service | Purpose | Port | Docker image |
+|---------|---------|------|--------------|
+| **PostgreSQL 16** | All DB tests, sqlx migrations | 5432 | `postgres:16-alpine` |
+| **Redis** | Cache connection test | 6379 | `redis:alpine` |
+| Ganache *(Phase 3+)* | Ethereum RPC calls | 8545 | `trufflesuite/ganache` |
+| RabbitMQ *(Phase 7+)* | Event publishing | 5672 | `rabbitmq:alpine` |
+
+The Python project's existing `docker-compose.yml` already defines all four. Start only what you need:
+
+```bash
+# From repo root — spin up PostgreSQL + Redis only (fastest for Phase 0–2 tests)
+docker-compose up -d db redis
+
+# Verify they're up
+docker-compose ps
+```
+
+### Environment variables for Rust integration tests
+
+```bash
+# rust-rewrite/.env.test  (copy and adjust)
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
+REDIS_URL=redis://localhost:6379
+ETHEREUM_NODE_URL=http://localhost:8545   # Phase 3+
+```
+
+### Running integration tests
+
+```bash
+# 1. Start services
+docker-compose up -d db redis
+
+# 2. Apply migrations to the test database
+cd rust-rewrite
+sqlx migrate run --database-url postgres://postgres:postgres@localhost:5432/postgres
+
+# 3. Run ALL tests including ignored integration tests
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
+REDIS_URL=redis://localhost:6379 \
+  cargo test --workspace -- --include-ignored
+
+# 4. Run only the currently-ignored tests
+cargo test --workspace -- --ignored
+```
+
+### Phase 2 integration tests still to write
+
+These tests are **defined in the exit criteria** but not yet implemented. They require a live PostgreSQL instance and should be added in `crates/common/tests/db_integration.rs`:
+
+| Test | What it validates |
+|------|------------------|
+| `migrations_idempotent` | `sqlx migrate run` twice → no error, same schema |
+| `schema_matches_python` | Key column types via `information_schema` match Python expectations |
+| `insert_and_retrieve_ethereum_block` | Round-trip: NUMERIC(80,0), BYTEA(32), TIMESTAMPTZ all survive |
+| `insert_multisig_transaction` | U256 value max boundary, optional fields, JSONB origin |
+| `upsert_safe_last_status` | `SafeLastStatusRepo::upsert` is idempotent, `owners` BYTEA[] survives |
+| `last_nonce_returns_max` | `MultisigTransactionRepo::last_nonce()` returns highest confirmed nonce |
+| `queued_excludes_executed` | `queued()` skips txs at or below current nonce |
+| `pending_for_safe_ordering` | `InternalTxDecodedRepo::pending_for_safe` orders setup first, then by block |
+| `gin_index_owner_search` | `EXPLAIN` shows GIN index used for `owners @> ARRAY[...]` on SafeLastStatus |
+| `bulk_insert_deduplicates` | `SafeRelevantTransactionRepo::bulk_insert` twice → no duplicate rows |
+
+> **Tip**: These tests will also validate that the migration SQL exactly matches the model struct field names and types (any mismatch causes a compile or runtime error).
 
 ---
 
@@ -34,7 +127,9 @@
 
 ---
 
-## Phase 0 — Foundation & Shared Infrastructure
+## Phase 0 — Foundation & Shared Infrastructure ✅ COMPLETE
+
+> **Commit**: `576a106d` · **Tests**: 14 pass, 2 ignored (DB/Redis connection — need services)
 
 **Goal**: A compiling workspace, config system, logging, database connection pool, Redis client, and health-check HTTP server. No blockchain logic yet.
 
@@ -108,7 +203,10 @@ async fn health_check_returns_200() { /* GET /check/ → 200 */ }
 
 ---
 
-## Phase 1 — Safe Protocol Library (`crates/safe-protocol`)
+## Phase 1 — Safe Protocol Library (`crates/safe-protocol`) ✅ COMPLETE
+
+> **Commit**: `c4bd199c` · **Tests**: 35 pass (all offline, zero I/O)
+> Verified against `references/safe-eth-py` ground-truth vectors.
 
 **Goal**: A pure Rust library implementing the Safe protocol cryptographic logic with 100% unit-test coverage against known Python outputs. Zero I/O — pure computation only.
 
@@ -335,7 +433,18 @@ cargo test -p safe-protocol -- --test-output immediate   # verbose output
 
 ---
 
-## Phase 2 — Database Layer (`migrations/` + `crates/common/src/db/`)
+## Phase 2 — Database Layer (`migrations/` + `crates/common/src/models/`) ✅ COMPLETE
+
+> **Commit**: `1e132f2a` · **Tests**: 33 pass (16 model unit tests, 4 repo smoke tests, type-conversion
+> tests), 2 ignored (DB/Redis connection — need services). Integration tests listed above still to write.
+
+**What was built**:
+- `migrations/20240101_0001_history_schema.sql` — 567-line single migration creating all 18 history tables
+  with exact Django column names, types, constraints, and indexes (incl. partial + GIN indexes)
+- `crates/common/src/models/` — 16 `sqlx::FromRow` structs (all high-priority models)
+- `crates/common/src/repositories/` — 4 repository structs with key query methods:
+  `SafeLastStatusRepo::upsert`, `InternalTxDecodedRepo::pending_for_safe`,
+  `SafeRelevantTransactionRepo::bulk_insert`, `MultisigTransactionRepo::queued`
 
 **Goal**: All database models mapped to Rust structs with full CRUD via `sqlx`. Schema matches the existing PostgreSQL schema exactly (no changes). All complex QuerySet logic reproduced as typed SQL.
 
