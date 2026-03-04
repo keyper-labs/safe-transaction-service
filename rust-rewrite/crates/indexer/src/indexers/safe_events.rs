@@ -178,6 +178,8 @@ mod tests {
 
     #[test]
     fn event_to_function_name_exec_success() {
+        // ExecutionSuccess does NOT produce an InternalTxDecoded row — must be None.
+        // Only SafeMultiSigTransaction maps to "execTransaction".
         use crate::indexers::events::ExecutionSuccess;
         use alloy_sol_types::SolEvent;
 
@@ -189,7 +191,7 @@ mod tests {
                 .collect::<String>()
         );
         let name = SafeEventsIndexer::event_to_function_name(&t0);
-        assert_eq!(name, Some("execTransaction"));
+        assert_eq!(name, None);
     }
 
     #[test]

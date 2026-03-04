@@ -82,15 +82,21 @@ impl BlockRangeConfig {
         let raw_to = from.saturating_add(self.block_process_limit).saturating_sub(1);
         let to = raw_to.min(safe_head);
 
-        // When we are close to the head, rewind slightly to re-index the
-        // last few blocks in case of short reorgs.
-        let to = if self.blocks_to_reindex_again > 0 && to >= safe_head {
-            to.saturating_sub(self.blocks_to_reindex_again)
+        // When we are close to the head, rewind `from` to re-scan previously
+        // indexed blocks and catch events missed due to short reorgs.
+        //
+        // Mirrors Python: `from_block = max(from_block - blocks_to_reindex, 0)`
+        // where `blocks_to_reindex = min(limit - window_size, blocks_to_reindex_again)`.
+        let from = if self.blocks_to_reindex_again > 0 && to >= safe_head {
+            let window_size = to.saturating_sub(from) + 1;
+            let unused = self.block_process_limit.saturating_sub(window_size);
+            let reindex = unused.min(self.blocks_to_reindex_again);
+            from.saturating_sub(reindex)
         } else {
-            to
+            from
         };
 
-        // Guard: rewind must not push `to` before `from`
+        // Guard: should not happen given the logic above, but be defensive.
         if to < from {
             return None;
         }
@@ -235,5 +241,39 @@ mod tests {
         };
         // current = 100, safe_head = 80, last scanned = 80 → None
         assert!(cfg.next_range(80, 100).is_none());
+    }
+
+    #[test]
+    fn test_next_range_rewinds_from_block_when_at_head() {
+        // Mirrors Python's `from_block = max(from_block - blocks_to_reindex, 0)`.
+        // limit=100, at head → partial window of 41 blocks → unused=59.
+        // blocks_to_reindex_again=10, so from is backed up by min(59, 10) = 10.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100,
+            confirmations: 0,
+            blocks_to_reindex_again: 10,
+            ..Default::default()
+        };
+        // last=949, current=990 → raw from=950, raw to=1049, capped to=990 (safe_head)
+        // window_size = 990-950+1 = 41, unused = 100-41 = 59
+        // reindex = min(59, 10) = 10 → new from = 950-10 = 940
+        let (from, to) = cfg.next_range(949, 990).unwrap();
+        assert_eq!(from, 940);
+        assert_eq!(to, 990);
+    }
+
+    #[test]
+    fn test_next_range_no_rewind_when_not_at_head() {
+        // blocks_to_reindex_again is set but we are NOT at the head → no rewind.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100,
+            confirmations: 0,
+            blocks_to_reindex_again: 10,
+            ..Default::default()
+        };
+        // last=0, current=2000 → from=1, to=100 (full window, not at safe_head=2000)
+        let (from, to) = cfg.next_range(0, 2000).unwrap();
+        assert_eq!(from, 1);
+        assert_eq!(to, 100);
     }
 }

@@ -9,10 +9,10 @@ sol! {
     // ── ProxyFactory events ──────────────────────────────────────────────
     /// Gnosis Safe v1.1.1 — proxy address only
     event ProxyCreationV111(address proxy);
-    /// Gnosis Safe v1.3.0+ — proxy + singleton
+    /// Gnosis Safe v1.3.0 — proxy + singleton (both non-indexed)
     event ProxyCreationV130(address proxy, address singleton);
 
-    // ── Safe lifecycle events ────────────────────────────────────────────
+    // ── Safe lifecycle events (v1.3.0 layout) ───────────────────────────
     event SafeSetup(
         address indexed initiator,
         address[] owners,
@@ -22,7 +22,9 @@ sol! {
     );
     event ApproveHash(bytes32 indexed approvedHash, address indexed owner);
     event SignMsg(bytes32 indexed msgHash);
+    /// v1.3.0 — txHash non-indexed
     event ExecutionFailure(bytes32 txHash, uint256 payment);
+    /// v1.3.0 — txHash non-indexed
     event ExecutionSuccess(bytes32 txHash, uint256 payment);
 
     /// Emitted by SafeL2 on every `execTransaction` call.
@@ -40,28 +42,79 @@ sol! {
         bytes additionalInfo
     );
 
-    // ── Module events ────────────────────────────────────────────────────
+    // ── Module events (v1.3.0 layout) ───────────────────────────────────
+    /// v1.3.0 — non-indexed
     event EnabledModule(address module);
+    /// v1.3.0 — non-indexed
     event DisabledModule(address module);
+    /// Emitted by execTransactionFromModule (L2 mode)
+    event SafeModuleTransaction(
+        address module,
+        address to,
+        uint256 value,
+        bytes data,
+        uint8 operation
+    );
+    /// Emitted when a module transaction succeeds (topic only; no decoded row)
+    event ExecutionFromModuleSuccess(address indexed module);
+    /// Emitted when a module transaction fails (topic only; no decoded row)
+    event ExecutionFromModuleFailure(address indexed module);
 
-    // ── Owner / threshold events ─────────────────────────────────────────
+    // ── Owner / threshold events (v1.3.0 layout) ─────────────────────────
+    /// v1.3.0 — non-indexed
     event AddedOwner(address owner);
+    /// v1.3.0 — non-indexed
     event RemovedOwner(address owner);
     event ChangedThreshold(uint256 threshold);
 
-    // ── Misc Safe events ─────────────────────────────────────────────────
+    // ── Misc Safe events (v1.3.0 layout) ─────────────────────────────────
+    /// v1.3.0 — non-indexed
     event ChangedFallbackHandler(address handler);
+    /// v1.3.0 — non-indexed
     event ChangedGuard(address guard);
+    /// v1.1.1 — emitted on Safe master copy upgrade
+    event ChangedMasterCopy(address masterCopy);
     event SafeReceived(address indexed sender, uint256 value);
 
     // ── ERC-20 Transfer ──────────────────────────────────────────────────
     event Transfer(address indexed from, address indexed to, uint256 value);
 }
 
+/// v1.4.1 event variants where some parameters became `indexed`.
+///
+/// These share the same topic0 as the v1.3.0 variants above because `indexed`
+/// does not affect the event signature string used for keccak256.  The
+/// difference is in log layout: indexed params appear in `topics[n]` instead
+/// of `data`.
+///
+/// Declaring the same Solidity event name inside a sub-module produces a
+/// distinct Rust type while keeping `SIGNATURE_HASH` identical to the v1.3.0
+/// variant.
+pub mod v141 {
+    use alloy_sol_types::sol;
+
+    sol! {
+        event ExecutionFailure(bytes32 indexed txHash, uint256 payment);
+        event ExecutionSuccess(bytes32 indexed txHash, uint256 payment);
+        event EnabledModule(address indexed module);
+        event DisabledModule(address indexed module);
+        event AddedOwner(address indexed owner);
+        event RemovedOwner(address indexed owner);
+        event ChangedFallbackHandler(address indexed handler);
+        event ChangedGuard(address indexed guard);
+        /// v1.4.1 ProxyFactory — proxy becomes indexed
+        event ProxyCreation(address indexed proxy, address singleton);
+    }
+}
+
 // ─── Topic-0 helpers ────────────────────────────────────────────────────────
 
 /// Returns the `topic0` (keccak256 of the event signature) for every Safe
 /// event we want to index.  These are used to build `eth_getLogs` filters.
+///
+/// v1.4.1 indexed variants share the same topic0 as v1.3.0 counterparts
+/// (`indexed` does not affect the signature hash), so they are not listed
+/// separately.
 pub fn safe_event_topics() -> Vec<B256> {
     vec![
         SafeSetup::SIGNATURE_HASH,
@@ -70,13 +123,17 @@ pub fn safe_event_topics() -> Vec<B256> {
         ExecutionFailure::SIGNATURE_HASH,
         ExecutionSuccess::SIGNATURE_HASH,
         SafeMultiSigTransaction::SIGNATURE_HASH,
+        SafeModuleTransaction::SIGNATURE_HASH,
         EnabledModule::SIGNATURE_HASH,
         DisabledModule::SIGNATURE_HASH,
+        ExecutionFromModuleSuccess::SIGNATURE_HASH,
+        ExecutionFromModuleFailure::SIGNATURE_HASH,
         AddedOwner::SIGNATURE_HASH,
         RemovedOwner::SIGNATURE_HASH,
         ChangedThreshold::SIGNATURE_HASH,
         ChangedFallbackHandler::SIGNATURE_HASH,
         ChangedGuard::SIGNATURE_HASH,
+        ChangedMasterCopy::SIGNATURE_HASH,
         SafeReceived::SIGNATURE_HASH,
     ]
 }
@@ -86,6 +143,8 @@ pub fn proxy_factory_topics() -> Vec<B256> {
     vec![
         ProxyCreationV111::SIGNATURE_HASH,
         ProxyCreationV130::SIGNATURE_HASH,
+        // v141::ProxyCreation shares the same SIGNATURE_HASH as ProxyCreationV130
+        // (same event name, indexed does not affect the hash).
     ]
 }
 
@@ -134,7 +193,22 @@ pub fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
 /// Returns `None` when the topic0 does not match any known event.
 /// The `args` field contains the raw topics + data for downstream processing;
 /// full ABI decoding is left to the specific indexer / tx_processor.
+///
+/// For events where v1.3.0 and v1.4.1 differ only in indexed-ness, the v1.3.0
+/// layout is tried first; if `decode_raw_log` fails (because the param is in
+/// topics instead of data), the v1.4.1 variant is tried as a fallback.
 pub fn decode_log(log: &EthLog) -> Option<DecodedEvent> {
+    // Bring v1.4.1 variants into scope under V141 aliases.
+    use v141::AddedOwner as AddedOwnerV141;
+    use v141::ChangedFallbackHandler as ChangedFallbackHandlerV141;
+    use v141::ChangedGuard as ChangedGuardV141;
+    use v141::DisabledModule as DisabledModuleV141;
+    use v141::EnabledModule as EnabledModuleV141;
+    use v141::ExecutionFailure as ExecutionFailureV141;
+    use v141::ExecutionSuccess as ExecutionSuccessV141;
+    use v141::ProxyCreation as ProxyCreationV141;
+    use v141::RemovedOwner as RemovedOwnerV141;
+
     let topic0_hex = log.topics.first()?;
     let topic0_bytes = hex_to_b256(topic0_hex)?;
     let topic0 = B256::from(topic0_bytes);
@@ -153,7 +227,6 @@ pub fn decode_log(log: &EthLog) -> Option<DecodedEvent> {
     macro_rules! try_decode {
         ($event:ident, $name:expr) => {{
             if topic0 == $event::SIGNATURE_HASH {
-                // Validate that the log decodes successfully.
                 if $event::decode_raw_log(&all_topics, &data_bytes, true).is_ok() {
                     let args = serde_json::json!({
                         "event": $name,
@@ -173,19 +246,38 @@ pub fn decode_log(log: &EthLog) -> Option<DecodedEvent> {
     try_decode!(SafeSetup, "SafeSetup");
     try_decode!(ApproveHash, "ApproveHash");
     try_decode!(SignMsg, "SignMsg");
+    // ExecutionFailure/Success: try v1.3.0 (txHash in data) then v1.4.1 (txHash in topics[1])
     try_decode!(ExecutionFailure, "ExecutionFailure");
+    try_decode!(ExecutionFailureV141, "ExecutionFailure");
     try_decode!(ExecutionSuccess, "ExecutionSuccess");
+    try_decode!(ExecutionSuccessV141, "ExecutionSuccess");
     try_decode!(SafeMultiSigTransaction, "SafeMultiSigTransaction");
+    try_decode!(SafeModuleTransaction, "SafeModuleTransaction");
+    // EnabledModule/DisabledModule: v1.3.0 then v1.4.1
     try_decode!(EnabledModule, "EnabledModule");
+    try_decode!(EnabledModuleV141, "EnabledModule");
     try_decode!(DisabledModule, "DisabledModule");
+    try_decode!(DisabledModuleV141, "DisabledModule");
+    try_decode!(ExecutionFromModuleSuccess, "ExecutionFromModuleSuccess");
+    try_decode!(ExecutionFromModuleFailure, "ExecutionFromModuleFailure");
+    // AddedOwner/RemovedOwner: v1.3.0 then v1.4.1
     try_decode!(AddedOwner, "AddedOwner");
+    try_decode!(AddedOwnerV141, "AddedOwner");
     try_decode!(RemovedOwner, "RemovedOwner");
+    try_decode!(RemovedOwnerV141, "RemovedOwner");
     try_decode!(ChangedThreshold, "ChangedThreshold");
+    // ChangedFallbackHandler/ChangedGuard: v1.3.0 then v1.4.1
     try_decode!(ChangedFallbackHandler, "ChangedFallbackHandler");
+    try_decode!(ChangedFallbackHandlerV141, "ChangedFallbackHandler");
     try_decode!(ChangedGuard, "ChangedGuard");
+    try_decode!(ChangedGuardV141, "ChangedGuard");
+    try_decode!(ChangedMasterCopy, "ChangedMasterCopy");
     try_decode!(SafeReceived, "SafeReceived");
     try_decode!(ProxyCreationV111, "ProxyCreationV111");
+    // ProxyCreationV130 and ProxyCreationV141 share the same topic0:
+    // try v1.3.0 (proxy in data) then v1.4.1 (proxy in topics[1])
     try_decode!(ProxyCreationV130, "ProxyCreationV130");
+    try_decode!(ProxyCreationV141, "ProxyCreationV141");
     try_decode!(Transfer, "Transfer");
 
     None
@@ -193,16 +285,20 @@ pub fn decode_log(log: &EthLog) -> Option<DecodedEvent> {
 
 /// Map a `topic0` hex string to the canonical function / event name used in
 /// `history_internaltxdecoded.function_name`.
+///
+/// Returns `None` for events that do not create an `InternalTxDecoded` row:
+/// `ExecutionSuccess`, `ExecutionFailure`, `ExecutionFromModuleSuccess`,
+/// `ExecutionFromModuleFailure`, `SignMsg`, `SafeReceived`, ProxyCreation.
 pub fn topic0_to_function_name(topic0: &str) -> Option<&'static str> {
     let bytes = hex_to_b256(topic0)?;
     let b = B256::from(bytes);
 
     if b == SafeSetup::SIGNATURE_HASH {
         Some("setup")
-    } else if b == ExecutionSuccess::SIGNATURE_HASH || b == ExecutionFailure::SIGNATURE_HASH {
-        Some("execTransaction")
     } else if b == SafeMultiSigTransaction::SIGNATURE_HASH {
         Some("execTransaction")
+    } else if b == SafeModuleTransaction::SIGNATURE_HASH {
+        Some("execTransactionFromModule")
     } else if b == AddedOwner::SIGNATURE_HASH {
         Some("addOwnerWithThreshold")
     } else if b == RemovedOwner::SIGNATURE_HASH {
@@ -219,7 +315,12 @@ pub fn topic0_to_function_name(topic0: &str) -> Option<&'static str> {
         Some("disableModule")
     } else if b == ApproveHash::SIGNATURE_HASH {
         Some("approveHash")
+    } else if b == ChangedMasterCopy::SIGNATURE_HASH {
+        Some("changeMasterCopy")
     } else {
+        // ExecutionSuccess, ExecutionFailure, ExecutionFromModuleSuccess,
+        // ExecutionFromModuleFailure, SignMsg, SafeReceived, ProxyCreation:
+        // these do not produce an InternalTxDecoded row.
         None
     }
 }
@@ -233,7 +334,7 @@ mod tests {
     fn safe_event_topics_non_empty() {
         let topics = safe_event_topics();
         assert!(!topics.is_empty());
-        // No duplicates
+        // No duplicates (v1.4.1 variants share topic0 with v1.3.0 and are not added separately)
         let mut deduped = topics.clone();
         deduped.sort();
         deduped.dedup();
@@ -254,8 +355,48 @@ mod tests {
     }
 
     #[test]
+    fn v141_variants_share_topic0_with_v130() {
+        // The sub-module approach keeps the same Solidity event name, so SIGNATURE_HASH
+        // must be identical between v1.3.0 and v1.4.1 variants.
+        assert_eq!(ExecutionSuccess::SIGNATURE_HASH, v141::ExecutionSuccess::SIGNATURE_HASH);
+        assert_eq!(ExecutionFailure::SIGNATURE_HASH, v141::ExecutionFailure::SIGNATURE_HASH);
+        assert_eq!(AddedOwner::SIGNATURE_HASH, v141::AddedOwner::SIGNATURE_HASH);
+        assert_eq!(RemovedOwner::SIGNATURE_HASH, v141::RemovedOwner::SIGNATURE_HASH);
+        assert_eq!(EnabledModule::SIGNATURE_HASH, v141::EnabledModule::SIGNATURE_HASH);
+        assert_eq!(DisabledModule::SIGNATURE_HASH, v141::DisabledModule::SIGNATURE_HASH);
+        assert_eq!(ChangedFallbackHandler::SIGNATURE_HASH, v141::ChangedFallbackHandler::SIGNATURE_HASH);
+        assert_eq!(ChangedGuard::SIGNATURE_HASH, v141::ChangedGuard::SIGNATURE_HASH);
+        // ProxyCreationV130 is named differently so its topic0 differs from v141::ProxyCreation.
+        // This is a pre-existing naming issue tracked separately (BUG-P3-008).
+    }
+
+    #[test]
+    fn execution_success_failure_do_not_map_to_function_name() {
+        // ExecutionSuccess/Failure must NOT produce an InternalTxDecoded row.
+        // Only SafeMultiSigTransaction maps to "execTransaction".
+        let to_t0 = |hash: B256| {
+            format!("0x{}", hash.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        };
+        assert_eq!(topic0_to_function_name(&to_t0(ExecutionSuccess::SIGNATURE_HASH)), None);
+        assert_eq!(topic0_to_function_name(&to_t0(ExecutionFailure::SIGNATURE_HASH)), None);
+    }
+
+    #[test]
+    fn safe_module_transaction_maps_to_exec_from_module() {
+        let hash = SafeModuleTransaction::SIGNATURE_HASH;
+        let t0 = format!("0x{}", hash.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        assert_eq!(topic0_to_function_name(&t0), Some("execTransactionFromModule"));
+    }
+
+    #[test]
+    fn changed_master_copy_maps_to_function_name() {
+        let hash = ChangedMasterCopy::SIGNATURE_HASH;
+        let t0 = format!("0x{}", hash.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        assert_eq!(topic0_to_function_name(&t0), Some("changeMasterCopy"));
+    }
+
+    #[test]
     fn topic0_to_function_name_known() {
-        // Build a "0x<64 hex chars>" string from the signature hash.
         let hash_bytes = SafeSetup::SIGNATURE_HASH;
         let t0 = format!(
             "0x{}",

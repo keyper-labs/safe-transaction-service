@@ -42,13 +42,13 @@ impl AppConfig {
         let eth_reorg_blocks = env::var("ETH_REORG_BLOCKS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(10);
+            .unwrap_or_else(|| if eth_l2_network { 200 } else { 10 });
 
         let celery_broker_url = env::var("CELERY_BROKER_URL").ok();
         let events_queue_url = env::var("EVENTS_QUEUE_URL").ok();
 
         let events_queue_exchange_name = env::var("EVENTS_QUEUE_EXCHANGE_NAME")
-            .unwrap_or_else(|_| "safe-transactions".to_string());
+            .unwrap_or_else(|_| "amq.fanout".to_string());
 
         let redis_url = env::var("REDIS_URL")
             .unwrap_or_else(|_| "redis://localhost:6379".to_string());
@@ -191,5 +191,94 @@ mod tests {
         assert!(result.is_err());
 
         restore_env("DATABASE_URL", saved_db);
+    }
+
+    #[test]
+    fn test_default_reorg_blocks_l2_is_200() {
+        // Python defaults to 200 for L2 mode — Rust now matches.
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_reorg = env::var("ETH_REORG_BLOCKS").ok();
+        let saved_tracing = env::var("ETHEREUM_TRACING_NODE_URL").ok();
+        let saved_l2 = env::var("ETH_L2_NETWORK").ok();
+
+        unsafe {
+            env::set_var("DATABASE_URL", "postgres://localhost/test");
+            env::remove_var("ETH_REORG_BLOCKS");
+            env::remove_var("ETHEREUM_TRACING_NODE_URL");
+            env::remove_var("ETH_L2_NETWORK");
+        }
+
+        let config = AppConfig::from_env().unwrap();
+        assert!(config.eth_l2_network);
+        assert_eq!(config.eth_reorg_blocks, 200);
+
+        restore_env("DATABASE_URL", saved_db);
+        restore_env("ETH_REORG_BLOCKS", saved_reorg);
+        restore_env("ETHEREUM_TRACING_NODE_URL", saved_tracing);
+        restore_env("ETH_L2_NETWORK", saved_l2);
+    }
+
+    #[test]
+    fn test_default_reorg_blocks_non_l2_is_10() {
+        // Python defaults to 10 for non-L2 mode.
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_reorg = env::var("ETH_REORG_BLOCKS").ok();
+        let saved_tracing = env::var("ETHEREUM_TRACING_NODE_URL").ok();
+        let saved_l2 = env::var("ETH_L2_NETWORK").ok();
+
+        unsafe {
+            env::set_var("DATABASE_URL", "postgres://localhost/test");
+            env::remove_var("ETH_REORG_BLOCKS");
+            env::set_var("ETHEREUM_TRACING_NODE_URL", "http://localhost:8546");
+            env::remove_var("ETH_L2_NETWORK");
+        }
+
+        let config = AppConfig::from_env().unwrap();
+        assert!(!config.eth_l2_network);
+        assert_eq!(config.eth_reorg_blocks, 10);
+
+        restore_env("DATABASE_URL", saved_db);
+        restore_env("ETH_REORG_BLOCKS", saved_reorg);
+        restore_env("ETHEREUM_TRACING_NODE_URL", saved_tracing);
+        restore_env("ETH_L2_NETWORK", saved_l2);
+    }
+
+    #[test]
+    fn test_default_exchange_name_is_amq_fanout() {
+        // Matches Python's default EVENTS_QUEUE_EXCHANGE_NAME.
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_exchange = env::var("EVENTS_QUEUE_EXCHANGE_NAME").ok();
+
+        unsafe {
+            env::set_var("DATABASE_URL", "postgres://localhost/test");
+            env::remove_var("EVENTS_QUEUE_EXCHANGE_NAME");
+        }
+
+        let config = AppConfig::from_env().unwrap();
+        assert_eq!(config.events_queue_exchange_name, "amq.fanout");
+
+        restore_env("DATABASE_URL", saved_db);
+        restore_env("EVENTS_QUEUE_EXCHANGE_NAME", saved_exchange);
+    }
+
+    #[test]
+    fn test_parse_bool_variants() {
+        assert!(parse_bool("1"));
+        assert!(parse_bool("true"));
+        assert!(parse_bool("True"));
+        assert!(parse_bool("TRUE"));
+        assert!(parse_bool("yes"));
+        assert!(parse_bool("YES"));
+        assert!(!parse_bool("0"));
+        assert!(!parse_bool("false"));
+        assert!(!parse_bool("no"));
+        assert!(!parse_bool(""));
+        assert!(!parse_bool("random"));
     }
 }
