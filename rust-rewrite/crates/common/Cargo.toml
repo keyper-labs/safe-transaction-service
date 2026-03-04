@@ -17,3 +17,8 @@ redis            = { workspace = true }
 tracing          = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio            = { workspace = true, features = ["full"] }
+
+[dev-dependencies]
+# #[sqlx::test] is part of the default "macros" feature — no extra feature needed
+sqlx  = { workspace = true }
+tokio = { workspace = true, features = ["full"] }

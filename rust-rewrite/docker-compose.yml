@@ -1,0 +1,39 @@
+# Docker Compose for Rust rewrite — Phase 2 integration testing
+# Provides PostgreSQL + Redis.  Ethereum RPC (Ganache) is added in Phase 3.
+#
+# Usage:
+#   docker-compose up -d               # start services
+#   docker-compose down -v             # stop and wipe volumes
+#   docker-compose ps                  # check health status
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: safe_tx_test
+    ports:
+      - "5433:5432"      # 5433 on host to avoid conflict with any local PG
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d safe_tx_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"      # 6380 on host to avoid conflict with any local Redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  pgdata:
