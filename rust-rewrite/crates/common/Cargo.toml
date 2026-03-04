@@ -9,3 +9,11 @@ serde            = { workspace = true }
 serde_json       = { workspace = true }
 chrono           = { workspace = true }
 thiserror        = { workspace = true }
+bigdecimal       = { version = "0.4", features = ["serde"] }
+dotenvy          = { workspace = true }
+config           = { workspace = true }
+sqlx             = { workspace = true }
+redis            = { workspace = true }
+tracing          = { workspace = true }
+tracing-subscriber = { workspace = true }
+tokio            = { workspace = true, features = ["full"] }

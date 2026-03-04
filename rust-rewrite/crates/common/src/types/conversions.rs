@@ -1,0 +1,138 @@
+use alloy_primitives::{Address, B256, U256};
+use bigdecimal::BigDecimal;
+
+use crate::errors::AppError;
+
+/// Convert an Ethereum address to raw 20-byte representation (for PostgreSQL bytea storage).
+pub fn address_to_bytes(addr: Address) -> Vec<u8> {
+    addr.as_slice().to_vec()
+}
+
+/// Convert raw bytes back to an Ethereum address.
+pub fn bytes_to_address(bytes: &[u8]) -> Result<Address, AppError> {
+    if bytes.len() != 20 {
+        return Err(AppError::InvalidAddress(format!(
+            "Expected 20 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(Address::from_slice(bytes))
+}
+
+/// Convert a B256 hash to raw 32-byte representation (for PostgreSQL bytea storage).
+pub fn b256_to_bytes(hash: B256) -> Vec<u8> {
+    hash.as_slice().to_vec()
+}
+
+/// Convert raw bytes back to a B256 hash.
+pub fn bytes_to_b256(bytes: &[u8]) -> Result<B256, AppError> {
+    if bytes.len() != 32 {
+        return Err(AppError::Internal(format!(
+            "Expected 32 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(B256::from_slice(bytes))
+}
+
+/// Convert a U256 to BigDecimal for PostgreSQL numeric storage.
+pub fn u256_to_bigdecimal(val: U256) -> BigDecimal {
+    use std::str::FromStr;
+    BigDecimal::from_str(&val.to_string()).unwrap()
+}
+
+/// Convert a BigDecimal back to U256.
+pub fn bigdecimal_to_u256(val: &BigDecimal) -> Result<U256, AppError> {
+    // Ensure no fractional part
+    let s = if val.is_integer() {
+        // Use normalized string without decimal point
+        val.with_scale(0).to_string()
+    } else {
+        return Err(AppError::Internal(format!(
+            "Cannot convert fractional BigDecimal to U256: {val}"
+        )));
+    };
+
+    U256::from_str_radix(&s, 10)
+        .map_err(|e| AppError::Internal(format!("Cannot convert BigDecimal to U256: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn test_address_roundtrip() {
+        let addr = Address::from_str("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045").unwrap();
+        let bytes = address_to_bytes(addr);
+        assert_eq!(bytes.len(), 20);
+        let recovered = bytes_to_address(&bytes).unwrap();
+        assert_eq!(addr, recovered);
+    }
+
+    #[test]
+    fn test_address_wrong_length() {
+        let result = bytes_to_address(&[0u8; 19]);
+        assert!(result.is_err());
+        let result = bytes_to_address(&[0u8; 21]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_b256_roundtrip() {
+        let hash = B256::from_str(
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+        )
+        .unwrap();
+        let bytes = b256_to_bytes(hash);
+        assert_eq!(bytes.len(), 32);
+        let recovered = bytes_to_b256(&bytes).unwrap();
+        assert_eq!(hash, recovered);
+    }
+
+    #[test]
+    fn test_b256_wrong_length() {
+        let result = bytes_to_b256(&[0u8; 31]);
+        assert!(result.is_err());
+        let result = bytes_to_b256(&[0u8; 33]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_u256_to_bigdecimal_zero() {
+        let val = U256::ZERO;
+        let bd = u256_to_bigdecimal(val);
+        assert_eq!(bd, BigDecimal::from(0));
+    }
+
+    #[test]
+    fn test_u256_to_bigdecimal_one() {
+        let val = U256::from(1u64);
+        let bd = u256_to_bigdecimal(val);
+        assert_eq!(bd, BigDecimal::from(1));
+    }
+
+    #[test]
+    fn test_u256_to_bigdecimal_max() {
+        let val = U256::MAX;
+        let bd = u256_to_bigdecimal(val);
+        let recovered = bigdecimal_to_u256(&bd).unwrap();
+        assert_eq!(val, recovered);
+    }
+
+    #[test]
+    fn test_bigdecimal_to_u256_roundtrip() {
+        let original = U256::from(123456789u64);
+        let bd = u256_to_bigdecimal(original);
+        let recovered = bigdecimal_to_u256(&bd).unwrap();
+        assert_eq!(original, recovered);
+    }
+
+    #[test]
+    fn test_bigdecimal_to_u256_negative_fails() {
+        let bd = BigDecimal::from(-1);
+        let result = bigdecimal_to_u256(&bd);
+        assert!(result.is_err());
+    }
+}
