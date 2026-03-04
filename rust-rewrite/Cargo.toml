@@ -5,6 +5,7 @@ members = [
     "crates/safe-protocol",
     "crates/indexer",
     "crates/api",
+    "crates/worker",
 ]
 
 [workspace.package]
@@ -53,7 +54,12 @@ sqlx = { version = "0.8", features = [
 
 # ─── Caching / Messaging ──────────────────────────────────────────────────────
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
-lapin = "2"                    # RabbitMQ (AMQP 0.9.1)
+
+# ─── Background Jobs ────────────────────────────────────────────────────────
+apalis      = { version = "0.7", features = ["retry", "timeout", "limit", "catch-panic", "tracing"] }
+apalis-sql  = { version = "0.7", features = ["postgres"] }
+apalis-cron = "0.7"
+cron        = "0.15"
 
 # ─── HTTP client ──────────────────────────────────────────────────────────────
 reqwest = { version = "0.12", features = ["json"] }

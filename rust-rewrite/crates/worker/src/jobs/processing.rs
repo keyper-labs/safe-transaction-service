@@ -1,0 +1,57 @@
+use serde::{Deserialize, Serialize};
+use apalis::prelude::Data;
+
+use indexer::tx_processor::TxProcessorService;
+
+use super::indexing::WorkerState;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProcessDecodedTxsJob;
+
+pub async fn process_decoded_txs(
+    _job: ProcessDecodedTxsJob,
+    state: Data<WorkerState>,
+) -> Result<(), String> {
+    let processor = TxProcessorService::new(state.pool.clone());
+
+    // Fetch distinct Safe addresses that have unprocessed decoded transactions.
+    let pending_safes: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT DISTINCT safe_address FROM history_internaltxdecoded WHERE processed = FALSE LIMIT 500",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| format!("failed to fetch pending safes: {e}"))?;
+
+    if pending_safes.is_empty() {
+        tracing::debug!("process_decoded_txs: no pending decoded transactions");
+        return Ok(());
+    }
+
+    let mut total_processed = 0usize;
+    for safe_address in &pending_safes {
+        match processor.process_for_safe(safe_address).await {
+            Ok(n) => total_processed += n,
+            Err(e) => {
+                tracing::warn!(
+                    safe = hex::encode(safe_address),
+                    error = %e,
+                    "process_decoded_txs: error processing safe"
+                );
+            }
+        }
+    }
+
+    tracing::info!(
+        safes = pending_safes.len(),
+        processed = total_processed,
+        "process_decoded_txs: completed"
+    );
+    Ok(())
+}
+
+/// Hex-encode a byte slice (used for logging).
+mod hex {
+    pub fn encode(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}

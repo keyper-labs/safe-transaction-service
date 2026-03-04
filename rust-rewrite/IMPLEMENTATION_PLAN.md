@@ -15,21 +15,21 @@
 | **1** | Safe Protocol Library | ✅ Complete | 35 pass |
 | **2** | Database Layer | ✅ Complete | 33 unit + 10 integration pass (45 total) |
 | **3** | Blockchain Indexing Engine | ✅ Complete | 36 pass (29 unit + 7 integration) |
-| **4** | REST API — Core Endpoints | ⬜ Not started | — |
+| **4** | REST API — Core Endpoints | ✅ Complete | ~116 unit (offline) + 68 API integration = 184 pass |
 | **5** | Background Worker System | ⬜ Not started | — |
 | **6** | Secondary Apps | ⬜ Not started | — |
 | **7** | Event Bus & Real-Time Publishing | ⬜ Not started | — |
 | **8** | Production Hardening | ⬜ Not started | — |
 
-**Current total**: 106 tests passing (offline) + 12 integration tests (with docker-compose), 0 failing
+**Current total**: ~116 unit tests (offline) + 85 integration tests (with docker-compose), 0 failing
 
 ---
 
 ## Integration Test Requirements
 
-All **unit tests** (105) run offline with no external services: `cargo test --workspace`
+All **unit tests** (~116) run offline with no external services: `cargo test --workspace`
 
-The **2 ignored tests** and the full Phase 2 integration test suite require live services:
+The **ignored tests** and the Phase 2/3/4 integration test suites require live services:
 
 ### Services needed
 
@@ -868,7 +868,35 @@ async fn shadow_comparison_with_python_for_known_block_range() {
 
 ---
 
-## Phase 4 — REST API — Core Endpoints (`crates/api`)
+## Phase 4 — REST API — Core Endpoints (`crates/api`) ✅ COMPLETE
+
+> **Commits**: `8d7dcc75` (QA + tests), `bf0cc4d5` (Django table name fixes), `acee9f53` (enriched tests + BigDecimal fix)
+> **Tests**: 68 API integration tests pass against real PostgreSQL (axum oneshot pattern)
+
+**Bugs discovered and fixed during QA**:
+- **BUG-QA-001**: N+1 query in `all_transactions` — replaced per-item queries with single `WHERE ethereum_tx_id = ANY($1)` batch fetch
+- **BUG-QA-002**: No authorization on `DELETE /multisig-transactions/{hash}/` — added signature-based proposer verification
+- **BUG-QA-003**: Pagination count in `all_transactions` — `SafeRelevantTransactionRepo::list_for_safe` now returns `(i64, Vec<>)` with a real `COUNT(*) OVER()` window
+- **BUG-QA-004**: Silent signature validation in delegates — return 422 if signature provided but not 130 chars
+- **BUG-QA-005**: Django table name bugs — `history_saferelevantransaction` → `history_saferelevanttransaction` (double-t); `history_safelastatus` → `history_safelaststatus`
+- **BUG-QA-006**: `BigDecimal::to_string()` scientific notation — replaced with `to_plain_string()` for all NUMERIC fields so `"100e+16"` → `"1000000000000000000"`
+
+**Infrastructure delivered**:
+- `rust-rewrite/Dockerfile` — multi-stage build (rust:1.81 → debian:bookworm-slim)
+- `rust-rewrite/docker-compose.qa.yml` — PostgreSQL 16 + Redis 7 + API service with healthchecks
+- `rust-rewrite/scripts/seed_qa.sql` — deterministic test fixtures: 2 Safes, 3 multisig txs (executed, pending, failed), 1 confirmation, ERC20 + ERC721 transfers, 1 module tx, 4 relevant-tx entries
+- `rust-rewrite/scripts/run_qa.sh` — full QA orchestration script
+- `rust-rewrite/scripts/creator_testnet_dump.sql` — real Creator Testnet Cloud SQL dump (1.4 MB) used to validate table names and schema correctness
+
+**Integration test coverage** (`crates/api/tests/`):
+
+| File | Tests | Coverage |
+|------|-------|----------|
+| `test_safes.rs` | 11 | `GET /safes/{addr}/`, `GET /safes/{addr}/creation/`, 404/422 cases, multi-owner Safe |
+| `test_multisig.rs` | 26 | List/get/propose/confirm/delete multisig txs; pending vs executed vs failed filters; pagination |
+| `test_transfers.rs` | 16 | Transfers, incoming-transfers, all-transactions, module-transactions; ERC20 + ERC721; value format |
+| `test_misc.rs` | 15 | Owners, modules, delegates CRUD, about/indexing, singletons |
+| **Total** | **68** | — |
 
 **Goal**: All v1 and v2 API endpoints implemented in axum with identical JSON responses to the Python service. Validated by response-level comparison tests.
 
@@ -1081,91 +1109,283 @@ async fn api_response_parity_with_python() {
 
 ## Phase 5 — Background Worker System (`crates/worker`)
 
-**Goal**: A Celery-equivalent background task runner using tokio tasks + Redis for distributed locking. All periodic and triggered indexing tasks run correctly.
+**Goal**: Replace Celery + gevent + django_celery_beat + RabbitMQ with [apalis](https://github.com/geofmureithi/apalis) — a type-safe, tower-middleware-based job queue for Rust. All periodic and triggered indexing tasks run correctly, with a monitoring dashboard and graceful shutdown.
 
 **Reference Python files**:
-- `history/tasks.py` (549 lines) — task definitions
-- `config/settings/base.py` — Celery queue routing
-- `config/celeryapp.py`
+- `history/tasks.py` (549 lines) — all task definitions
+- `safe_transaction_service/history/management/commands/setup_service.py` — beat schedule (the Celery cron table)
+- `safe_transaction_service/utils/tasks.py` — `only_one_running_task` Redis lock implementation
+- `config/settings/base.py` — queue routing (`CELERY_ROUTES`) and lock TTL
 
-**Reference Rust repos**: No direct equivalent in Rust ecosystem. Implement as tokio tasks.
+**Crates**:
+```toml
+[dependencies]
+apalis        = { version = "0.7", features = ["retry", "timeout", "limit", "catch-panic", "tracing"] }
+apalis-sql    = { version = "0.7", features = ["postgres"] }
+apalis-cron   = "0.7"
+apalis-board  = "0.7"   # optional monitoring UI
+```
 
-### 5.1 Task Architecture
+> Use the stable **0.7.x** line (not 1.0.0-rc). The PostgreSQL backend is preferred over Redis because we already have a PgPool, jobs survive restarts, and `SKIP LOCKED + NOTIFY` eliminates polling. RabbitMQ is **fully removed** — apalis-sql replaces it for task dispatch.
 
-Replace Celery's worker model with tokio-based long-running tasks:
+---
+
+### 5.1 Why apalis over bare tokio loops
+
+| Concern | Bare tokio loops (old plan) | apalis |
+|---------|----------------------------|--------|
+| Job persistence | Lost on crash | Stored in PostgreSQL, retried on restart |
+| Distributed dedup | Manual Redis SETNX | Built-in via PostgreSQL `SKIP LOCKED` |
+| Retry / backoff | Manual | Tower `RetryLayer` + `BackoffRetryPolicy` |
+| Timeout | Manual `tokio::time::timeout` | Tower `TimeoutLayer` |
+| Rate limiting | Manual | Tower `RateLimitLayer` |
+| Observability | Manual tracing spans | `apalis::layers::tracing::TraceLayer` |
+| Monitoring UI | None | `apalis-board` (Axum-compatible dashboard) |
+| Tower sharing with axum | None | Same `ServiceBuilder` stack as axum |
+| Graceful shutdown | Manual channel | `Monitor::run_until(ctrl_c())` |
+
+---
+
+### 5.2 Stack Comparison: Python → Rust
+
+| Python component | Rust replacement |
+|-----------------|------------------|
+| `celery` | `apalis` (job framework) |
+| `RabbitMQ` (AMQP broker) | **Eliminated** — apalis-sql uses PostgreSQL |
+| `django_celery_beat` + `DatabaseScheduler` | `apalis-cron` (cron expressions, no DB for schedule) |
+| `gevent` pool | tokio (native async) |
+| `only_one_running_task` (Redis SETNX) | PostgreSQL `SKIP LOCKED` on the apalis jobs table |
+| `@task_timeout` (gevent.Timeout) | Tower `TimeoutLayer` |
+| `autoretry_for` + `default_retry_delay` | Tower `RetryLayer` + `BackoffRetryPolicy` |
+| `WORKER_QUEUES` env var | Same — selects which `WorkerBuilder`s to register |
+| indexer-worker / contracts-tokens-worker | Single binary, queue selection via `WORKER_QUEUES` |
+| `celery beat --scheduler DatabaseScheduler` | `apalis-cron` `CronStream` (no separate process needed) |
+| `apalis-board` monitoring UI | Mounted as axum nested router on `/worker/` |
+
+---
+
+### 5.3 Job Definitions
+
+Each Celery task becomes an apalis job struct + async handler:
 
 ```rust
-pub struct WorkerConfig {
-    pub queues: Vec<String>,  // from WORKER_QUEUES env var
+// crates/worker/src/jobs/indexing.rs
+
+use apalis::prelude::*;
+use serde::{Deserialize, Serialize};
+
+/// Replaces: index_safe_events_task (L2 mode, every 5s)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexSafeEventsJob;
+
+pub async fn index_safe_events(
+    _job: IndexSafeEventsJob,
+    state: Data<Arc<AppState>>,
+    ctx: JobContext,
+) -> Result<(), AppError> {
+    if ctx.is_shutting_down() { return Ok(()); }
+    let indexer = SafeEventsIndexer::new(&state.db, &state.rpc);
+    indexer.run_cycle().await?;
+    Ok(())
 }
 
-// Instead of Celery tasks, we have long-running tokio tasks that loop:
-pub async fn run_indexing_worker(config: WorkerConfig) {
-    let mut tasks = JoinSet::new();
+/// Replaces: index_erc20_events_task (every 14s)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexErc20EventsJob;
 
-    if config.queues.contains(&"indexing".to_string()) {
-        tasks.spawn(indexing_loop());
-        tasks.spawn(erc20_indexing_loop());
-        tasks.spawn(proxy_factory_loop());
-        tasks.spawn(reorg_check_loop());
-    }
-    if config.queues.contains(&"processing".to_string()) {
-        tasks.spawn(tx_processing_loop());
-    }
+pub async fn index_erc20_events(
+    _job: IndexErc20EventsJob,
+    state: Data<Arc<AppState>>,
+    ctx: JobContext,
+) -> Result<(), AppError> {
+    if ctx.is_shutting_down() { return Ok(()); }
+    Erc20EventsIndexer::new(&state.db, &state.rpc).run_cycle().await?;
+    Ok(())
+}
 
-    tasks.join_all().await;
+/// Replaces: check_reorgs_task (every 1 min)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckReorgsJob;
+
+pub async fn check_reorgs(
+    _job: CheckReorgsJob,
+    state: Data<Arc<AppState>>,
+    ctx: JobContext,
+) -> Result<(), AppError> {
+    if ctx.is_shutting_down() { return Ok(()); }
+    ReorgService::new(&state.db, &state.rpc).check_and_recover().await?;
+    Ok(())
 }
 ```
 
-### 5.2 Distributed Locking
+---
 
-Replace `only_one_running_task` Python decorator with Redis SETNX:
+### 5.4 Worker Setup with Tower Middleware
 
 ```rust
-pub struct RedisLock {
-    client: ConnectionManager,
-    key: String,
-    ttl: Duration,
+// crates/worker/src/main.rs
+
+use apalis::prelude::*;
+use apalis_sql::postgres::PostgresStorage;
+use apalis_cron::CronStream;
+use tower::ServiceBuilder;
+use std::time::Duration;
+
+async fn build_monitor(state: Arc<AppState>) -> Monitor {
+    // Storage shared across periodic job workers
+    let pool = state.db.clone();
+
+    // ── Cron-driven workers (apalis-cron, no DB storage needed) ──────────────
+
+    let safe_events_worker = WorkerBuilder::new("index-safe-events")
+        .data(state.clone())
+        .backend(CronStream::new_with_timezone(
+            "*/5 * * * * *".parse().unwrap(), // every 5 seconds
+            chrono_tz::UTC,
+        ))
+        .service(
+            ServiceBuilder::new()
+                .layer(apalis::layers::TimeoutLayer::new(Duration::from_secs(900)))
+                .layer(apalis::layers::RetryLayer::new(
+                    apalis::layers::retry::BackoffRetryPolicy::new(3)
+                ))
+                .layer(apalis::layers::tracing::TraceLayer::new())
+                .service(job_fn(index_safe_events))
+        )
+        .build();
+
+    let erc20_worker = WorkerBuilder::new("index-erc20-events")
+        .data(state.clone())
+        .backend(CronStream::new_with_timezone(
+            "*/14 * * * * *".parse().unwrap(), // every 14 seconds
+            chrono_tz::UTC,
+        ))
+        .service(
+            ServiceBuilder::new()
+                .layer(apalis::layers::TimeoutLayer::new(Duration::from_secs(900)))
+                .layer(apalis::layers::RetryLayer::new(
+                    apalis::layers::retry::BackoffRetryPolicy::new(3)
+                ))
+                .service(job_fn(index_erc20_events))
+        )
+        .build();
+
+    let reorg_worker = WorkerBuilder::new("check-reorgs")
+        .data(state.clone())
+        .backend(CronStream::new_with_timezone(
+            "* * * * *".parse().unwrap(), // every 1 minute
+            chrono_tz::UTC,
+        ))
+        .service(ServiceBuilder::new()
+            .layer(apalis::layers::TimeoutLayer::new(Duration::from_secs(900)))
+            .service(job_fn(check_reorgs)))
+        .build();
+
+    let cleanup_worker = WorkerBuilder::new("remove-stale-txs")
+        .data(state.clone())
+        .backend(CronStream::new_with_timezone(
+            "0 0 * * *".parse().unwrap(), // daily at midnight
+            chrono_tz::UTC,
+        ))
+        .service(ServiceBuilder::new()
+            .service(job_fn(remove_not_trusted_multisig_txs)))
+        .build();
+
+    Monitor::new()
+        .register(safe_events_worker)
+        .register(erc20_worker)
+        .register(reorg_worker)
+        .register(cleanup_worker)
+        // add proxy_factory, process_decoded, reindex, delegate_cleanup...
 }
 
-impl RedisLock {
-    pub async fn acquire(&self) -> Result<LockGuard, LockError>;
-}
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let state = Arc::new(AppState::from_env().await?);
+    let monitor = build_monitor(state).await;
 
-// Usage in task loops:
-pub async fn indexing_loop() {
-    loop {
-        let _guard = RedisLock::new("indexing_lock", Duration::from_secs(900))
-            .acquire()
-            .await
-            .ok(); // skip iteration if lock not acquired
+    monitor
+        .run_until(tokio::signal::ctrl_c())
+        .await?;
 
-        if _guard.is_some() {
-            run_indexing_cycle().await;
-        }
-
-        tokio::time::sleep(Duration::from_secs(15)).await;
-    }
+    Ok(())
 }
 ```
 
-### 5.3 Periodic Task Schedule
+---
 
-Mirror `config/celeryapp.py` beat schedule:
+### 5.5 Queue Routing via `WORKER_QUEUES`
 
-| Python Task | Interval | Rust Equivalent |
-|-------------|----------|----------------|
-| `check_reorgs_task` | Every 30s | `reorg_check_loop` |
-| `index_internal_txs_task` | Every 15s | `indexing_loop` |
-| `index_safe_events_task` | Every 15s | `safe_events_loop` |
-| `index_erc20_events_task` | Every 15s | `erc20_loop` |
-| `index_new_proxies_task` | Every 15s | `proxy_factory_loop` |
-| `process_decoded_internal_txs_task` | Every 20s | `tx_processing_loop` |
-| `reindex_mastercopies_last_hours_task` | Every hour | `reindex_recent_loop` |
-| `remove_not_trusted_multisig_txs_task` | Every day | `cleanup_loop` |
-| `delete_expired_delegates_task` | Every day | `delegate_cleanup_loop` |
+Mirror Python's `WORKER_QUEUES` env var pattern — the same binary registers different worker sets:
 
-### 5.4 Phase 5 Exit Criteria (Tests That Must Pass)
+```rust
+let queues: Vec<&str> = std::env::var("WORKER_QUEUES")
+    .unwrap_or_else(|_| "indexing,processing".into())
+    .split(',')
+    .collect();
+
+let mut monitor = Monitor::new();
+
+if queues.contains(&"indexing") {
+    monitor = monitor
+        .register(safe_events_worker)
+        .register(erc20_worker)
+        .register(proxy_factory_worker)
+        .register(reorg_worker);
+}
+if queues.contains(&"processing") {
+    monitor = monitor.register(process_decoded_worker);
+}
+if queues.contains(&"tokens") {
+    monitor = monitor.register(token_metadata_worker);
+}
+```
+
+Deployment: same docker-compose service, different `WORKER_QUEUES` values per container — identical to Python.
+
+---
+
+### 5.6 Periodic Task Schedule (Exact Mirror of Python Beat)
+
+| Python task | Python interval | apalis-cron expression | Notes |
+|-------------|----------------|------------------------|-------|
+| `check_reorgs_task` | every 1 min | `* * * * *` | — |
+| `check_sync_status_task` | every 10 min | `*/10 * * * *` | — |
+| `index_safe_events_task` | every 5s | `*/5 * * * * *` | L2 mode only |
+| `index_internal_txs_task` | every 5s | `*/5 * * * * *` | tracing mode only |
+| `index_new_proxies_task` | every 15s | `*/15 * * * * *` | — |
+| `index_erc20_events_task` | every 14s | `*/14 * * * * *` | — |
+| `process_decoded_internal_txs_task` | every 20 min | `*/20 * * * *` | also triggered inline after indexing |
+| `reindex_mastercopies_last_hours_task` | every 2h at :00 | `0 */2 * * *` | — |
+| `reindex_erc20_erc721_last_hours_task` | every 2h at :30 | `30 */2 * * *` | — |
+| `remove_not_trusted_multisig_txs_task` | daily at 00:00 | `0 0 * * *` | — |
+| `delete_expired_delegates_task` | hourly at :00 | `0 * * * *` | — |
+| `fix_pool_tokens_task` | hourly at :00 | `0 * * * *` | Phase 6 |
+| `update_token_info_from_token_list_task` | daily at 00:00 | `0 0 * * *` | Phase 6 |
+
+---
+
+### 5.7 Monitoring UI
+
+`apalis-board` provides a job dashboard mountable on the existing axum router:
+
+```rust
+// In crates/api/src/routes/mod.rs (or a separate worker-ui binary)
+use apalis_board::ApalisBoard;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .nest("/api/v1/", v1_router())
+        .nest("/worker/", ApalisBoard::new().router())
+        // ...
+}
+```
+
+Dashboard shows: pending / running / succeeded / failed job counts, retry history, per-worker throughput, graceful shutdown status.
+
+---
+
+### 5.8 Phase 5 Exit Criteria (Tests That Must Pass)
 
 ```
 cargo test -p worker
@@ -1173,20 +1393,22 @@ cargo test -p worker
 
 | Test | Description |
 |------|-------------|
-| `lock_acquired_by_first_caller` | First lock attempt succeeds |
-| `lock_rejected_by_second_caller` | Concurrent lock attempt fails |
-| `lock_auto_releases_on_drop` | Redis key deleted when guard dropped |
-| `lock_ttl_expires` | Lock released after TTL even without explicit drop |
-| `indexing_loop_runs_cycle` | Loop runs one indexing cycle and sleeps |
-| `task_skips_when_locked` | Task skips cycle if another process holds lock |
+| `job_executes_and_completes` | Worker picks up a job and marks it succeeded |
+| `failed_job_retries_with_backoff` | Transient error → job retried up to 3× with exponential backoff |
+| `timeout_kills_slow_job` | Job exceeding 15-min TTL is marked failed |
+| `cron_fires_on_schedule` | CronStream emits a job at the expected interval |
+| `worker_skips_concurrent_duplicate` | SKIP LOCKED prevents two workers running same job |
+| `graceful_shutdown_drains_inflight` | `ctrl_c()` → in-flight job completes, no new jobs started |
+| `queue_routing_indexing_only` | `WORKER_QUEUES=indexing` registers only indexing workers |
+| `queue_routing_processing_only` | `WORKER_QUEUES=processing` registers only processing workers |
 
-**Smoke test** (full worker smoke, requires all infrastructure):
+**Smoke test** (requires PostgreSQL + QuikNode RPC):
 ```rust
-#[ignore]
+#[ignore = "requires PostgreSQL + RPC"]
 #[tokio::test]
 async fn worker_indexes_10_blocks_correctly() {
-    // Start worker, wait for 10 blocks to be indexed on ganache.
-    // Verify DB contains correct block/tx/event data.
+    // Start apalis Monitor, wait for 3 CronStream ticks of IndexSafeEventsJob.
+    // Verify history_saferelevantransaction rows are created in DB.
 }
 ```
 
