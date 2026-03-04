@@ -16,10 +16,12 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore] // Requires a running Redis instance
+    #[ignore = "requires Redis — run with docker-compose up -d"]
     async fn test_create_redis() {
+        let redis_url = std::env::var("REDIS_URL")
+            .unwrap_or_else(|_| "redis://localhost:6380".to_string());
         let config = AppConfig {
-            database_url: "postgres://localhost/test".to_string(),
+            database_url: "postgres://postgres:postgres@localhost:5433/safe_tx_test".to_string(),
             ethereum_node_url: None,
             ethereum_tracing_node_url: None,
             eth_l2_network: true,
@@ -27,7 +29,7 @@ mod tests {
             celery_broker_url: None,
             events_queue_url: None,
             events_queue_exchange_name: "safe-transactions".to_string(),
-            redis_url: "redis://localhost:6379".to_string(),
+            redis_url,
             db_min_conns: 1,
             db_max_conns: 5,
             db_statement_timeout_ms: 60000,

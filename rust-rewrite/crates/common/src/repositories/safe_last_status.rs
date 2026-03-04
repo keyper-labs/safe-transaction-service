@@ -1,7 +1,7 @@
 use crate::errors::AppError;
 use crate::models::safe_last_status::SafeLastStatus;
 
-/// Repository for `history_safelaststatus` table operations.
+/// Repository for `history_safelastatus` table operations.
 pub struct SafeLastStatusRepo<'a> {
     pub pool: &'a sqlx::PgPool,
 }
@@ -14,7 +14,7 @@ impl<'a> SafeLastStatusRepo<'a> {
     pub async fn upsert(&self, status: &SafeLastStatus) -> Result<(), AppError> {
         sqlx::query(
             r#"
-            INSERT INTO history_safelaststatus (
+            INSERT INTO history_safelastatus (
                 address,
                 internal_tx_id,
                 owners,
@@ -59,7 +59,7 @@ impl<'a> SafeLastStatusRepo<'a> {
         let status = sqlx::query_as::<_, SafeLastStatus>(
             r#"
             SELECT *
-            FROM history_safelaststatus
+            FROM history_safelastatus
             WHERE address = $1
             "#,
         )
@@ -81,7 +81,7 @@ impl<'a> SafeLastStatusRepo<'a> {
         let rows = sqlx::query_as::<_, (Vec<u8>,)>(
             r#"
             SELECT address
-            FROM history_safelaststatus
+            FROM history_safelastatus
             WHERE $1 = ANY(owners)
             "#,
         )
@@ -103,7 +103,7 @@ impl<'a> SafeLastStatusRepo<'a> {
         let rows = sqlx::query_as::<_, (Vec<u8>,)>(
             r#"
             SELECT address
-            FROM history_safelaststatus
+            FROM history_safelastatus
             WHERE $1 = ANY(enabled_modules)
             "#,
         )

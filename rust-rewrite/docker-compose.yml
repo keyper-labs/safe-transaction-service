@@ -1,5 +1,5 @@
-# Docker Compose for Rust rewrite — Phase 2 integration testing
-# Provides PostgreSQL + Redis.  Ethereum RPC (Ganache) is added in Phase 3.
+# Docker Compose for Rust rewrite — Phase 2+ integration testing
+# Provides PostgreSQL + Redis.  Ethereum RPC uses a remote QuikNode endpoint (no local container).
 #
 # Usage:
 #   docker-compose up -d               # start services

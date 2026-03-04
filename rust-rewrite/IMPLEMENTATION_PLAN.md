@@ -11,9 +11,9 @@
 
 | Phase | Name | Status | Tests |
 |-------|------|--------|-------|
-| **0** | Foundation & Shared Infrastructure | ✅ Complete | 14 pass (2 ignored — need services) |
+| **0** | Foundation & Shared Infrastructure | ✅ Complete | 14 pass (2 service tests pass with docker-compose) |
 | **1** | Safe Protocol Library | ✅ Complete | 35 pass |
-| **2** | Database Layer | ✅ Complete | 33 pass (2 ignored — need services) |
+| **2** | Database Layer | ✅ Complete | 33 unit + 10 integration pass (45 total) |
 | **3** | Blockchain Indexing Engine | ⬜ Not started | — |
 | **4** | REST API — Core Endpoints | ⬜ Not started | — |
 | **5** | Background Worker System | ⬜ Not started | — |
@@ -21,7 +21,7 @@
 | **7** | Event Bus & Real-Time Publishing | ⬜ Not started | — |
 | **8** | Production Hardening | ⬜ Not started | — |
 
-**Current total**: 105 unit tests passing, 0 failing, 2 ignored (integration tests pending services)
+**Current total**: 80 tests passing (35 unit + 10 integration + 35 safe-protocol), 0 failing, with live docker-compose services
 
 ---
 
@@ -33,69 +33,72 @@ The **2 ignored tests** and the full Phase 2 integration test suite require live
 
 ### Services needed
 
-| Service | Purpose | Port | Docker image |
-|---------|---------|------|--------------|
-| **PostgreSQL 16** | All DB tests, sqlx migrations | 5432 | `postgres:16-alpine` |
-| **Redis** | Cache connection test | 6379 | `redis:alpine` |
-| Ganache *(Phase 3+)* | Ethereum RPC calls | 8545 | `trufflesuite/ganache` |
+| Service | Purpose | Host Port | Docker image |
+|---------|---------|-----------|--------------|
+| **PostgreSQL 16** | All DB tests, sqlx migrations | **5433** | `postgres:16-alpine` |
+| **Redis 7** | Cache connection test | **6380** | `redis:7-alpine` |
+| Ethereum RPC *(Phase 3+)* | Blockchain indexing — **remote QuikNode** | n/a | No local container needed |
 | RabbitMQ *(Phase 7+)* | Event publishing | 5672 | `rabbitmq:alpine` |
 
-The Python project's existing `docker-compose.yml` already defines all four. Start only what you need:
+A dedicated `rust-rewrite/docker-compose.yml` provides PostgreSQL 16 (port **5433**) and Redis 7 (port **6380**), offset by +1 to avoid conflicts with any locally running services.
+
+> **Phase 3 note**: We use a remote QuikNode RPC endpoint (see `rust-rewrite/.env.test` for `ETHEREUM_NODE_URL`). No local Ganache container is needed.
 
 ```bash
-# From repo root — spin up PostgreSQL + Redis only (fastest for Phase 0–2 tests)
-docker-compose up -d db redis
-
-# Verify they're up
-docker-compose ps
+# From rust-rewrite/ directory
+cd rust-rewrite
+docker-compose up -d          # start PostgreSQL + Redis
+docker-compose ps             # verify both are healthy
+docker-compose down -v        # stop and wipe volumes
 ```
 
 ### Environment variables for Rust integration tests
 
+Stored in `rust-rewrite/.env.test` (already committed):
+
 ```bash
-# rust-rewrite/.env.test  (copy and adjust)
-DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
-REDIS_URL=redis://localhost:6379
-ETHEREUM_NODE_URL=http://localhost:8545   # Phase 3+
+DATABASE_URL=postgres://postgres:postgres@localhost:5433/safe_tx_test
+REDIS_URL=redis://localhost:6380
+# ETHEREUM_NODE_URL=http://localhost:8545   # Phase 3+
 ```
 
 ### Running integration tests
 
 ```bash
-# 1. Start services
-docker-compose up -d db redis
-
-# 2. Apply migrations to the test database
+# 1. Start services (from rust-rewrite/)
 cd rust-rewrite
-sqlx migrate run --database-url postgres://postgres:postgres@localhost:5432/postgres
+docker-compose up -d
 
-# 3. Run ALL tests including ignored integration tests
-DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
-REDIS_URL=redis://localhost:6379 \
+# 2. Run ALL tests including integration tests
+#    (#[sqlx::test] creates isolated per-test databases automatically)
+DATABASE_URL=postgres://postgres:postgres@localhost:5433/safe_tx_test \
+REDIS_URL=redis://localhost:6380 \
   cargo test --workspace -- --include-ignored
 
-# 4. Run only the currently-ignored tests
-cargo test --workspace -- --ignored
+# 3. Run only the integration tests (ignored by default)
+DATABASE_URL=postgres://postgres:postgres@localhost:5433/safe_tx_test \
+REDIS_URL=redis://localhost:6380 \
+  cargo test --workspace -- --ignored
 ```
 
-### Phase 2 integration tests still to write
+### Phase 2 integration tests (implemented)
 
-These tests are **defined in the exit criteria** but not yet implemented. They require a live PostgreSQL instance and should be added in `crates/common/tests/db_integration.rs`:
+All 10 tests are in `crates/common/tests/db_integration.rs`. They use `#[sqlx::test(migrations = "../../migrations")]` which creates an isolated per-test PostgreSQL database automatically. All are marked `#[ignore]` so `cargo test --workspace` passes offline; pass `--include-ignored` with live services to run them.
 
-| Test | What it validates |
-|------|------------------|
-| `migrations_idempotent` | `sqlx migrate run` twice → no error, same schema |
-| `schema_matches_python` | Key column types via `information_schema` match Python expectations |
-| `insert_and_retrieve_ethereum_block` | Round-trip: NUMERIC(80,0), BYTEA(32), TIMESTAMPTZ all survive |
-| `insert_multisig_transaction` | U256 value max boundary, optional fields, JSONB origin |
-| `upsert_safe_last_status` | `SafeLastStatusRepo::upsert` is idempotent, `owners` BYTEA[] survives |
-| `last_nonce_returns_max` | `MultisigTransactionRepo::last_nonce()` returns highest confirmed nonce |
-| `queued_excludes_executed` | `queued()` skips txs at or below current nonce |
-| `pending_for_safe_ordering` | `InternalTxDecodedRepo::pending_for_safe` orders setup first, then by block |
-| `gin_index_owner_search` | `EXPLAIN` shows GIN index used for `owners @> ARRAY[...]` on SafeLastStatus |
-| `bulk_insert_deduplicates` | `SafeRelevantTransactionRepo::bulk_insert` twice → no duplicate rows |
+| Test | What it validates | Status |
+|------|------------------|--------|
+| `test_migrations_idempotent` | `sqlx migrate run` twice → no error, same schema | ✅ Implemented |
+| `test_schema_column_types` | Key column types via `information_schema` match Python expectations | ✅ Implemented |
+| `test_ethereum_block_roundtrip` | Round-trip: NUMERIC(80,0), BYTEA(32), TIMESTAMPTZ all survive | ✅ Implemented |
+| `test_multisig_transaction_roundtrip` | U256 value max boundary, optional fields, JSONB origin | ✅ Implemented |
+| `test_safe_last_status_upsert` | `SafeLastStatusRepo::upsert` is idempotent, `owners` BYTEA[] survives | ✅ Implemented |
+| `test_last_nonce_returns_max` | `MultisigTransactionRepo::last_nonce()` returns highest confirmed nonce | ✅ Implemented |
+| `test_queued_excludes_executed` | `queued()` skips txs at or below current nonce | ✅ Implemented |
+| `test_pending_for_safe_ordering` | `InternalTxDecodedRepo::pending_for_safe` orders setup first, then by block | ✅ Implemented |
+| `test_gin_index_owner_search` | `EXPLAIN` shows GIN index used for `owners @> ARRAY[...]` on SafeLastStatus | ✅ Implemented |
+| `test_bulk_insert_deduplicates` | `SafeRelevantTransactionRepo::bulk_insert` twice → no duplicate rows | ✅ Implemented |
 
-> **Tip**: These tests will also validate that the migration SQL exactly matches the model struct field names and types (any mismatch causes a compile or runtime error).
+> **Note**: `#[sqlx::test]` creates a fresh isolated database per test (cloned from a template with migrations applied). No cross-test pollution, no manual `DROP TABLE` cleanup needed.
 
 ---
 

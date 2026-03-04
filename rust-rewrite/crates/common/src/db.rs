@@ -27,10 +27,12 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore] // Requires a running PostgreSQL instance
+    #[ignore = "requires PostgreSQL — run with docker-compose up -d"]
     async fn test_create_pool() {
+        // Hardcoded to match docker-compose.yml (5433 = host port for Postgres)
+        // Do NOT read DATABASE_URL from env — config tests mutate it in parallel.
         let config = AppConfig {
-            database_url: "postgres://localhost/test".to_string(),
+            database_url: "postgres://postgres:postgres@localhost:5433/safe_tx_test".to_string(),
             ethereum_node_url: None,
             ethereum_tracing_node_url: None,
             eth_l2_network: true,
@@ -38,7 +40,7 @@ mod tests {
             celery_broker_url: None,
             events_queue_url: None,
             events_queue_exchange_name: "safe-transactions".to_string(),
-            redis_url: "redis://localhost:6379".to_string(),
+            redis_url: "redis://localhost:6380".to_string(),
             db_min_conns: 1,
             db_max_conns: 5,
             db_statement_timeout_ms: 60000,

@@ -246,7 +246,7 @@ async fn test_multisig_transaction_roundtrip(pool: PgPool) {
 
     sqlx::query(
         "INSERT INTO history_multisigtransaction
-             (safe_tx_hash, safe, to, value, operation, safe_tx_gas, base_gas,
+             (safe_tx_hash, safe, \"to\", value, operation, safe_tx_gas, base_gas,
               gas_price, nonce, origin, trusted, ethereum_tx_id, created, modified)
          VALUES ($1, $2, $3, $4, 0, '0', '0', '0', '0', $5, false, $6, NOW(), NOW())",
     )
@@ -355,7 +355,7 @@ async fn test_last_nonce_returns_max(pool: PgPool) {
         insert_tx(&pool, &eth_hash, 1).await;
         sqlx::query(
             "INSERT INTO history_multisigtransaction
-                 (safe_tx_hash, safe, to, value, operation, safe_tx_gas, base_gas,
+                 (safe_tx_hash, safe, \"to\", value, operation, safe_tx_gas, base_gas,
                   gas_price, nonce, origin, trusted, ethereum_tx_id, created, modified)
              VALUES ($1, $2, $3, '0', 0, '0', '0', '0', $4, '{}', true, $5, NOW(), NOW())",
         )
@@ -372,7 +372,7 @@ async fn test_last_nonce_returns_max(pool: PgPool) {
     // Insert 1 unexecuted tx with nonce 10 — must NOT count
     sqlx::query(
         "INSERT INTO history_multisigtransaction
-             (safe_tx_hash, safe, to, value, operation, safe_tx_gas, base_gas,
+             (safe_tx_hash, safe, \"to\", value, operation, safe_tx_gas, base_gas,
               gas_price, nonce, origin, trusted, created, modified)
          VALUES ($1, $2, $3, '0', 0, '0', '0', '0', '10', '{}', false, NOW(), NOW())",
     )
@@ -401,7 +401,7 @@ async fn test_queued_excludes_executed(pool: PgPool) {
     insert_tx(&pool, &eth_hash, 1).await;
     sqlx::query(
         "INSERT INTO history_multisigtransaction
-             (safe_tx_hash, safe, to, value, operation, safe_tx_gas, base_gas,
+             (safe_tx_hash, safe, \"to\", value, operation, safe_tx_gas, base_gas,
               gas_price, nonce, origin, trusted, ethereum_tx_id, created, modified)
          VALUES ($1, $2, $3, '0', 0, '0', '0', '0', '5', '{}', true, $4, NOW(), NOW())",
     )
@@ -417,7 +417,7 @@ async fn test_queued_excludes_executed(pool: PgPool) {
     for (i, nonce) in [(0xB0u8, 3i64), (0xB1, 5), (0xB2, 6), (0xB3, 9)] {
         sqlx::query(
             "INSERT INTO history_multisigtransaction
-                 (safe_tx_hash, safe, to, value, operation, safe_tx_gas, base_gas,
+                 (safe_tx_hash, safe, \"to\", value, operation, safe_tx_gas, base_gas,
                   gas_price, nonce, origin, trusted, created, modified)
              VALUES ($1, $2, $3, '0', 0, '0', '0', '0', $4, '{}', false, NOW(), NOW())",
         )

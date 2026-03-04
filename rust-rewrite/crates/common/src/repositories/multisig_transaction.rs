@@ -13,11 +13,13 @@ impl<'a> MultisigTransactionRepo<'a> {
     ///
     /// Equivalent to Python's `MultisigTransactionManager.last_nonce()`.
     pub async fn last_nonce(&self, safe: &[u8]) -> Result<Option<BigDecimal>, AppError> {
+        // Python equivalent: filter(ethereum_tx__isnull=False) — only executed txs
         let row = sqlx::query_as::<_, (Option<BigDecimal>,)>(
             r#"
             SELECT MAX(nonce)
             FROM history_multisigtransaction
             WHERE safe = $1
+              AND ethereum_tx_id IS NOT NULL
             "#,
         )
         .bind(safe)
