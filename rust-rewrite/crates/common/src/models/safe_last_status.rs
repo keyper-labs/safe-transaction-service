@@ -1,6 +1,6 @@
 use sqlx::types::BigDecimal;
 
-/// Maps to the `history_safelastatus` table.
+/// Maps to the `history_safelaststatus` table.
 /// Stores the most recent Safe state (one row per Safe address).
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SafeLastStatus {

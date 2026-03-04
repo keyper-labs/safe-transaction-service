@@ -174,11 +174,11 @@ async fn test_schema_column_types(pool: PgPool) {
     );
     assert_eq!(cols["confirmed"], "boolean");
 
-    // Check address columns in history_safelastatus
+    // Check address columns in history_safelaststatus
     let addr_rows = sqlx::query(
         "SELECT column_name, data_type
          FROM information_schema.columns
-         WHERE table_name = 'history_safelastatus' AND column_name = 'address'",
+         WHERE table_name = 'history_safelaststatus' AND column_name = 'address'",
     )
     .fetch_one(&pool)
     .await
@@ -305,7 +305,7 @@ async fn test_safe_last_status_upsert(pool: PgPool) {
     // First upsert — creates
     repo.upsert(&status).await.unwrap();
     let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM history_safelastatus WHERE address = $1")
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_safelaststatus WHERE address = $1")
             .bind(&safe_addr)
             .fetch_one(&pool)
             .await
@@ -328,7 +328,7 @@ async fn test_safe_last_status_upsert(pool: PgPool) {
     repo.upsert(&status2).await.unwrap();
 
     let count2: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM history_safelastatus WHERE address = $1")
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_safelaststatus WHERE address = $1")
             .bind(&safe_addr)
             .fetch_one(&pool)
             .await
@@ -538,7 +538,7 @@ async fn test_bulk_insert_deduplicates(pool: PgPool) {
     let inserted2 = repo.bulk_insert(&txs).await.unwrap();
 
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM history_saferelevantransaction WHERE safe = $1",
+        "SELECT COUNT(*) FROM history_saferelevanttransaction WHERE safe = $1",
     )
     .bind(&safe_addr)
     .fetch_one(&pool)
@@ -556,7 +556,7 @@ async fn test_bulk_insert_deduplicates(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn test_gin_index_owner_search(pool: PgPool) {
     let plan: String = sqlx::query_scalar(
-        "EXPLAIN SELECT * FROM history_safelastatus WHERE owners @> ARRAY[$1::bytea]",
+        "EXPLAIN SELECT * FROM history_safelaststatus WHERE owners @> ARRAY[$1::bytea]",
     )
     .bind(addr(0x01))
     .fetch_one(&pool)

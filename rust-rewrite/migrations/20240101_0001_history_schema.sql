@@ -21,8 +21,8 @@
 --
 -- Table naming: history_{model_class_name_lowercase}
 -- Note: Django typos preserved:
---   history_safelastatus   (not safelaststatus)
---   history_saferelevantransaction (not saferelevant*a*transaction)
+--   history_safelaststatus   (not safelaststatus)
+--   history_saferelevanttransaction (not saferelevant*a*transaction)
 -- =============================================================================
 
 -- =============================================================================
@@ -393,10 +393,10 @@ CREATE INDEX IF NOT EXISTS history_safestatus_address_nonce_idx
 
 
 -- =============================================================================
--- 12. history_safelastatus  (SafeStatusBase; address is PK)
--- NOTE: Django typo preserved — "safelastatus" not "safelaststatus"
+-- 12. history_safelaststatus  (SafeStatusBase; address is PK)
+-- NOTE: Django typo preserved — "safelaststatus" not "safelaststatus"
 -- =============================================================================
-CREATE TABLE IF NOT EXISTS history_safelastatus (
+CREATE TABLE IF NOT EXISTS history_safelaststatus (
     address          BYTEA          PRIMARY KEY,  -- 20 bytes
     internal_tx_id   BIGINT         NOT NULL UNIQUE REFERENCES history_internaltx(id) ON DELETE CASCADE,
     owners           BYTEA[]        NOT NULL,
@@ -409,18 +409,18 @@ CREATE TABLE IF NOT EXISTS history_safelastatus (
 );
 
 -- GIN indexes for array containment queries
-CREATE INDEX IF NOT EXISTS history_safelastatus_owners_gin
-    ON history_safelastatus USING GIN (owners);
+CREATE INDEX IF NOT EXISTS history_safelaststatus_owners_gin
+    ON history_safelaststatus USING GIN (owners);
 
-CREATE INDEX IF NOT EXISTS history_safelastatus_enabled_modules_gin
-    ON history_safelastatus USING GIN (enabled_modules);
+CREATE INDEX IF NOT EXISTS history_safelaststatus_enabled_modules_gin
+    ON history_safelaststatus USING GIN (enabled_modules);
 
 
 -- =============================================================================
--- 13. history_saferelevantransaction
--- NOTE: Django typo preserved — "saferelevantransaction" (missing 'a')
+-- 13. history_saferelevanttransaction
+-- NOTE: Django typo preserved — "saferelevanttransaction" (Django lowercases SafeRelevantTransaction → double-t at the junction)
 -- =============================================================================
-CREATE TABLE IF NOT EXISTS history_saferelevantransaction (
+CREATE TABLE IF NOT EXISTS history_saferelevanttransaction (
     id              BIGSERIAL   PRIMARY KEY,
     timestamp       TIMESTAMPTZ NOT NULL,
     ethereum_tx_id  BYTEA       NOT NULL REFERENCES history_ethereumtx(tx_hash) ON DELETE CASCADE,
@@ -428,14 +428,14 @@ CREATE TABLE IF NOT EXISTS history_saferelevantransaction (
 );
 
 -- Unique constraint (ethereum_tx_id, safe) — enforced by unique_together in Django
-ALTER TABLE history_saferelevantransaction
-    ADD CONSTRAINT history_saferelevantransaction_ethereum_tx_id_safe_key
+ALTER TABLE history_saferelevanttransaction
+    ADD CONSTRAINT history_saferelevanttransaction_ethereum_tx_id_safe_key
     UNIQUE (ethereum_tx_id, safe);
 
 -- Index for listing safe transactions sorted by timestamp
 -- Named history_saf_safe_3768a5_idx (from migration 0086)
 CREATE INDEX IF NOT EXISTS history_saf_safe_3768a5_idx
-    ON history_saferelevantransaction (safe, timestamp DESC);
+    ON history_saferelevanttransaction (safe, timestamp DESC);
 
 
 -- =============================================================================

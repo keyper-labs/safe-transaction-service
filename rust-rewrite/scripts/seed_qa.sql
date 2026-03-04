@@ -58,7 +58,7 @@ VALUES (
 ON CONFLICT DO NOTHING;
 
 -- 3. history_internaltx (FK: ethereum_tx_id -> history_ethereumtx.tx_hash)
---    Needed for history_safelastatus.internal_tx_id
+--    Needed for history_safelaststatus.internal_tx_id
 INSERT INTO history_internaltx (
     id, ethereum_tx_id, timestamp, block_number, _from, gas, data,
     "to", value, gas_used, contract_address, code, output,
@@ -111,8 +111,8 @@ VALUES (
 )
 ON CONFLICT DO NOTHING;
 
--- 6. history_safelastatus (FK: address -> history_safecontract.address; FK: internal_tx_id -> history_internaltx.id)
-INSERT INTO history_safelastatus (
+-- 6. history_safelaststatus (FK: address -> history_safecontract.address; FK: internal_tx_id -> history_internaltx.id)
+INSERT INTO history_safelaststatus (
     address, internal_tx_id, owners, threshold, nonce,
     master_copy, fallback_handler, guard, enabled_modules
 )
@@ -177,9 +177,9 @@ VALUES (
 )
 ON CONFLICT DO NOTHING;
 
--- 9. history_saferelevantransaction (FK: ethereum_tx_id -> history_ethereumtx.tx_hash; FK: safe -> ...)
+-- 9. history_saferelevanttransaction (FK: ethereum_tx_id -> history_ethereumtx.tx_hash; FK: safe -> ...)
 --    Note: Django typo preserved — "saferelevantransaction" (missing 'a')
-INSERT INTO history_saferelevantransaction (ethereum_tx_id, timestamp, safe)
+INSERT INTO history_saferelevanttransaction (ethereum_tx_id, timestamp, safe)
 VALUES (
     '\xbbbb000000000000000000000000000000000000000000000000000000000000',
     '2024-01-01T00:00:00Z',

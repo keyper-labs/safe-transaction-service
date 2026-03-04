@@ -1,7 +1,7 @@
 use crate::errors::AppError;
 use crate::models::safe_relevant_transaction::SafeRelevantTransaction;
 
-/// Repository for `history_saferelevantransaction` table operations.
+/// Repository for `history_saferelevanttransaction` table operations.
 /// NOTE: Django typo preserved — "saferelevantransaction" (missing 'a' vs "saferelevant**a**transaction").
 pub struct SafeRelevantTransactionRepo<'a> {
     pub pool: &'a sqlx::PgPool,
@@ -21,7 +21,7 @@ impl<'a> SafeRelevantTransactionRepo<'a> {
 
         // Build a single multi-row INSERT for efficiency.
         let mut query = String::from(
-            "INSERT INTO history_saferelevantransaction \
+            "INSERT INTO history_saferelevanttransaction \
              (timestamp, ethereum_tx_id, safe) VALUES ",
         );
 
@@ -57,7 +57,7 @@ impl<'a> SafeRelevantTransactionRepo<'a> {
         offset: i64,
     ) -> Result<(i64, Vec<SafeRelevantTransaction>), AppError> {
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM history_saferelevantransaction WHERE safe = $1",
+            "SELECT COUNT(*) FROM history_saferelevanttransaction WHERE safe = $1",
         )
         .bind(safe)
         .fetch_one(self.pool)
@@ -66,7 +66,7 @@ impl<'a> SafeRelevantTransactionRepo<'a> {
         let rows = sqlx::query_as::<_, SafeRelevantTransaction>(
             r#"
             SELECT *
-            FROM history_saferelevantransaction
+            FROM history_saferelevanttransaction
             WHERE safe = $1
             ORDER BY timestamp DESC
             LIMIT $2 OFFSET $3
