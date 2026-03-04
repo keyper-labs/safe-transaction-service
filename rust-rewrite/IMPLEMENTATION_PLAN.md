@@ -16,12 +16,12 @@
 | **2** | Database Layer | ✅ Complete | 33 unit + 10 integration pass (45 total) |
 | **3** | Blockchain Indexing Engine | ✅ Complete | 36 pass (29 unit + 7 integration) |
 | **4** | REST API — Core Endpoints | ✅ Complete | ~116 unit (offline) + 68 API integration = 184 pass |
-| **5** | Background Worker System | ⬜ Not started | — |
+| **5** | Background Worker System | ✅ Complete | 23 worker unit tests; 237 total pass |
 | **6** | Secondary Apps | ⬜ Not started | — |
 | **7** | Event Bus & Real-Time Publishing | ⬜ Not started | — |
 | **8** | Production Hardening | ⬜ Not started | — |
 
-**Current total**: ~116 unit tests (offline) + 85 integration tests (with docker-compose), 0 failing
+**Current total**: ~237 unit tests (offline) + 80 integration tests (with docker-compose), 0 failing
 
 ---
 
@@ -1107,7 +1107,9 @@ async fn api_response_parity_with_python() {
 
 ---
 
-## Phase 5 — Background Worker System (`crates/worker`)
+## Phase 5 — Background Worker System (`crates/worker`) ✅ COMPLETE
+
+> **Commit**: `ee780430` · **Tests**: 23 worker unit tests; 237 total workspace tests pass
 
 **Goal**: Replace Celery + gevent + django_celery_beat + RabbitMQ with [apalis](https://github.com/geofmureithi/apalis) — a type-safe, tower-middleware-based job queue for Rust. All periodic and triggered indexing tasks run correctly, with a monitoring dashboard and graceful shutdown.
 
