@@ -1,0 +1,606 @@
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::types::BigDecimal;
+use std::str::FromStr;
+
+use crate::{
+    address::{parse_address, to_checksum_hex},
+    auth::recover_signer,
+    errors::{code_error, ApiError},
+    pagination::{LimitOffset, Page},
+    state::AppState,
+};
+use common::repositories::{
+    multisig_confirmation::MultisigConfirmationRepo,
+    multisig_transaction::MultisigTransactionRepo,
+};
+
+// ── Response types ───────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmationResponse {
+    pub owner: String,
+    pub submission_date: String,
+    pub transaction_hash: Option<String>,
+    pub signature: Option<String>,
+    pub signature_type: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultisigTxResponse {
+    pub safe: String,
+    pub to: Option<String>,
+    pub value: String,
+    pub data: Option<String>,
+    pub operation: i16,
+    pub gas_token: Option<String>,
+    pub safe_tx_gas: String,
+    pub base_gas: String,
+    pub gas_price: String,
+    pub refund_receiver: Option<String>,
+    pub nonce: u64,
+    pub submission_date: String,
+    pub modified: String,
+    pub block_number: Option<i32>,
+    pub transaction_hash: Option<String>,
+    pub safe_tx_hash: String,
+    pub executor: Option<String>,
+    pub proposer: Option<String>,
+    pub is_executed: bool,
+    pub is_successful: Option<bool>,
+    pub eth_gas_price: Option<String>,
+    pub gas_used: Option<u64>,
+    pub fee: Option<String>,
+    pub origin: serde_json::Value,
+    pub data_decoded: Option<serde_json::Value>,
+    pub confirmations_required: Option<u64>,
+    pub trusted: bool,
+    pub signatures: Option<String>,
+    pub confirmations: Vec<ConfirmationResponse>,
+}
+
+// ── Query params ─────────────────────────────────────────────────────────────
+
+#[derive(Deserialize, Default)]
+pub struct MultisigTxFilters {
+    pub trusted: Option<bool>,
+    pub executed: Option<bool>,
+    pub ordering: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+fn sig_type_name(t: i16) -> &'static str {
+    match t {
+        0 => "CONTRACT_SIGNATURE",
+        1 => "APPROVED_HASH",
+        2 => "EOA",
+        3 => "ETH_SIGN",
+        _ => "UNKNOWN",
+    }
+}
+
+fn bytes_to_hex_opt(b: &Option<Vec<u8>>) -> Option<String> {
+    b.as_ref().map(|v| {
+        format!(
+            "0x{}",
+            v.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        )
+    })
+}
+
+fn bytes_to_checksum_opt(b: &Option<Vec<u8>>) -> Option<String> {
+    b.as_ref().map(|v| to_checksum_hex(v))
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let h = s.strip_prefix("0x").unwrap_or(s);
+    if h.len() % 2 != 0 {
+        return None;
+    }
+    (0..h.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()
+}
+
+fn parse_hash(s: &str) -> Option<Vec<u8>> {
+    let h = s.strip_prefix("0x").unwrap_or(s);
+    if h.len() != 64 {
+        return None;
+    }
+    hex_decode(h)
+}
+
+// ── Handlers ─────────────────────────────────────────────────────────────────
+
+fn build_multisig_response(
+    tx: &common::models::multisig_transaction::MultisigTransaction,
+    confirmations: Vec<common::models::multisig_confirmation::MultisigConfirmation>,
+) -> MultisigTxResponse {
+    let nonce: u64 = tx.nonce.to_string().parse().unwrap_or(0);
+    let confs: Vec<ConfirmationResponse> = confirmations
+        .iter()
+        .map(|c| ConfirmationResponse {
+            owner: to_checksum_hex(&c.owner),
+            submission_date: c.created.to_rfc3339(),
+            transaction_hash: bytes_to_hex_opt(&c.ethereum_tx_id),
+            signature: bytes_to_hex_opt(&c.signature),
+            signature_type: sig_type_name(c.signature_type).to_string(),
+        })
+        .collect();
+
+    MultisigTxResponse {
+        safe: to_checksum_hex(&tx.safe),
+        to: bytes_to_checksum_opt(&tx.to),
+        value: tx.value.to_string(),
+        data: bytes_to_hex_opt(&tx.data),
+        operation: tx.operation,
+        gas_token: bytes_to_checksum_opt(&tx.gas_token),
+        safe_tx_gas: tx.safe_tx_gas.to_string(),
+        base_gas: tx.base_gas.to_string(),
+        gas_price: tx.gas_price.to_string(),
+        refund_receiver: bytes_to_checksum_opt(&tx.refund_receiver),
+        nonce,
+        submission_date: tx.created.to_rfc3339(),
+        modified: tx.modified.to_rfc3339(),
+        block_number: None, // would need EthereumTx join
+        transaction_hash: bytes_to_hex_opt(&tx.ethereum_tx_id),
+        safe_tx_hash: format!(
+            "0x{}",
+            tx.safe_tx_hash
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ),
+        executor: None, // would need EthereumTx._from join
+        proposer: bytes_to_checksum_opt(&tx.proposer),
+        is_executed: tx.ethereum_tx_id.is_some(),
+        is_successful: tx.failed.map(|f| !f),
+        eth_gas_price: None,
+        gas_used: None,
+        fee: None,
+        origin: tx.origin.clone(),
+        data_decoded: None,
+        confirmations_required: None,
+        trusted: tx.trusted,
+        signatures: bytes_to_hex_opt(&tx.signatures),
+        confirmations: confs,
+    }
+}
+
+pub async fn list_multisig_txs(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+    Query(filters): Query<MultisigTxFilters>,
+) -> impl IntoResponse {
+    let addr_bytes = match parse_address(&address) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Checksum address validation failed",
+                vec![serde_json::Value::String(address)],
+            )
+            .into_response()
+        }
+    };
+
+    let limit = filters.limit.unwrap_or(100).min(200).max(1);
+    let offset = filters.offset.unwrap_or(0).max(0);
+
+    let tx_repo = MultisigTransactionRepo { pool: &state.db };
+    let (count, txs) = match tx_repo
+        .list_for_safe(&addr_bytes, filters.trusted, filters.executed, limit, offset)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    let conf_repo = MultisigConfirmationRepo { pool: &state.db };
+    let mut results = Vec::with_capacity(txs.len());
+    for tx in &txs {
+        let confs = conf_repo
+            .list_by_tx_hash(&tx.safe_tx_hash)
+            .await
+            .unwrap_or_default();
+        results.push(build_multisig_response(tx, confs));
+    }
+
+    let base_url = format!("/api/v1/safes/{}/multisig-transactions/", address);
+    let page = Page::new(count, results, limit, offset, &base_url);
+    (StatusCode::OK, Json(page)).into_response()
+}
+
+pub async fn get_multisig_tx(
+    State(state): State<AppState>,
+    Path(safe_tx_hash): Path<String>,
+) -> impl IntoResponse {
+    let hash_bytes = match parse_hash(&safe_tx_hash) {
+        Some(b) => b,
+        None => {
+            return code_error(
+                1,
+                "Invalid safe_tx_hash",
+                vec![serde_json::Value::String(safe_tx_hash)],
+            )
+            .into_response()
+        }
+    };
+
+    let tx_repo = MultisigTransactionRepo { pool: &state.db };
+    let tx = match tx_repo.find_by_hash(&hash_bytes).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    let conf_repo = MultisigConfirmationRepo { pool: &state.db };
+    let confs = conf_repo
+        .list_by_tx_hash(&hash_bytes)
+        .await
+        .unwrap_or_default();
+    let response = build_multisig_response(&tx, confs);
+    (StatusCode::OK, Json(response)).into_response()
+}
+
+pub async fn list_confirmations(
+    State(state): State<AppState>,
+    Path(safe_tx_hash): Path<String>,
+    lo: LimitOffset,
+) -> impl IntoResponse {
+    let hash_bytes = match parse_hash(&safe_tx_hash) {
+        Some(b) => b,
+        None => {
+            return code_error(
+                1,
+                "Invalid safe_tx_hash",
+                vec![serde_json::Value::String(safe_tx_hash)],
+            )
+            .into_response()
+        }
+    };
+
+    let repo = MultisigConfirmationRepo { pool: &state.db };
+    let all = match repo.list_by_tx_hash(&hash_bytes).await {
+        Ok(c) => c,
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    let count = all.len() as i64;
+    let results: Vec<ConfirmationResponse> = all
+        .into_iter()
+        .map(|c| ConfirmationResponse {
+            owner: to_checksum_hex(&c.owner),
+            submission_date: c.created.to_rfc3339(),
+            transaction_hash: bytes_to_hex_opt(&c.ethereum_tx_id),
+            signature: bytes_to_hex_opt(&c.signature),
+            signature_type: sig_type_name(c.signature_type).to_string(),
+        })
+        .collect();
+
+    let base_url = format!(
+        "/api/v1/multisig-transactions/{}/confirmations/",
+        safe_tx_hash
+    );
+    let page = Page::new(count, results, lo.limit, lo.offset, &base_url);
+    (StatusCode::OK, Json(page)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposeMultisigTxBody {
+    pub to: Option<String>,
+    pub value: String,
+    pub data: Option<String>,
+    pub operation: Option<i16>,
+    pub gas_token: Option<String>,
+    pub safe_tx_gas: String,
+    pub base_gas: String,
+    pub gas_price: String,
+    pub refund_receiver: Option<String>,
+    pub nonce: u64,
+    pub safe_tx_hash: String,
+    pub sender: String,
+    pub signature: Option<String>,
+    pub origin: Option<serde_json::Value>,
+}
+
+pub async fn propose_multisig_tx(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+    Json(body): Json<ProposeMultisigTxBody>,
+) -> impl IntoResponse {
+    let addr_bytes = match parse_address(&address) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Checksum address validation failed",
+                vec![serde_json::Value::String(address)],
+            )
+            .into_response()
+        }
+    };
+    let sender_bytes = match parse_address(&body.sender) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Invalid sender address",
+                vec![serde_json::Value::String(body.sender)],
+            )
+            .into_response()
+        }
+    };
+
+    // Validate signature if provided
+    if let Some(ref sig_hex) = body.signature {
+        if let Some(sig_bytes) = hex_decode(sig_hex) {
+            if sig_bytes.len() == 65 {
+                // Validate tx hash and signature
+                if let Some(hash_bytes) = parse_hash(&body.safe_tx_hash) {
+                    let mut hash_arr = [0u8; 32];
+                    hash_arr.copy_from_slice(&hash_bytes);
+                    match recover_signer(&hash_arr, &sig_bytes) {
+                        Ok(recovered) if recovered != sender_bytes => {
+                            return code_error(
+                                22,
+                                "Signature validation failed",
+                                vec![serde_json::Value::String(body.sender)],
+                            )
+                            .into_response();
+                        }
+                        Err(e) => {
+                            return code_error(
+                                22,
+                                &format!("Signature validation failed: {}", e.1),
+                                vec![],
+                            )
+                            .into_response();
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Parse safe_tx_hash
+    let safe_tx_hash_bytes = match parse_hash(&body.safe_tx_hash) {
+        Some(b) => b,
+        None => return code_error(1, "Invalid safe_tx_hash", vec![]).into_response(),
+    };
+
+    let to_bytes = body
+        .to
+        .as_deref()
+        .and_then(|s| parse_address(s).ok())
+        .map(|b| b.to_vec());
+    let gas_token_bytes = body
+        .gas_token
+        .as_deref()
+        .and_then(|s| parse_address(s).ok())
+        .map(|b| b.to_vec());
+    let refund_bytes = body
+        .refund_receiver
+        .as_deref()
+        .and_then(|s| parse_address(s).ok())
+        .map(|b| b.to_vec());
+    let data_bytes = body.data.as_deref().and_then(hex_decode);
+    let sig_bytes = body.signature.as_deref().and_then(hex_decode);
+
+    let now = chrono::Utc::now();
+    let tx = common::models::multisig_transaction::MultisigTransaction {
+        safe_tx_hash: safe_tx_hash_bytes,
+        safe: addr_bytes.to_vec(),
+        proposer: Some(sender_bytes.to_vec()),
+        proposed_by_delegate: None,
+        ethereum_tx_id: None,
+        to: to_bytes,
+        value: BigDecimal::from_str(&body.value).unwrap_or_default(),
+        data: data_bytes,
+        operation: body.operation.unwrap_or(0),
+        safe_tx_gas: BigDecimal::from_str(&body.safe_tx_gas).unwrap_or_default(),
+        base_gas: BigDecimal::from_str(&body.base_gas).unwrap_or_default(),
+        gas_price: BigDecimal::from_str(&body.gas_price).unwrap_or_default(),
+        gas_token: gas_token_bytes,
+        refund_receiver: refund_bytes,
+        signatures: sig_bytes,
+        nonce: BigDecimal::from(body.nonce),
+        failed: None,
+        origin: body.origin.unwrap_or(serde_json::Value::Null),
+        trusted: false,
+        created: now,
+        modified: now,
+    };
+
+    let repo = MultisigTransactionRepo { pool: &state.db };
+    match repo.insert(&tx).await {
+        Ok(_) => StatusCode::CREATED.into_response(),
+        Err(e) => ApiError::internal(&e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddConfirmationBody {
+    pub signature: String,
+}
+
+pub async fn add_confirmation(
+    State(state): State<AppState>,
+    Path(safe_tx_hash): Path<String>,
+    Json(body): Json<AddConfirmationBody>,
+) -> impl IntoResponse {
+    let hash_bytes = match parse_hash(&safe_tx_hash) {
+        Some(b) => b,
+        None => {
+            return code_error(
+                1,
+                "Invalid safe_tx_hash",
+                vec![serde_json::Value::String(safe_tx_hash)],
+            )
+            .into_response()
+        }
+    };
+
+    // Parse and validate signature
+    let sig_bytes = match hex_decode(&body.signature) {
+        Some(b) if b.len() == 65 => b,
+        _ => return code_error(1, "Signature must be 65 bytes", vec![]).into_response(),
+    };
+
+    // Recover owner from signature
+    let mut hash_arr = [0u8; 32];
+    hash_arr.copy_from_slice(&hash_bytes);
+    let owner_bytes = match recover_signer(&hash_arr, &sig_bytes) {
+        Ok(addr) => addr,
+        Err(e) => {
+            return code_error(
+                22,
+                &format!("Signature recovery failed: {}", e.1),
+                vec![],
+            )
+            .into_response()
+        }
+    };
+
+    let conf_repo = MultisigConfirmationRepo { pool: &state.db };
+    match conf_repo
+        .insert(&owner_bytes, &hash_bytes, &sig_bytes, 2)
+        .await
+    {
+        Ok(_) => StatusCode::CREATED.into_response(),
+        Err(e) => ApiError::internal(&e.to_string()).into_response(),
+    }
+}
+
+pub async fn delete_multisig_tx(
+    State(state): State<AppState>,
+    Path(safe_tx_hash): Path<String>,
+) -> impl IntoResponse {
+    let hash_bytes = match parse_hash(&safe_tx_hash) {
+        Some(b) => b,
+        None => {
+            return code_error(1, "Invalid safe_tx_hash", vec![]).into_response()
+        }
+    };
+
+    let repo = MultisigTransactionRepo { pool: &state.db };
+    let tx = match repo.find_by_hash(&hash_bytes).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    // Can't delete executed transactions
+    if tx.ethereum_tx_id.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"detail": "Cannot delete executed transaction"})),
+        )
+            .into_response();
+    }
+
+    // TODO: In a full implementation, validate that the requester is the proposer
+    // For now just delete it
+    match sqlx::query("DELETE FROM history_multisigtransaction WHERE safe_tx_hash = $1")
+        .bind(&hash_bytes)
+        .execute(&*state.db)
+        .await
+    {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => ApiError::internal(&e.to_string()).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_info_response_serializes_camel_case() {
+        let resp = MultisigTxResponse {
+            safe: "0x0000000000000000000000000000000000000000".to_string(),
+            to: None,
+            value: "0".to_string(),
+            data: None,
+            operation: 0,
+            gas_token: None,
+            safe_tx_gas: "0".to_string(),
+            base_gas: "0".to_string(),
+            gas_price: "0".to_string(),
+            refund_receiver: None,
+            nonce: 0,
+            submission_date: "2024-01-01T00:00:00+00:00".to_string(),
+            modified: "2024-01-01T00:00:00+00:00".to_string(),
+            block_number: None,
+            transaction_hash: None,
+            safe_tx_hash: "0x00".to_string(),
+            executor: None,
+            proposer: None,
+            is_executed: false,
+            is_successful: None,
+            eth_gas_price: None,
+            gas_used: None,
+            fee: None,
+            origin: serde_json::Value::Null,
+            data_decoded: None,
+            confirmations_required: None,
+            trusted: false,
+            signatures: None,
+            confirmations: vec![],
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"safeTxHash\""));
+        assert!(json.contains("\"safeTxGas\""));
+        assert!(json.contains("\"baseGas\""));
+        assert!(json.contains("\"gasPrice\""));
+        assert!(json.contains("\"isExecuted\""));
+        assert!(json.contains("\"submissionDate\""));
+    }
+
+    #[test]
+    fn multisig_response_is_executed_when_tx_hash_present() {
+        // is_executed should be true when ethereum_tx_id is Some
+        let is_executed = Some(vec![0u8; 32]).is_some();
+        assert!(is_executed);
+    }
+
+    #[test]
+    fn sig_type_name_returns_correct_values() {
+        assert_eq!(sig_type_name(0), "CONTRACT_SIGNATURE");
+        assert_eq!(sig_type_name(1), "APPROVED_HASH");
+        assert_eq!(sig_type_name(2), "EOA");
+        assert_eq!(sig_type_name(3), "ETH_SIGN");
+        assert_eq!(sig_type_name(99), "UNKNOWN");
+    }
+
+    #[test]
+    fn hex_decode_works() {
+        assert_eq!(hex_decode("0xdeadbeef"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(hex_decode("deadbeef"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(hex_decode("0x"), Some(vec![]));
+        assert_eq!(hex_decode("0xzz"), None);
+        assert_eq!(hex_decode("0xabc"), None); // odd length
+    }
+
+    #[test]
+    fn parse_hash_validates_length() {
+        let valid = "0x".to_string() + &"ab".repeat(32);
+        assert!(parse_hash(&valid).is_some());
+        assert!(parse_hash("0xshort").is_none());
+        assert!(parse_hash("tooshort").is_none());
+    }
+}

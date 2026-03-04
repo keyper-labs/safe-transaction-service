@@ -1,4 +1,10 @@
+pub mod delegate;
+pub mod indexing;
 pub mod internal_tx_decoded;
+pub mod module_transaction;
+pub mod multisig_confirmation;
 pub mod multisig_transaction;
+pub mod safe_contract;
 pub mod safe_last_status;
 pub mod safe_relevant_transaction;
+pub mod transfer;

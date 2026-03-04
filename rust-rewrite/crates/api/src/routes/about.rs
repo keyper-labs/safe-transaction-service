@@ -1,8 +1,12 @@
 use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::Json;
 use serde::Serialize;
 
+use crate::errors::ApiError;
 use crate::state::AppState;
+use common::repositories::indexing::IndexingRepo;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +36,68 @@ pub async fn about(State(state): State<AppState>) -> Json<AboutResponse> {
             eth_reorg_blocks: state.config.eth_reorg_blocks,
         },
     })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexingStatusResponse {
+    pub current_block_number: Option<i64>,
+    pub erc20_block_number: Option<i64>,
+    pub master_copies_block_number: Option<i64>,
+    pub synced: bool,
+}
+
+pub async fn indexing_status(State(state): State<AppState>) -> impl IntoResponse {
+    let repo = IndexingRepo { pool: &state.db };
+    match repo.get_status().await {
+        Ok(status) => {
+            let response = IndexingStatusResponse {
+                current_block_number: status.current_block_number,
+                erc20_block_number: status.erc20_block_number,
+                master_copies_block_number: status.master_copies_block_number,
+                synced: status.synced,
+            };
+            (StatusCode::OK, Json(response)).into_response()
+        }
+        Err(e) => ApiError::internal(&e.to_string()).into_response(),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingletonResponse {
+    pub address: String,
+    pub version: String,
+    pub deployer: String,
+    pub deployed_block_number: i32,
+    pub last_indexed_block_number: Option<i32>,
+    pub l2: bool,
+}
+
+pub async fn singletons(State(state): State<AppState>) -> impl IntoResponse {
+    let result = sqlx::query_as::<_, common::models::safe_master_copy::SafeMasterCopy>(
+        "SELECT * FROM history_safemastercopy ORDER BY version",
+    )
+    .fetch_all(&*state.db)
+    .await;
+
+    match result {
+        Ok(copies) => {
+            let response: Vec<SingletonResponse> = copies
+                .iter()
+                .map(|mc| SingletonResponse {
+                    address: crate::address::to_checksum_hex(&mc.address),
+                    version: mc.version.clone(),
+                    deployer: mc.deployer.clone(),
+                    deployed_block_number: mc.initial_block_number,
+                    last_indexed_block_number: mc.tx_block_number,
+                    l2: mc.l2,
+                })
+                .collect();
+            (StatusCode::OK, Json(response)).into_response()
+        }
+        Err(e) => ApiError::internal(&e.to_string()).into_response(),
+    }
 }
 
 #[cfg(test)]

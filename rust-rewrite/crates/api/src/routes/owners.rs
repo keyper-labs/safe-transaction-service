@@ -1,0 +1,345 @@
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    address::{parse_address, to_checksum_hex},
+    auth::{personal_sign_hash, recover_signer},
+    errors::{code_error, ApiError},
+    pagination::Page,
+    state::AppState,
+};
+use common::repositories::{delegate::DelegateRepo, safe_last_status::SafeLastStatusRepo};
+
+// ── Safes by owner/module ────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+pub struct SafesResponse {
+    pub safes: Vec<String>,
+}
+
+pub async fn safes_by_owner(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+) -> impl IntoResponse {
+    let addr_bytes = match parse_address(&address) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Checksum address validation failed",
+                vec![serde_json::Value::String(address)],
+            )
+            .into_response()
+        }
+    };
+
+    let repo = SafeLastStatusRepo { pool: &state.db };
+    let safes = match repo.addresses_for_owner(&addr_bytes).await {
+        Ok(v) => v,
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    let response = SafesResponse {
+        safes: safes.iter().map(|b| to_checksum_hex(b)).collect(),
+    };
+    (StatusCode::OK, Json(response)).into_response()
+}
+
+pub async fn safes_by_module(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+) -> impl IntoResponse {
+    let addr_bytes = match parse_address(&address) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Checksum address validation failed",
+                vec![serde_json::Value::String(address)],
+            )
+            .into_response()
+        }
+    };
+
+    let repo = SafeLastStatusRepo { pool: &state.db };
+    let safes = match repo.addresses_for_module(&addr_bytes).await {
+        Ok(v) => v,
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    let response = SafesResponse {
+        safes: safes.iter().map(|b| to_checksum_hex(b)).collect(),
+    };
+    (StatusCode::OK, Json(response)).into_response()
+}
+
+// ── Delegates ────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct DelegateFilters {
+    pub safe: Option<String>,
+    pub delegate: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegateResponse {
+    pub safe: Option<String>,
+    pub delegate: String,
+    pub delegator: String,
+    pub label: String,
+    pub expiry_date: Option<String>,
+}
+
+pub async fn list_delegates(
+    State(state): State<AppState>,
+    Query(filters): Query<DelegateFilters>,
+) -> impl IntoResponse {
+    let safe_bytes = filters
+        .safe
+        .as_deref()
+        .and_then(|s| parse_address(s).ok())
+        .map(|b| b.to_vec());
+    let delegate_bytes = filters
+        .delegate
+        .as_deref()
+        .and_then(|s| parse_address(s).ok())
+        .map(|b| b.to_vec());
+
+    let limit = filters.limit.unwrap_or(100).min(200).max(1);
+    let offset = filters.offset.unwrap_or(0).max(0);
+
+    let repo = DelegateRepo { pool: &state.db };
+    let delegates = match repo
+        .list(safe_bytes.as_deref(), delegate_bytes.as_deref())
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    let count = delegates.len() as i64;
+    let results: Vec<DelegateResponse> = delegates
+        .into_iter()
+        .map(|d| DelegateResponse {
+            safe: d.safe_contract_id.as_ref().map(|b| to_checksum_hex(b)),
+            delegate: to_checksum_hex(&d.delegate),
+            delegator: to_checksum_hex(&d.delegator),
+            label: d.label,
+            expiry_date: d.expiry_date.map(|dt| dt.to_rfc3339()),
+        })
+        .collect();
+
+    let base_url = "/api/v1/delegates/";
+    let page = Page::new(count, results, limit, offset, base_url);
+    (StatusCode::OK, Json(page)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateDelegateBody {
+    pub safe: Option<String>,
+    pub delegate: String,
+    pub delegator: String,
+    pub label: String,
+    pub signature: String,
+}
+
+pub async fn create_delegate(
+    State(state): State<AppState>,
+    Json(body): Json<CreateDelegateBody>,
+) -> impl IntoResponse {
+    let delegate_bytes = match parse_address(&body.delegate) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Invalid delegate address",
+                vec![serde_json::Value::String(body.delegate)],
+            )
+            .into_response()
+        }
+    };
+    let delegator_bytes = match parse_address(&body.delegator) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Invalid delegator address",
+                vec![serde_json::Value::String(body.delegator)],
+            )
+            .into_response()
+        }
+    };
+    let safe_bytes = body
+        .safe
+        .as_deref()
+        .and_then(|s| parse_address(s).ok())
+        .map(|b| b.to_vec());
+
+    // Validate signature: delegator signs the delegate address
+    let sig_str = body
+        .signature
+        .strip_prefix("0x")
+        .unwrap_or(&body.signature);
+    if sig_str.len() == 130 {
+        let mut sig_bytes = vec![0u8; 65];
+        for (i, chunk) in sig_str.as_bytes().chunks(2).enumerate() {
+            if let Ok(b) =
+                u8::from_str_radix(std::str::from_utf8(chunk).unwrap_or("zz"), 16)
+            {
+                sig_bytes[i] = b;
+            }
+        }
+        let hash = personal_sign_hash(&delegate_bytes);
+        match recover_signer(&hash, &sig_bytes) {
+            Ok(recovered) if recovered != delegator_bytes => {
+                return code_error(22, "Signature validation failed", vec![])
+                    .into_response();
+            }
+            Err(e) => {
+                return code_error(
+                    22,
+                    &format!("Signature validation failed: {}", e.1),
+                    vec![],
+                )
+                .into_response();
+            }
+            Ok(_) => {}
+        }
+    }
+
+    let repo = DelegateRepo { pool: &state.db };
+    match repo
+        .insert(
+            safe_bytes.as_deref(),
+            &delegate_bytes,
+            &delegator_bytes,
+            &body.label,
+        )
+        .await
+    {
+        Ok(_) => StatusCode::CREATED.into_response(),
+        Err(e) => ApiError::internal(&e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteDelegateBody {
+    pub safe: Option<String>,
+    pub delegator: String,
+    pub signature: String,
+}
+
+pub async fn delete_delegate(
+    State(state): State<AppState>,
+    Path(delegate_address): Path<String>,
+    Json(body): Json<DeleteDelegateBody>,
+) -> impl IntoResponse {
+    let delegate_bytes = match parse_address(&delegate_address) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Checksum address validation failed",
+                vec![serde_json::Value::String(delegate_address)],
+            )
+            .into_response()
+        }
+    };
+    let delegator_bytes = match parse_address(&body.delegator) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Invalid delegator address",
+                vec![serde_json::Value::String(body.delegator)],
+            )
+            .into_response()
+        }
+    };
+    let safe_bytes = body
+        .safe
+        .as_deref()
+        .and_then(|s| parse_address(s).ok())
+        .map(|b| b.to_vec());
+
+    // Validate signature
+    let sig_str = body
+        .signature
+        .strip_prefix("0x")
+        .unwrap_or(&body.signature);
+    if sig_str.len() == 130 {
+        let mut sig_bytes = vec![0u8; 65];
+        for (i, chunk) in sig_str.as_bytes().chunks(2).enumerate() {
+            if let Ok(b) =
+                u8::from_str_radix(std::str::from_utf8(chunk).unwrap_or("zz"), 16)
+            {
+                sig_bytes[i] = b;
+            }
+        }
+        let hash = personal_sign_hash(&delegate_bytes);
+        match recover_signer(&hash, &sig_bytes) {
+            Ok(recovered) if recovered != delegator_bytes => {
+                return code_error(22, "Signature validation failed", vec![])
+                    .into_response();
+            }
+            Err(e) => {
+                return code_error(
+                    22,
+                    &format!("Signature validation failed: {}", e.1),
+                    vec![],
+                )
+                .into_response();
+            }
+            Ok(_) => {}
+        }
+    }
+
+    let repo = DelegateRepo { pool: &state.db };
+    match repo
+        .delete(safe_bytes.as_deref(), &delegate_bytes, &delegator_bytes)
+        .await
+    {
+        Ok(0) => StatusCode::NOT_FOUND.into_response(),
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => ApiError::internal(&e.to_string()).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safes_response_serializes() {
+        let resp = SafesResponse {
+            safes: vec![
+                "0x0000000000000000000000000000000000000001".to_string(),
+            ],
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"safes\""));
+    }
+
+    #[test]
+    fn delegate_response_serializes_camel_case() {
+        let resp = DelegateResponse {
+            safe: None,
+            delegate: "0x0000000000000000000000000000000000000001".to_string(),
+            delegator: "0x0000000000000000000000000000000000000002".to_string(),
+            label: "test".to_string(),
+            expiry_date: None,
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"expiryDate\""));
+    }
+}

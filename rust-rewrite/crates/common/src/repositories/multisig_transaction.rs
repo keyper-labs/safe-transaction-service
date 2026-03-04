@@ -75,6 +75,58 @@ impl<'a> MultisigTransactionRepo<'a> {
         Ok(tx)
     }
 
+    /// Returns paginated multisig transactions for a Safe with optional filters.
+    ///
+    /// - `trusted`: if Some, filter by `trusted` column
+    /// - `executed`: if Some(true), only executed (ethereum_tx_id IS NOT NULL);
+    ///   if Some(false), only pending (ethereum_tx_id IS NULL)
+    ///
+    /// Returns `(total_count, rows)`.
+    pub async fn list_for_safe(
+        &self,
+        safe: &[u8],
+        trusted: Option<bool>,
+        executed: Option<bool>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(i64, Vec<MultisigTransaction>), AppError> {
+        let (count,): (i64,) = sqlx::query_as(
+            r#"
+            SELECT COUNT(*)
+            FROM history_multisigtransaction
+            WHERE safe = $1
+              AND ($2::boolean IS NULL OR trusted = $2)
+              AND ($3::boolean IS NULL OR (ethereum_tx_id IS NOT NULL) = $3)
+            "#,
+        )
+        .bind(safe)
+        .bind(trusted)
+        .bind(executed)
+        .fetch_one(self.pool)
+        .await?;
+
+        let rows = sqlx::query_as::<_, MultisigTransaction>(
+            r#"
+            SELECT *
+            FROM history_multisigtransaction
+            WHERE safe = $1
+              AND ($2::boolean IS NULL OR trusted = $2)
+              AND ($3::boolean IS NULL OR (ethereum_tx_id IS NOT NULL) = $3)
+            ORDER BY nonce ASC, created DESC
+            LIMIT $4 OFFSET $5
+            "#,
+        )
+        .bind(safe)
+        .bind(trusted)
+        .bind(executed)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(self.pool)
+        .await?;
+
+        Ok((count, rows))
+    }
+
     /// Inserts a new off-chain multisig transaction proposal.
     ///
     /// Uses INSERT ... ON CONFLICT DO NOTHING to be idempotent.

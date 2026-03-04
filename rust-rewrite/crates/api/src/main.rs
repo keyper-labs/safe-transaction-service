@@ -5,8 +5,11 @@ use common::AppConfig;
 use tokio::net::TcpListener;
 use tracing::info;
 
+mod address;
+mod auth;
 mod errors;
 mod middleware;
+mod pagination;
 mod routes;
 mod state;
 

@@ -1,13 +1,77 @@
 pub mod about;
 pub mod health;
+pub mod multisig_txs;
+pub mod owners;
+pub mod safes;
+pub mod transactions;
 
-use axum::routing::get;
+use axum::routing::{delete, get};
 use axum::Router;
 
 use crate::state::AppState;
 
 pub fn v1_router() -> Router<AppState> {
-    Router::new().route("/about/", get(about::about))
+    Router::new()
+        .route("/about/", get(about::about))
+        .route("/about/indexing/", get(about::indexing_status))
+        .route("/about/singletons/", get(about::singletons))
+        .route(
+            "/owners/{address}/safes/",
+            get(owners::safes_by_owner),
+        )
+        .route(
+            "/modules/{address}/safes/",
+            get(owners::safes_by_module),
+        )
+        .route(
+            "/delegates/",
+            get(owners::list_delegates).post(owners::create_delegate),
+        )
+        .route(
+            "/delegates/{delegate_address}/",
+            delete(owners::delete_delegate),
+        )
+        // Safe info and creation
+        .route(
+            "/safes/{address}/",
+            get(safes::safe_info),
+        )
+        .route(
+            "/safes/{address}/creation/",
+            get(safes::safe_creation),
+        )
+        // Multisig transactions
+        .route(
+            "/safes/{address}/multisig-transactions/",
+            get(multisig_txs::list_multisig_txs).post(multisig_txs::propose_multisig_tx),
+        )
+        .route(
+            "/multisig-transactions/{safe_tx_hash}/",
+            get(multisig_txs::get_multisig_tx).delete(multisig_txs::delete_multisig_tx),
+        )
+        .route(
+            "/multisig-transactions/{safe_tx_hash}/confirmations/",
+            get(multisig_txs::list_confirmations).post(multisig_txs::add_confirmation),
+        )
+        // Transfers
+        .route(
+            "/safes/{address}/transfers/",
+            get(transactions::list_transfers),
+        )
+        .route(
+            "/safes/{address}/incoming-transfers/",
+            get(transactions::list_incoming_transfers),
+        )
+        // All transactions (combined view)
+        .route(
+            "/safes/{address}/all-transactions/",
+            get(transactions::all_transactions),
+        )
+        // Module transactions
+        .route(
+            "/safes/{address}/module-transactions/",
+            get(transactions::list_module_txs),
+        )
 }
 
 pub fn router() -> Router<AppState> {

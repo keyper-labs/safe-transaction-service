@@ -18,6 +18,9 @@ tracing-subscriber = { workspace = true }
 anyhow           = { workspace = true }
 sqlx             = { workspace = true }
 common           = { workspace = true }
+alloy-primitives = { workspace = true }
+k256             = { workspace = true }
+chrono           = { workspace = true }
 
 [dev-dependencies]
 tower = { workspace = true }
