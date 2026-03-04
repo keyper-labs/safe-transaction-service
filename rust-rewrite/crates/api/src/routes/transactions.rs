@@ -248,16 +248,30 @@ pub async fn all_transactions(
     let offset = lo.offset;
 
     let srt_repo = SafeRelevantTransactionRepo { pool: &state.db };
-    // list_for_safe returns Vec<SafeRelevantTransaction> without count
-    let page_items = match srt_repo.list_for_safe(&addr_bytes, limit, offset).await {
+    let (count, page_items) = match srt_repo.list_for_safe(&addr_bytes, limit, offset).await {
         Ok(r) => r,
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
 
-    // For each SafeRelevantTransaction, load transfers matching the ethereum_tx
+    // Batch-load all transfers for the tx ids on this page (single query)
     let transfer_repo = TransferRepo { pool: &state.db };
-    let mut results = Vec::new();
+    let tx_ids: Vec<Vec<u8>> = page_items.iter().map(|item| item.ethereum_tx_id.clone()).collect();
+    let all_transfers = transfer_repo
+        .list_by_tx_ids(&tx_ids)
+        .await
+        .unwrap_or_default();
 
+    // Group transfers by ethereum_tx_id
+    let mut transfers_by_tx: std::collections::HashMap<Vec<u8>, Vec<TransferResponse>> =
+        std::collections::HashMap::new();
+    for row in &all_transfers {
+        transfers_by_tx
+            .entry(row.ethereum_tx_id.clone())
+            .or_default()
+            .push(transfer_row_to_response(row));
+    }
+
+    let mut results = Vec::new();
     for item in &page_items {
         let tx_hash_hex: String = item
             .ethereum_tx_id
@@ -265,16 +279,8 @@ pub async fn all_transactions(
             .map(|b| format!("{b:02x}"))
             .collect();
 
-        // Load all transfers for this safe and filter by matching tx hash
-        let all_transfers = transfer_repo
-            .list_for_safe(&addr_bytes, 100, 0)
-            .await
-            .map(|(_, rows)| {
-                rows.into_iter()
-                    .filter(|r| r.ethereum_tx_id == item.ethereum_tx_id)
-                    .map(|ref r| transfer_row_to_response(r))
-                    .collect::<Vec<_>>()
-            })
+        let item_transfers = transfers_by_tx
+            .remove(&item.ethereum_tx_id)
             .unwrap_or_default();
 
         results.push(AllTxItem {
@@ -282,7 +288,7 @@ pub async fn all_transactions(
             execution_date: Some(item.timestamp.to_rfc3339()),
             transaction_hash: Some(format!("0x{tx_hash_hex}")),
             block_number: None,
-            transfers: all_transfers,
+            transfers: item_transfers,
             safe: Some(to_checksum_hex(&item.safe)),
             nonce: None,
             is_executed: None,
@@ -291,15 +297,6 @@ pub async fn all_transactions(
             to: None,
         });
     }
-
-    // Use the number of returned items as a lower-bound count
-    // (SafeRelevantTransactionRepo doesn't return a total count)
-    let count = if page_items.len() < limit as usize {
-        offset + page_items.len() as i64
-    } else {
-        // There may be more pages; signal that by returning a count larger than offset + limit
-        offset + limit + 1
-    };
 
     let base_url = format!("/api/v1/safes/{address}/all-transactions/");
     let page = Page::new(count, results, limit, offset, &base_url);

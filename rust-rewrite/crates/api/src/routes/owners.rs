@@ -189,7 +189,15 @@ pub async fn create_delegate(
         .signature
         .strip_prefix("0x")
         .unwrap_or(&body.signature);
-    if sig_str.len() == 130 {
+    if sig_str.len() != 130 {
+        return code_error(
+            22,
+            "Signature must be 65 bytes (130 hex chars)",
+            vec![],
+        )
+        .into_response();
+    }
+    {
         let mut sig_bytes = vec![0u8; 65];
         for (i, chunk) in sig_str.as_bytes().chunks(2).enumerate() {
             if let Ok(b) =
@@ -277,7 +285,15 @@ pub async fn delete_delegate(
         .signature
         .strip_prefix("0x")
         .unwrap_or(&body.signature);
-    if sig_str.len() == 130 {
+    if sig_str.len() != 130 {
+        return code_error(
+            22,
+            "Signature must be 65 bytes (130 hex chars)",
+            vec![],
+        )
+        .into_response();
+    }
+    {
         let mut sig_bytes = vec![0u8; 65];
         for (i, chunk) in sig_str.as_bytes().chunks(2).enumerate() {
             if let Ok(b) =

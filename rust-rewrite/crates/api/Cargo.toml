@@ -7,6 +7,10 @@ edition.workspace = true
 name = "api"
 path = "src/main.rs"
 
+[lib]
+name = "api"
+path = "src/lib.rs"
+
 [dependencies]
 axum             = { workspace = true }
 tower-http       = { workspace = true }
@@ -23,4 +27,7 @@ k256             = { workspace = true }
 chrono           = { workspace = true }
 
 [dev-dependencies]
-tower = { workspace = true }
+tower       = { workspace = true }
+tokio       = { workspace = true }
+serde_json  = { workspace = true }
+sqlx        = { workspace = true }

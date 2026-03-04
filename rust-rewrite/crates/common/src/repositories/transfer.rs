@@ -88,6 +88,38 @@ FROM (
 ORDER BY timestamp DESC
 "#;
 
+const TRANSFERS_BY_TX_IDS_SQL: &str = r#"
+SELECT transfer_type, ethereum_tx_id, timestamp, block_number, from_addr, to_addr,
+       token_address, value, token_id, log_index, trace_address
+FROM (
+    SELECT 'ERC20_TRANSFER'::text AS transfer_type,
+           ethereum_tx_id, timestamp, block_number,
+           _from AS from_addr, "to" AS to_addr,
+           address AS token_address,
+           value::numeric AS value,
+           NULL::numeric AS token_id,
+           log_index,
+           NULL::text AS trace_address
+    FROM history_erc20transfer
+    WHERE ethereum_tx_id = ANY($1::bytea[])
+    UNION ALL
+    SELECT 'ERC721_TRANSFER'::text,
+           ethereum_tx_id, timestamp, block_number,
+           _from, "to", address,
+           NULL::numeric, token_id::numeric, log_index, NULL::text
+    FROM history_erc721transfer
+    WHERE ethereum_tx_id = ANY($1::bytea[])
+    UNION ALL
+    SELECT 'ETHER_TRANSFER'::text,
+           ethereum_tx_id, timestamp, block_number,
+           _from, "to", NULL::bytea,
+           value::numeric, NULL::numeric, NULL::int4, trace_address
+    FROM history_internaltx
+    WHERE ethereum_tx_id = ANY($1::bytea[]) AND value > 0 AND tx_type = 0 AND call_type = 0
+) transfers
+ORDER BY timestamp DESC
+"#;
+
 impl<'a> TransferRepo<'a> {
     /// Returns paginated transfers (ERC20 + ERC721 + Ether) for a Safe address.
     ///
@@ -118,6 +150,20 @@ impl<'a> TransferRepo<'a> {
             .await?;
 
         Ok((count, rows))
+    }
+
+    /// Returns all transfers matching any of the given transaction IDs.
+    pub async fn list_by_tx_ids(&self, tx_ids: &[Vec<u8>]) -> Result<Vec<TransferRow>, AppError> {
+        if tx_ids.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let rows = sqlx::query_as::<_, TransferRow>(TRANSFERS_BY_TX_IDS_SQL)
+            .bind(tx_ids)
+            .fetch_all(self.pool)
+            .await?;
+
+        Ok(rows)
     }
 
     /// Returns paginated incoming transfers (to = safe) for a Safe address.

@@ -49,12 +49,20 @@ impl<'a> SafeRelevantTransactionRepo<'a> {
     /// Returns paginated relevant transactions for a Safe, ordered by timestamp descending.
     ///
     /// `limit` and `offset` mirror DRF's `LimitOffsetPagination`.
+    /// Returns `(total_count, rows)`.
     pub async fn list_for_safe(
         &self,
         safe: &[u8],
         limit: i64,
         offset: i64,
-    ) -> Result<Vec<SafeRelevantTransaction>, AppError> {
+    ) -> Result<(i64, Vec<SafeRelevantTransaction>), AppError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM history_saferelevantransaction WHERE safe = $1",
+        )
+        .bind(safe)
+        .fetch_one(self.pool)
+        .await?;
+
         let rows = sqlx::query_as::<_, SafeRelevantTransaction>(
             r#"
             SELECT *
@@ -70,7 +78,7 @@ impl<'a> SafeRelevantTransactionRepo<'a> {
         .fetch_all(self.pool)
         .await?;
 
-        Ok(rows)
+        Ok((count, rows))
     }
 }
 

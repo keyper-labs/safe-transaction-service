@@ -486,9 +486,17 @@ pub async fn add_confirmation(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteTxBody {
+    pub sender: String,
+    pub signature: String,
+}
+
 pub async fn delete_multisig_tx(
     State(state): State<AppState>,
     Path(safe_tx_hash): Path<String>,
+    body: Option<Json<DeleteTxBody>>,
 ) -> impl IntoResponse {
     let hash_bytes = match parse_hash(&safe_tx_hash) {
         Some(b) => b,
@@ -513,8 +521,77 @@ pub async fn delete_multisig_tx(
             .into_response();
     }
 
-    // TODO: In a full implementation, validate that the requester is the proposer
-    // For now just delete it
+    // Require authorization body
+    let auth = match body {
+        Some(Json(b)) => b,
+        None => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"detail": "sender and signature required"})),
+            )
+                .into_response()
+        }
+    };
+
+    // Parse sender address
+    let sender_bytes = match parse_address(&auth.sender) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Invalid sender address",
+                vec![serde_json::Value::String(auth.sender)],
+            )
+            .into_response()
+        }
+    };
+
+    // Parse and validate signature
+    let sig_hex = auth.signature.strip_prefix("0x").unwrap_or(&auth.signature);
+    let sig_bytes = match hex_decode(sig_hex) {
+        Some(b) if b.len() == 65 => b,
+        _ => {
+            return code_error(
+                22,
+                "Signature must be 65 bytes (130 hex chars)",
+                vec![],
+            )
+            .into_response()
+        }
+    };
+
+    // Recover signer from safe_tx_hash + signature
+    let mut hash_arr = [0u8; 32];
+    hash_arr.copy_from_slice(&hash_bytes);
+    let recovered = match recover_signer(&hash_arr, &sig_bytes) {
+        Ok(addr) => addr,
+        Err(e) => {
+            return code_error(
+                22,
+                &format!("Signature recovery failed: {}", e.1),
+                vec![],
+            )
+            .into_response()
+        }
+    };
+
+    // Verify recovered signer matches sender
+    if recovered != sender_bytes {
+        return code_error(22, "Signature validation failed", vec![]).into_response();
+    }
+
+    // Verify sender is the proposer
+    match &tx.proposer {
+        Some(proposer) if proposer[..] == sender_bytes[..] => {}
+        _ => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"detail": "Only the proposer can delete this transaction"})),
+            )
+                .into_response()
+        }
+    }
+
     match sqlx::query("DELETE FROM history_multisigtransaction WHERE safe_tx_hash = $1")
         .bind(&hash_bytes)
         .execute(&*state.db)
