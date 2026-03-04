@@ -1,0 +1,1359 @@
+# Safe Transaction Service — Rust Rewrite Implementation Plan
+
+**Stack**: Rust 1.81 · axum 0.8 · sqlx 0.8 · alloy 0.12 · tokio 1 · PostgreSQL 16 · Redis · RabbitMQ
+**Source of truth**: Python codebase at `../safe_transaction_service/`
+**Reference repos**: `references/` directory (alloy, reth, cryo, brontes, silius, rundler, UoIndexer)
+
+---
+
+## Guiding Principles
+
+1. **Test-driven phase gates** — every phase ends with a concrete, automated test suite that must pass before the next phase begins. No "mostly done" phases.
+2. **Parallel Python service** — the Rust service runs alongside the Python service in shadow mode (both process the same data); divergences are bugs.
+3. **Shared database** — the Rust service uses the same PostgreSQL schema as the Python service. No schema changes during migration; migrate incrementally after parity is confirmed.
+4. **Functional core, shell of infrastructure** — implement Safe protocol logic first (pure functions, easy to unit-test), then wrap it with I/O (DB, RPC, HTTP).
+5. **Reference before writing** — for every component, first read the relevant Python source and the indicated reference repo, then implement.
+
+---
+
+## Phase Overview
+
+| Phase | Name | Duration | Depends On |
+|-------|------|----------|------------|
+| **0** | Foundation & Shared Infrastructure | 2 weeks | — |
+| **1** | Safe Protocol Library | 3–4 weeks | Phase 0 |
+| **2** | Database Layer | 2–3 weeks | Phase 0 |
+| **3** | Blockchain Indexing Engine | 4–5 weeks | Phase 1 + 2 |
+| **4** | REST API — Core Endpoints | 4–5 weeks | Phase 2 + 3 |
+| **5** | Background Worker System | 2–3 weeks | Phase 3 + 4 |
+| **6** | Secondary Apps (AA, Contracts, Tokens, Messages) | 4–5 weeks | Phase 4 |
+| **7** | Event Bus & Real-Time Publishing | 1–2 weeks | Phase 4 |
+| **8** | Production Hardening & Shadow Comparison | 3–4 weeks | Phase 3–7 |
+
+**Total**: ~25–33 weeks (team of 2–3 senior Rust engineers)
+
+---
+
+## Phase 0 — Foundation & Shared Infrastructure
+
+**Goal**: A compiling workspace, config system, logging, database connection pool, Redis client, and health-check HTTP server. No blockchain logic yet.
+
+### 0.1 Workspace Layout
+
+```
+rust-rewrite/
+├── Cargo.toml                  # workspace root (already created)
+├── crates/
+│   ├── common/                 # shared types, errors, config
+│   ├── safe-protocol/          # Safe EIP-712, sigs, state machine (Phase 1)
+│   ├── indexer/                # blockchain scanning engine (Phase 3)
+│   ├── api/                    # axum HTTP server (Phase 4)
+│   └── worker/                 # background task runner (Phase 5)
+├── migrations/                 # sqlx migrations (shared schema)
+└── references/                 # cloned ecosystem repos
+```
+
+### 0.2 Tasks
+
+**`crates/common`**:
+- [ ] `config.rs` — typed config from env vars + `.env` file (`dotenvy` + `config` crates). Mirror `config/settings/base.py` env vars.
+  ```rust
+  pub struct AppConfig {
+      pub database_url: String,
+      pub ethereum_node_url: String,
+      pub ethereum_tracing_node_url: Option<String>,
+      pub eth_l2_network: bool,
+      pub celery_broker_url: String,
+      pub events_queue_url: Option<String>,
+      pub eth_reorg_blocks: u64,
+      pub redis_url: String,
+      // ...
+  }
+  ```
+- [ ] `errors.rs` — `AppError` enum with `thiserror`, implementing `axum::response::IntoResponse`
+- [ ] `types.rs` — re-export of `alloy_primitives::{Address, B256, U256, Bytes}` with custom `Display`/`serde` impls as needed
+- [ ] `db.rs` — `sqlx::PgPool` initialization with connection pool config (mirror Python's `DB_MIN_CONNS`, `DB_MAX_CONNS`, `DB_STATEMENT_TIMEOUT`)
+- [ ] `redis.rs` — `redis::aio::ConnectionManager` initialization
+- [ ] `logging.rs` — structured JSON logging via `tracing` + `tracing-subscriber` (mirror Python's `SafeJsonFormatter`)
+
+**`crates/api` (minimal)**:
+- [ ] `main.rs` — tokio runtime entry point, config loading, DB pool creation, axum router setup
+- [ ] `GET /check/` — health check endpoint returning `200 OK`
+- [ ] `GET /api/v1/about/` — static about endpoint returning service version
+
+### 0.3 Phase 0 Exit Criteria (Tests That Must Pass)
+
+```
+cargo test -p common          # config parsing, error types, type conversions
+cargo test -p api             # health check endpoint returns 200
+```
+
+**Integration test**:
+```rust
+// tests/test_foundation.rs
+#[tokio::test]
+async fn config_loads_from_env() { /* all required env vars parse correctly */ }
+
+#[tokio::test]
+async fn db_pool_connects() { /* PgPool::connect() succeeds, SELECT 1 works */ }
+
+#[tokio::test]
+async fn redis_connects() { /* ConnectionManager::new() succeeds, PING works */ }
+
+#[tokio::test]
+async fn health_check_returns_200() { /* GET /check/ → 200 */ }
+```
+
+**Reference**: No blockchain reference needed. Study `config/settings/base.py` for env var names.
+
+---
+
+## Phase 1 — Safe Protocol Library (`crates/safe-protocol`)
+
+**Goal**: A pure Rust library implementing the Safe protocol cryptographic logic with 100% unit-test coverage against known Python outputs. Zero I/O — pure computation only.
+
+This is the most critical custom component because no Rust Safe SDK exists.
+
+**Reference Python files**:
+- `safe-eth-py` library (installed, check `venv/lib/python3.13/site-packages/gnosis/safe/`)
+- `history/indexers/tx_processor.py` (the `SafeTxProcessor` state machine)
+- `history/models.py` (`SafeStatus`, `MultisigTransaction`, `MultisigConfirmation`)
+
+**Reference Rust repos**: `references/alloy/` (for `sol!` macro and EIP-712), `references/alloy-core/` (for primitives)
+
+### 1.1 Safe Contract Interfaces (`src/contracts.rs`)
+
+Use `alloy::sol!` macro to generate compile-time bindings for Safe contracts:
+
+```rust
+use alloy::sol;
+
+sol! {
+    #[sol(rpc)]
+    interface GnosisSafe {
+        function getOwners() external view returns (address[] memory);
+        function getThreshold() external view returns (uint256);
+        function nonce() external view returns (uint256);
+        function VERSION() external view returns (string memory);
+        function getModulesPaginated(address start, uint256 pageSize)
+            external view returns (address[] memory array, address next);
+        function approvedHashes(address owner, bytes32 hash)
+            external view returns (uint256);
+        function isOwner(address owner) external view returns (bool);
+        function domainSeparator() external view returns (bytes32);
+
+        event ExecutionSuccess(bytes32 indexed txHash, uint256 payment);
+        event ExecutionFailure(bytes32 indexed txHash, uint256 payment);
+        event AddedOwner(address indexed owner);
+        event RemovedOwner(address indexed owner);
+        event ChangedThreshold(uint256 threshold);
+        event EnabledModule(address indexed module);
+        event DisabledModule(address indexed module);
+        event ChangedGuard(address indexed guard);
+        event ChangedFallbackHandler(address indexed handler);
+        event SafeSetup(
+            address indexed initiator,
+            address[] owners,
+            uint256 threshold,
+            address initializer,
+            address fallbackHandler
+        );
+        event ApproveHash(bytes32 indexed approvedHash, address indexed owner);
+    }
+
+    interface GnosisSafeProxyFactory {
+        event ProxyCreation(address indexed proxy, address singleton);
+    }
+}
+```
+
+### 1.2 Safe Version Handling (`src/version.rs`)
+
+```rust
+pub enum SafeVersion {
+    V0_0_1,   // < 1.0.0 — no domain separator
+    V1_0_0,   // 1.0.0
+    V1_1_1,   // 1.1.0 – 1.1.1 — no chain ID in domain separator
+    V1_3_0,   // >= 1.3.0 — includes chain ID
+    V1_4_1,   // >= 1.4.1
+}
+
+impl SafeVersion {
+    pub fn from_str(version: &str) -> Result<Self, SafeProtocolError>;
+    pub fn includes_chain_id(&self) -> bool;  // >= 1.3.0
+    pub fn uses_typed_data_v4(&self) -> bool; // >= 1.3.0
+}
+```
+
+### 1.3 SafeTx Hash Computation (`src/safe_tx.rs`)
+
+The most critical piece — replaces `safe-eth-py`'s `SafeTx.safe_tx_hash`.
+
+```rust
+pub struct SafeTx {
+    pub safe: Address,
+    pub to: Address,
+    pub value: U256,
+    pub data: Bytes,
+    pub operation: u8,       // 0=Call, 1=DelegateCall
+    pub safe_tx_gas: U256,
+    pub base_gas: U256,
+    pub gas_price: U256,
+    pub gas_token: Address,
+    pub refund_receiver: Address,
+    pub nonce: U256,
+}
+
+impl SafeTx {
+    /// Compute the EIP-712 safe tx hash.
+    /// Version-dependent: different type hashes for different Safe versions.
+    pub fn safe_tx_hash(&self, chain_id: u64, version: SafeVersion) -> B256;
+
+    /// Domain separator (version-dependent).
+    pub fn domain_separator(safe: Address, chain_id: u64, version: SafeVersion) -> B256;
+
+    /// SAFE_TX_TYPEHASH — differs between Safe versions.
+    pub fn type_hash(version: SafeVersion) -> B256;
+}
+```
+
+**Test strategy**: For each Safe version (0.0.1, 1.0.0, 1.1.1, 1.3.0, 1.4.1), compute known `safe_tx_hash` values from the Python service and assert equality in Rust.
+
+```rust
+#[test]
+fn safe_tx_hash_v1_3_0_matches_python() {
+    // Test vector from Python: safe-eth-py safe_tx_hash() output
+    let tx = SafeTx { safe: "0xabc...", to: "0xdef...", value: U256::ZERO, ... };
+    let expected = B256::from_hex("0x1234...").unwrap();
+    assert_eq!(tx.safe_tx_hash(1, SafeVersion::V1_3_0), expected);
+}
+```
+
+### 1.4 Multi-Signature Parsing (`src/signatures.rs`)
+
+Replaces `safe-eth-py`'s `SafeSignature.parse_signature()`.
+
+Safe uses concatenated 65-byte signatures. Four types distinguished by `v` value:
+
+```rust
+pub enum SafeSignatureType {
+    /// v = 27 or 28: standard ECDSA (EOA)
+    Eoa { r: B256, s: B256, v: u8 },
+    /// v = 1: pre-approved hash (no actual signature, just owner address)
+    ApprovedHash { owner: Address },
+    /// v = 0: EIP-1271 contract signature (off-chain, owner is a contract)
+    ContractSignature { owner: Address, data_offset: u64, data: Bytes },
+    /// v > 30: eth_sign prefix was used (v -= 4)
+    EthSign { r: B256, s: B256, v: u8 },
+}
+
+pub struct ParsedSignatures {
+    pub signatures: Vec<(Address, SafeSignatureType)>,
+}
+
+impl ParsedSignatures {
+    /// Parse raw concatenated Safe signatures bytes into individual owner sigs.
+    pub fn parse(raw: &Bytes, owners: &[Address]) -> Result<Self, SafeProtocolError>;
+
+    /// Recover signer address for EOA / eth_sign types.
+    pub fn recover_signer(sig_type: &SafeSignatureType, safe_tx_hash: B256) -> Result<Address, SafeProtocolError>;
+}
+```
+
+### 1.5 Safe State Machine (`src/tx_processor.rs`)
+
+Replaces `tx_processor.py`'s `SafeTxProcessor` (842 lines). Models transitions in Safe state.
+
+```rust
+pub struct SafeState {
+    pub address: Address,
+    pub owners: Vec<Address>,
+    pub threshold: u64,
+    pub nonce: u64,
+    pub master_copy: Address,
+    pub fallback_handler: Address,
+    pub guard: Option<Address>,
+    pub modules: Vec<Address>,
+}
+
+pub enum SafeFunction {
+    Setup         { owners: Vec<Address>, threshold: u64, to: Address,
+                    data: Bytes, fallback_handler: Address },
+    AddOwner      { owner: Address, threshold: u64 },
+    RemoveOwner   { prev_owner: Address, owner: Address, threshold: u64 },
+    SwapOwner     { prev_owner: Address, old_owner: Address, new_owner: Address },
+    ChangeThreshold { threshold: u64 },
+    ChangeMasterCopy { master_copy: Address },
+    SetFallbackHandler { handler: Address },
+    SetGuard      { guard: Address },
+    EnableModule  { module: Address },
+    DisableModule { prev_module: Address, module: Address },
+    ExecTransaction { inner: Box<SafeTx> },
+    ApproveHash   { hash: B256, sender: Address },
+}
+
+pub struct SafeProcessor;
+
+impl SafeProcessor {
+    /// Apply a decoded Safe function call to the current state.
+    /// Returns the new state or an error if the state transition is invalid.
+    pub fn apply(state: &SafeState, func: SafeFunction) -> Result<SafeState, TxProcessorError>;
+}
+```
+
+### 1.6 Phase 1 Exit Criteria (Tests That Must Pass)
+
+```
+cargo test -p safe-protocol          # all unit tests pass
+cargo test -p safe-protocol -- --test-output immediate   # verbose output
+```
+
+**Required test coverage** (each with known Python/on-chain truth values):
+
+| Test | Description |
+|------|-------------|
+| `safe_tx_hash_v0_0_1` | Hash computation for Safe < 1.0.0 |
+| `safe_tx_hash_v1_0_0` | Hash for Safe 1.0.0 (no chain ID) |
+| `safe_tx_hash_v1_1_1` | Hash for Safe 1.1.x |
+| `safe_tx_hash_v1_3_0_mainnet` | Hash for Safe 1.3.0 on chain ID 1 |
+| `safe_tx_hash_v1_3_0_polygon` | Hash for Safe 1.3.0 on chain ID 137 |
+| `safe_tx_hash_v1_4_1` | Hash for Safe 1.4.1 |
+| `domain_separator_matches` | Domain separator equals on-chain `domainSeparator()` |
+| `parse_eoa_signature` | Single EOA sig parsed correctly, address recovered |
+| `parse_multisig_2of3` | Concatenated 2-of-3 signatures parsed, addresses correct |
+| `parse_approved_hash_sig` | v=1 sig parsed as ApprovedHash type |
+| `parse_contract_sig` | v=0 sig parsed with correct data offset |
+| `parse_eth_sign_sig` | v>30 sig parsed, address recovered with eth_sign prefix |
+| `processor_setup` | `SafeSetup` event sets owners + threshold + fallback |
+| `processor_add_owner` | `AddOwnerWithThreshold` adds owner, updates threshold |
+| `processor_remove_owner` | `RemoveOwner` removes correct owner from list |
+| `processor_swap_owner` | `SwapOwner` replaces owner without changing others |
+| `processor_change_threshold` | Threshold updated, owner list unchanged |
+| `processor_enable_module` | Module added to module list |
+| `processor_duplicate_owner_error` | Adding existing owner returns error |
+| `processor_invalid_threshold_error` | threshold=0 returns error |
+
+---
+
+## Phase 2 — Database Layer (`migrations/` + `crates/common/src/db/`)
+
+**Goal**: All database models mapped to Rust structs with full CRUD via `sqlx`. Schema matches the existing PostgreSQL schema exactly (no changes). All complex QuerySet logic reproduced as typed SQL.
+
+**Reference Python files**: `history/models.py` (2,471 lines), Django migration files in `history/migrations/`
+
+**Reference Rust repos**: No specific repo — study `sqlx` docs. Pattern-reference `references/reth/` for how they structure DB interaction.
+
+### 2.1 Migration Files
+
+Write `sqlx` migration files in `migrations/` that create exactly the same schema as the existing Django migrations produce. Do **not** change column names, types, or indexes.
+
+Key schema details to preserve:
+- `EthereumAddressBinaryField` → `BYTEA` (20 bytes), stored as raw bytes not hex string
+- `Keccak256Field` → `BYTEA` (32 bytes)
+- `Uint256Field` → `NUMERIC(80, 0)` — map to `sqlx::types::BigDecimal` and convert to/from `alloy::U256`
+- `HexV2Field` → `BYTEA`
+- GIN index on `SafeLastStatus.owners` (`BYTEA[]`)
+- All `created` / `modified` timestamps as `TIMESTAMPTZ`
+
+### 2.2 Model Structs
+
+One Rust struct per Django model, with `sqlx::FromRow`. Location: `crates/common/src/models/`.
+
+```rust
+// Example
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MultisigTransaction {
+    pub id: i64,
+    pub safe: Vec<u8>,          // BYTEA(20) → Address
+    pub safe_tx_hash: Vec<u8>,  // BYTEA(32) → B256
+    pub to: Vec<u8>,
+    pub value: BigDecimal,      // NUMERIC(80,0) → U256
+    pub data: Option<Vec<u8>>,
+    pub operation: i16,
+    pub nonce: BigDecimal,
+    pub trusted: bool,
+    pub signatures: Option<Vec<u8>>,
+    pub origin: Option<String>,
+    pub ethereum_tx_id: Option<Vec<u8>>,
+    pub created: DateTime<Utc>,
+    pub modified: DateTime<Utc>,
+}
+```
+
+**Models to implement** (in order of dependency):
+
+| Model | Table | Priority |
+|-------|-------|----------|
+| `EthereumBlock` | `history_ethereumblock` | High |
+| `EthereumTx` | `history_ethereumtx` | High |
+| `SafeMasterCopy` | `history_safemastercopy` | High |
+| `ProxyFactory` | `history_proxyfactory` | High |
+| `SafeContract` | `history_safecontract` | High |
+| `InternalTx` | `history_internaltx` | High |
+| `InternalTxDecoded` | `history_internaltxdecoded` | High |
+| `MultisigTransaction` | `history_multisigtransaction` | High |
+| `MultisigConfirmation` | `history_multisigconfirmation` | High |
+| `SafeStatus` | `history_safestatus` | High |
+| `SafeLastStatus` | `history_safelastatus` | High |
+| `SafeRelevantTransaction` | `history_saferelevantransaction` | High |
+| `ModuleTransaction` | `history_moduletransaction` | High |
+| `ERC20Transfer` | `history_erc20transfer` | High |
+| `ERC721Transfer` | `history_erc721transfer` | High |
+| `MonitoredAddress` | `history_monitoredaddress` | Medium |
+| `SafeContractDelegate` | `history_safecontractdelegate` | Medium |
+| `IndexingStatus` | `history_indexingstatus` | Medium |
+| `Token` | `tokens_token` | Medium |
+| `TokenNotValid` | `tokens_tokennotvalid` | Low |
+| `Contract` | `contracts_contract` | Low |
+| `SafeMessage` | `safemessages_safemessage` | Low |
+| `SafeMessageConfirmation` | `safemessages_safemessageconfirmation` | Low |
+| `UserOperation` | `account_abstraction_useroperation` | Low |
+| `SafeOperation` | `account_abstraction_safeoperation` | Low |
+
+### 2.3 Repository Pattern
+
+For each model, implement a repository with typed SQL. Mirror the complex query logic from Python's custom QuerySets.
+
+```rust
+// crates/common/src/repositories/multisig_transaction.rs
+pub struct MultisigTransactionRepo<'a> {
+    pool: &'a PgPool,
+}
+
+impl<'a> MultisigTransactionRepo<'a> {
+    /// Equivalent to MultisigTransactionQuerySet.last_nonce()
+    pub async fn last_nonce(&self, safe: Address) -> Result<Option<u64>, AppError>;
+
+    /// Equivalent to MultisigTransactionQuerySet.queued()
+    pub async fn queued(&self, safe: Address, current_nonce: u64)
+        -> Result<Vec<MultisigTransaction>, AppError>;
+
+    /// Equivalent to MultisigTransactionQuerySet.not_trusted()
+    pub async fn not_trusted(&self, older_than: Duration)
+        -> Result<Vec<MultisigTransaction>, AppError>;
+}
+```
+
+**Critical queries to replicate exactly** (these are subtle and easy to get wrong):
+- `InternalTxDecodedManager.pending_for_safes()` — batched fetch of unprocessed decoded txs
+- `InternalTxDecodedManager.out_of_order_for_safe()` — detects nonce gaps in decoded txs
+- `SafeLastStatus` upsert — must be atomic (uses PostgreSQL `ON CONFLICT DO UPDATE`)
+- `SafeRelevantTransaction` bulk insert with deduplication
+
+### 2.4 Type Conversion Utilities
+
+```rust
+// crates/common/src/types/conversions.rs
+pub fn address_to_bytes(addr: Address) -> Vec<u8>;
+pub fn bytes_to_address(bytes: &[u8]) -> Result<Address, AppError>;
+pub fn b256_to_bytes(hash: B256) -> Vec<u8>;
+pub fn bytes_to_b256(bytes: &[u8]) -> Result<B256, AppError>;
+pub fn u256_to_bigdecimal(val: U256) -> BigDecimal;
+pub fn bigdecimal_to_u256(val: &BigDecimal) -> Result<U256, AppError>;
+```
+
+### 2.5 Phase 2 Exit Criteria (Tests That Must Pass)
+
+```
+cargo test -p common -- db        # all db tests
+sqlx migrate run                  # migrations apply cleanly on clean DB
+```
+
+**Required tests** (all using a real test PostgreSQL database):
+
+| Test | Description |
+|------|-------------|
+| `migrations_idempotent` | `sqlx migrate run` twice produces no error |
+| `schema_matches_python` | Key column types match expected PostgreSQL types via `information_schema` |
+| `insert_and_retrieve_ethereum_block` | Round-trip insert/select preserves all fields |
+| `insert_multisig_transaction` | Round-trip with U256 `value` and BYTEA fields |
+| `upsert_safe_last_status` | Concurrent upserts resolve correctly (no duplicate) |
+| `last_nonce_returns_max` | `last_nonce()` returns highest confirmed nonce for safe |
+| `queued_excludes_executed` | `queued()` only returns txs above current nonce |
+| `address_bytes_roundtrip` | `address_to_bytes` → `bytes_to_address` preserves address |
+| `u256_bigdecimal_roundtrip` | Max `U256` survives BigDecimal conversion |
+| `gin_index_owner_search` | `SELECT * FROM safelastatus WHERE owners @> ARRAY[...]` uses GIN index (via `EXPLAIN`) |
+
+---
+
+## Phase 3 — Blockchain Indexing Engine (`crates/indexer`)
+
+**Goal**: A fully functional blockchain indexer that scans blocks, extracts Safe-relevant events/traces, decodes them, updates Safe state, and stores results. Must produce identical data to the Python service for the same chain.
+
+**Reference Python files**:
+- `history/indexers/ethereum_indexer.py` (abstract base, 532 lines)
+- `history/indexers/safe_events_indexer.py` (L2 mode, 694 lines)
+- `history/indexers/internal_tx_indexer.py` (tracing mode)
+- `history/indexers/erc20_events_indexer.py`
+- `history/indexers/proxy_factory_indexer.py`
+- `history/indexers/tx_processor.py`
+- `history/services/index_service.py` (696 lines)
+- `history/services/reorg_service.py`
+
+**Reference Rust repos**:
+- `references/alloy/` — provider API, `eth_getLogs`, `trace_filter`, batch calls
+- `references/cryo/crates/cryo_freeze/src/datasets/` — trace parsing patterns, adaptive throttling
+- `references/reth/crates/` — reorg detection patterns, block processing architecture
+- `references/brontes/` — Inspector Framework for trace-level pipeline
+
+### 3.1 Ethereum Provider (`src/provider.rs`)
+
+```rust
+use alloy::providers::{Provider, ProviderBuilder};
+use alloy::network::Ethereum;
+
+pub struct EthereumProvider {
+    /// Standard provider for eth_getLogs, eth_getBlock, etc.
+    pub rpc: Arc<dyn Provider<Ethereum>>,
+    /// Optional tracing provider (OpenEthereum trace_* APIs)
+    pub tracing: Option<Arc<dyn Provider<Ethereum>>>,
+}
+
+impl EthereumProvider {
+    /// Fetch blocks in batch.
+    pub async fn get_blocks(&self, numbers: &[u64]) -> Result<Vec<Block>, AppError>;
+
+    /// Fetch logs for given filter with automatic pagination.
+    pub async fn get_logs(&self, filter: Filter) -> Result<Vec<Log>, AppError>;
+
+    /// trace_filter — tracing mode only.
+    pub async fn trace_filter(&self, filter: TraceFilter)
+        -> Result<Vec<LocalizedTransactionTrace>, AppError>;
+
+    /// trace_block — tracing mode only.
+    pub async fn trace_block(&self, block: BlockId)
+        -> Result<Vec<LocalizedTransactionTrace>, AppError>;
+}
+```
+
+Study `references/cryo/crates/cryo_freeze/src/types/datatypes.rs` and `src/datasets/traces.rs` for trace type handling.
+
+### 3.2 Abstract Indexer Trait
+
+Mirror the Python `EthereumIndexer` abstract base class:
+
+```rust
+#[async_trait]
+pub trait EthereumIndexer: Send + Sync {
+    type Element: Send;
+
+    /// Name used for logging and metrics.
+    fn name(&self) -> &str;
+
+    /// Database field that tracks the current scanned block number.
+    fn database_field(&self) -> IndexerField;
+
+    /// Find relevant blockchain elements in the given block range.
+    async fn find_relevant_elements(
+        &self,
+        addresses: &[Address],
+        from_block: u64,
+        to_block: u64,
+    ) -> Result<Vec<Self::Element>, FindRelevantElementsError>;
+
+    /// Process found elements and persist to DB.
+    async fn process_elements(
+        &self,
+        elements: Vec<Self::Element>,
+    ) -> Result<usize, AppError>;
+
+    /// Top-level scan loop: get addresses, find elements, process them.
+    async fn start(&self) -> Result<(), AppError>;
+}
+```
+
+### 3.3 Adaptive Block Range Scanning
+
+Mirror the Python adaptive `block_process_limit` logic:
+
+```rust
+pub struct BlockRangeScanner {
+    pub block_process_limit: u64,
+    pub block_process_limit_max: u64,
+    pub auto_process_limit: bool,
+}
+
+impl BlockRangeScanner {
+    /// Increase limit after a fast scan, decrease after slow/empty scan.
+    pub fn adjust_limit(&mut self, elapsed_ms: u64, elements_found: usize);
+
+    /// Compute (from_block, to_block) for next scan given current block and
+    /// per-address last-scanned-block tracking.
+    pub fn next_range(
+        &self,
+        current_block: u64,
+        addresses: &[(Address, u64)], // (address, last_scanned_block)
+    ) -> Option<(u64, u64)>;
+}
+```
+
+Study `references/cryo/crates/cryo_freeze/src/multi_export.rs` for parallel range scanning patterns.
+
+### 3.4 Proxy Factory Indexer (`src/indexers/proxy_factory.rs`)
+
+Detects `ProxyCreation(proxy, singleton)` events to register new Safes.
+
+```rust
+pub struct ProxyFactoryIndexer {
+    provider: Arc<EthereumProvider>,
+    pool: PgPool,
+}
+
+// Scans eth_getLogs for ProxyCreation events from known ProxyFactory addresses.
+// On detection: insert SafeContract + MonitoredAddress records.
+```
+
+### 3.5 Safe Events Indexer — L2 Mode (`src/indexers/safe_events.rs`)
+
+For chains where `ETH_L2_NETWORK=true`. Uses `eth_getLogs` to detect SafeL2 events.
+
+Events to index (from `sol!` macro bindings):
+- `SafeSetup`, `ExecutionSuccess`, `ExecutionFailure`
+- `AddedOwner`, `RemovedOwner`, `ChangedThreshold`
+- `EnabledModule`, `DisabledModule`, `ChangedGuard`
+- `ApproveHash`, `SignMsg`
+
+```rust
+pub struct SafeEventsIndexer {
+    provider: Arc<EthereumProvider>,
+    pool: PgPool,
+    processor: SafeProcessor,  // from Phase 1
+}
+```
+
+Study `references/alloy/examples/event-multiplexer/` for efficient multi-event log filtering.
+
+### 3.6 Internal Tx Indexer — Tracing Mode (`src/indexers/internal_tx.rs`)
+
+For L1/mainnet chains where `ETHEREUM_TRACING_NODE_URL` is set.
+
+```rust
+pub struct InternalTxIndexer {
+    provider: Arc<EthereumProvider>,
+    pool: PgPool,
+}
+
+impl InternalTxIndexer {
+    /// Uses trace_filter to get all internal txs touching Safe addresses.
+    async fn find_relevant_elements_with_filter(...) -> Result<...>;
+
+    /// Fallback: uses trace_block when no_filter mode is enabled.
+    async fn find_relevant_elements_no_filter(...) -> Result<...>;
+
+    /// Decode Safe function calls from trace data using ABI definitions.
+    async fn decode_internal_txs(&self, txs: Vec<InternalTx>)
+        -> Result<Vec<InternalTxDecoded>, AppError>;
+}
+```
+
+Study `references/alloy/crates/rpc-types-trace/` for trace type definitions.
+
+### 3.7 ERC20 Events Indexer (`src/indexers/erc20_events.rs`)
+
+Indexes `Transfer(from, to, value)` events for known ERC20/ERC721 tokens.
+
+```rust
+sol! {
+    event Transfer(address indexed from, address indexed to, uint256 value);
+}
+```
+
+### 3.8 Transaction Processor (`src/tx_processor.rs`)
+
+Consumes `InternalTxDecoded` records and applies them to `SafeState` using Phase 1's `SafeProcessor`. Updates `SafeStatus` and `SafeLastStatus`.
+
+```rust
+pub struct TxProcessorService {
+    pool: PgPool,
+    safe_processor: SafeProcessor,
+    provider: Arc<EthereumProvider>,
+}
+
+impl TxProcessorService {
+    /// Process a batch of decoded txs for a given Safe address.
+    /// Replicates IndexService.process_decoded_txs_for_safe().
+    pub async fn process_for_safe(
+        &self,
+        safe: Address,
+        decoded_txs: Vec<InternalTxDecoded>,
+    ) -> Result<usize, AppError>;
+}
+```
+
+### 3.9 Reorg Service (`src/reorg.rs`)
+
+```rust
+pub struct ReorgService {
+    provider: Arc<EthereumProvider>,
+    pool: PgPool,
+    reorg_blocks: u64,
+}
+
+impl ReorgService {
+    /// Check recent unconfirmed blocks. If block hash changed, trigger reorg recovery.
+    pub async fn check_reorgs(&self) -> Result<Option<u64>, AppError>;
+
+    /// Reset all data from `from_block` onwards and restart indexing.
+    pub async fn recover_from_reorg(&self, from_block: u64) -> Result<(), AppError>;
+}
+```
+
+Study `references/reth/crates/revm/` and `references/reth/crates/node-core/` for reorg handling patterns.
+
+### 3.10 Phase 3 Exit Criteria (Tests That Must Pass)
+
+```
+cargo test -p indexer             # all unit tests
+cargo test -p indexer -- --ignored  # integration tests (require ganache)
+```
+
+**Unit tests** (pure logic, no I/O):
+
+| Test | Description |
+|------|-------------|
+| `adaptive_limit_increases_on_fast_scan` | Limit increases when scan completes quickly |
+| `adaptive_limit_decreases_on_slow_scan` | Limit decreases on slow RPC response |
+| `decode_erc20_transfer_log` | ABI-decode a known ERC20 Transfer log |
+| `decode_proxy_creation_event` | Parse ProxyCreation event correctly |
+| `decode_safe_setup_event` | Parse SafeSetup event with owners and threshold |
+| `decode_execution_success_event` | Parse ExecutionSuccess with tx hash |
+
+**Integration tests** (require ganache + test DB):
+
+| Test | Description |
+|------|-------------|
+| `proxy_factory_indexer_detects_new_safe` | Deploy Safe on ganache, indexer finds it |
+| `safe_events_indexer_processes_setup` | Safe setup event → SafeStatus created with owners |
+| `safe_events_indexer_add_remove_owner` | Owner changes reflected in SafeLastStatus |
+| `erc20_indexer_finds_transfer` | ERC20 transfer → ERC20Transfer row in DB |
+| `tx_processor_applies_state_transitions` | Decoded txs produce correct SafeStatus chain |
+| `reorg_service_detects_hash_change` | Mocked block hash change triggers reorg flag |
+| `reorg_recovery_resets_from_block` | Data after reorg block is deleted, indexing restarts |
+
+**Shadow comparison test** (most important Phase 3 gate):
+```rust
+#[ignore]
+#[tokio::test]
+async fn shadow_comparison_with_python_for_known_block_range() {
+    // Run Rust indexer over blocks N to N+1000 on a real node.
+    // Compare all DB rows produced against Python service output for same range.
+    // Allowed diff: none (exact match on all fields).
+}
+```
+
+---
+
+## Phase 4 — REST API — Core Endpoints (`crates/api`)
+
+**Goal**: All v1 and v2 API endpoints implemented in axum with identical JSON responses to the Python service. Validated by response-level comparison tests.
+
+**Reference Python files**:
+- `history/views.py` (1,596 lines) — v1 views
+- `history/views_v2.py` (724 lines) — v2 views
+- `history/serializers.py` (1,408 lines) — request/response schemas
+- `history/urls.py`, `history/urls_v2.py`
+
+**Reference Rust repos**: No specific repo — study `references/alloy/` for Ethereum type formatting.
+
+### 4.1 Router Structure
+
+```rust
+// Mirror config/urls.py
+let app = Router::new()
+    .route("/check/", get(health_check))
+    .nest("/api/v1/", v1_router())
+    .nest("/api/v2/", v2_router())
+    .with_state(app_state);
+
+fn v1_router() -> Router<AppState> {
+    Router::new()
+        // Safe info
+        .route("/safes/:address/", get(safe_info))
+        .route("/safes/:address/balances/", get(safe_balances))
+        .route("/safes/:address/creation/", get(safe_creation))
+        // Multisig transactions
+        .route("/safes/:address/multisig-transactions/",
+               get(list_multisig_txs).post(propose_multisig_tx))
+        .route("/multisig-transactions/:safe_tx_hash/",
+               get(get_multisig_tx).delete(delete_multisig_tx))
+        .route("/multisig-transactions/:safe_tx_hash/confirmations/",
+               get(list_confirmations).post(add_confirmation))
+        // Transfers
+        .route("/safes/:address/transfers/", get(list_transfers))
+        .route("/safes/:address/incoming-transfers/", get(list_incoming_transfers))
+        // All transactions (combined view)
+        .route("/safes/:address/all-transactions/", get(all_transactions))
+        // Module transactions
+        .route("/safes/:address/module-transactions/", get(list_module_txs))
+        // Delegates
+        .route("/delegates/", get(list_delegates).post(create_delegate))
+        .route("/delegates/:delegate_address/", delete(delete_delegate))
+        // Discovery
+        .route("/owners/:address/safes/", get(safes_by_owner))
+        .route("/modules/:address/safes/", get(safes_by_module))
+        // Utility
+        .route("/about/", get(about))
+        .route("/about/indexing/", get(indexing_status))
+        .route("/about/singletons/", get(singletons))
+        .route("/data-decoder/", post(decode_data))
+}
+```
+
+### 4.2 Response Schemas (Serde)
+
+Mirror Python serializers. Use `#[serde(rename_all = "camelCase")]` globally.
+
+```rust
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeInfoResponse {
+    pub address: String,            // checksum hex
+    pub nonce: u64,
+    pub threshold: u64,
+    pub owners: Vec<String>,        // checksum hex addresses
+    pub master_copy: String,
+    pub modules: Vec<String>,
+    pub fallback_handler: String,
+    pub guard: String,
+    pub version: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PaginatedResponse<T: Serialize> {
+    pub count: i64,
+    pub next: Option<String>,
+    pub previous: Option<String>,
+    pub results: Vec<T>,
+}
+```
+
+### 4.3 Ethereum Signature Validation Middleware
+
+All write endpoints (propose tx, add confirmation, create delegate) validate the Ethereum signature. Replaces Python's `EthereumSignedMessageValidator`.
+
+```rust
+pub async fn validate_ethereum_signature(
+    signature: &str,
+    message: &[u8],
+    expected_address: Address,
+) -> Result<(), ApiError>;
+```
+
+### 4.4 Address Checksum Extractor
+
+```rust
+// axum extractor that validates and checksums Ethereum addresses in path params
+pub struct ChecksumAddress(pub Address);
+
+impl<S> FromRequestParts<S> for ChecksumAddress { ... }
+```
+
+### 4.5 Pagination
+
+```rust
+pub struct LimitOffset {
+    pub limit: i64,   // default 10, max 200
+    pub offset: i64,  // default 0
+}
+
+impl<S> FromRequestParts<S> for LimitOffset { ... }
+```
+
+### 4.6 ETag / Conditional GET
+
+Mirror Python's `cache_control_for_view` and `CacheControlMixin`:
+
+```rust
+use tower_http::set_header::SetResponseHeaderLayer;
+
+// Add ETag header based on response content hash.
+// Return 304 if request's If-None-Match matches current ETag.
+pub fn etag_middleware() -> impl tower::Layer<...>;
+```
+
+### 4.7 OpenAPI Schema
+
+Use `utoipa` to generate OpenAPI 3.1 spec matching the Python `drf-spectacular` output:
+
+```rust
+#[derive(OpenApi)]
+#[openapi(
+    paths(safe_info, list_multisig_txs, propose_multisig_tx, add_confirmation, ...),
+    components(schemas(SafeInfoResponse, MultisigTransactionResponse, ...)),
+    tags((name = "Safe", description = "Safe multisig operations"))
+)]
+pub struct ApiDoc;
+```
+
+### 4.8 Implementation Order for Endpoints
+
+Implement in this order (highest value / lowest complexity first):
+
+1. `GET /api/v1/about/` — static
+2. `GET /api/v1/about/indexing/` — DB query
+3. `GET /api/v1/safes/{address}/` — Safe info (RPC call)
+4. `GET /api/v1/safes/{address}/multisig-transactions/` — paginated list
+5. `GET /api/v1/multisig-transactions/{safe_tx_hash}/` — single tx
+6. `POST /api/v1/safes/{address}/multisig-transactions/` — propose tx (sig validation)
+7. `POST /api/v1/multisig-transactions/{safe_tx_hash}/confirmations/` — add confirmation
+8. `GET /api/v1/safes/{address}/all-transactions/` — complex combined view
+9. `GET /api/v1/safes/{address}/transfers/`
+10. `GET /api/v1/safes/{address}/balances/`
+11. All delegate endpoints
+12. `GET /api/v1/owners/{address}/safes/`
+13. All remaining endpoints
+
+### 4.9 Phase 4 Exit Criteria (Tests That Must Pass)
+
+```
+cargo test -p api                    # unit tests for serializers, validators, extractors
+cargo test -p api -- --ignored       # integration tests (require test DB + ganache)
+```
+
+**Unit tests**:
+
+| Test | Description |
+|------|-------------|
+| `serialize_safe_info_response` | JSON output matches expected camelCase format |
+| `serialize_paginated_response` | count/next/previous/results structure correct |
+| `limit_offset_extractor_defaults` | Default limit=10, offset=0 |
+| `limit_offset_extractor_max_limit` | limit>200 clamped to 200 |
+| `checksum_address_extractor` | Valid address normalized to checksum form |
+| `invalid_address_returns_422` | Non-hex string → 422 Unprocessable Entity |
+| `ethereum_sig_validation_valid` | Known valid signature passes |
+| `ethereum_sig_validation_wrong_signer` | Wrong address → 422 |
+| `etag_304_on_repeat_request` | Second identical request returns 304 |
+
+**API integration tests** (Rust HTTP client against running axum server with test DB):
+
+| Test | Description |
+|------|-------------|
+| `get_safe_info_returns_200` | Valid Safe address → 200 with correct JSON |
+| `get_safe_info_invalid_address_422` | Invalid address → 422 |
+| `get_safe_info_not_found_404` | Unknown Safe → 404 |
+| `propose_tx_valid_sig_201` | Valid proposal with correct sig → 201 |
+| `propose_tx_invalid_sig_422` | Invalid sig → 422 with error detail |
+| `propose_tx_duplicate_422` | Re-posting same safe_tx_hash → 422 |
+| `add_confirmation_not_owner_422` | Non-owner sig → 422 |
+| `list_txs_pagination` | offset/limit work correctly, next/previous URLs correct |
+| `all_transactions_combines_types` | multisig + module + transfers all present |
+| `delete_multisig_tx_authorized` | Proposer can delete → 204 |
+| `delete_multisig_tx_unauthorized_403` | Non-proposer → 403 |
+
+**Response-level parity test** (requires running Python service):
+```rust
+#[ignore]
+#[tokio::test]
+async fn api_response_parity_with_python() {
+    // For 50+ real Safe addresses, call both Python and Rust APIs.
+    // Compare JSON response bodies (ignoring timestamp precision differences).
+    // Zero allowed divergences.
+}
+```
+
+---
+
+## Phase 5 — Background Worker System (`crates/worker`)
+
+**Goal**: A Celery-equivalent background task runner using tokio tasks + Redis for distributed locking. All periodic and triggered indexing tasks run correctly.
+
+**Reference Python files**:
+- `history/tasks.py` (549 lines) — task definitions
+- `config/settings/base.py` — Celery queue routing
+- `config/celeryapp.py`
+
+**Reference Rust repos**: No direct equivalent in Rust ecosystem. Implement as tokio tasks.
+
+### 5.1 Task Architecture
+
+Replace Celery's worker model with tokio-based long-running tasks:
+
+```rust
+pub struct WorkerConfig {
+    pub queues: Vec<String>,  // from WORKER_QUEUES env var
+}
+
+// Instead of Celery tasks, we have long-running tokio tasks that loop:
+pub async fn run_indexing_worker(config: WorkerConfig) {
+    let mut tasks = JoinSet::new();
+
+    if config.queues.contains(&"indexing".to_string()) {
+        tasks.spawn(indexing_loop());
+        tasks.spawn(erc20_indexing_loop());
+        tasks.spawn(proxy_factory_loop());
+        tasks.spawn(reorg_check_loop());
+    }
+    if config.queues.contains(&"processing".to_string()) {
+        tasks.spawn(tx_processing_loop());
+    }
+
+    tasks.join_all().await;
+}
+```
+
+### 5.2 Distributed Locking
+
+Replace `only_one_running_task` Python decorator with Redis SETNX:
+
+```rust
+pub struct RedisLock {
+    client: ConnectionManager,
+    key: String,
+    ttl: Duration,
+}
+
+impl RedisLock {
+    pub async fn acquire(&self) -> Result<LockGuard, LockError>;
+}
+
+// Usage in task loops:
+pub async fn indexing_loop() {
+    loop {
+        let _guard = RedisLock::new("indexing_lock", Duration::from_secs(900))
+            .acquire()
+            .await
+            .ok(); // skip iteration if lock not acquired
+
+        if _guard.is_some() {
+            run_indexing_cycle().await;
+        }
+
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}
+```
+
+### 5.3 Periodic Task Schedule
+
+Mirror `config/celeryapp.py` beat schedule:
+
+| Python Task | Interval | Rust Equivalent |
+|-------------|----------|----------------|
+| `check_reorgs_task` | Every 30s | `reorg_check_loop` |
+| `index_internal_txs_task` | Every 15s | `indexing_loop` |
+| `index_safe_events_task` | Every 15s | `safe_events_loop` |
+| `index_erc20_events_task` | Every 15s | `erc20_loop` |
+| `index_new_proxies_task` | Every 15s | `proxy_factory_loop` |
+| `process_decoded_internal_txs_task` | Every 20s | `tx_processing_loop` |
+| `reindex_mastercopies_last_hours_task` | Every hour | `reindex_recent_loop` |
+| `remove_not_trusted_multisig_txs_task` | Every day | `cleanup_loop` |
+| `delete_expired_delegates_task` | Every day | `delegate_cleanup_loop` |
+
+### 5.4 Phase 5 Exit Criteria (Tests That Must Pass)
+
+```
+cargo test -p worker
+```
+
+| Test | Description |
+|------|-------------|
+| `lock_acquired_by_first_caller` | First lock attempt succeeds |
+| `lock_rejected_by_second_caller` | Concurrent lock attempt fails |
+| `lock_auto_releases_on_drop` | Redis key deleted when guard dropped |
+| `lock_ttl_expires` | Lock released after TTL even without explicit drop |
+| `indexing_loop_runs_cycle` | Loop runs one indexing cycle and sleeps |
+| `task_skips_when_locked` | Task skips cycle if another process holds lock |
+
+**Smoke test** (full worker smoke, requires all infrastructure):
+```rust
+#[ignore]
+#[tokio::test]
+async fn worker_indexes_10_blocks_correctly() {
+    // Start worker, wait for 10 blocks to be indexed on ganache.
+    // Verify DB contains correct block/tx/event data.
+}
+```
+
+---
+
+## Phase 6 — Secondary Apps
+
+### 6.1 Account Abstraction (`ERC-4337`)
+
+**Reference Python**: `account_abstraction/models.py`, `account_abstraction/services/`
+**Reference Rust repos**: `references/silius/` (for UserOperation types), `references/rundler/` (for v0.7.0), `references/UoIndexer/` (for indexing patterns)
+
+**Tasks**:
+- [ ] `UserOperation` and `UserOperationReceipt` DB models (from Phase 2)
+- [ ] `SafeOperation` and `SafeOperationConfirmation` models
+- [ ] `AaProcessorService` — detects UserOperations by scanning `UserOperationEvent` logs from EntryPoint contracts
+  - Study `references/UoIndexer/src/` for how it reconstructs UOs from on-chain events
+- [ ] API endpoints:
+  - `GET/POST /api/v1/safes/{address}/safe-operations/`
+  - `POST /api/v1/safe-operations/{hash}/confirmations/`
+  - `GET /api/v1/safes/{address}/user-operations/`
+
+**Phase 6.1 Exit Criteria**:
+```rust
+#[tokio::test]
+async fn aa_processor_detects_user_operation_event() {
+    // Parse known EntryPoint UserOperationEvent log.
+    // Verify UserOperation row created in DB with correct fields.
+}
+
+#[tokio::test]
+async fn safe_operation_api_returns_correct_response() {
+    // GET /api/v1/safes/{address}/safe-operations/ → matches Python response.
+}
+```
+
+### 6.2 Contract ABI Decoding
+
+**Reference Python**: `contracts/tx_decoder.py` (629 lines), `contracts/decoder_abis/`
+**Reference Rust repos**: `references/alloy/crates/dyn-abi/` — `DynSolType::abi_decode()`
+
+**Tasks**:
+- [ ] Load hardcoded ABIs (MakerDAO, Aave, Compound, Sablier, Uniswap) from JSON files
+  - Convert Python ABI dicts to JSON files loaded at startup via `alloy-json-abi`
+- [ ] `TxDecoder` — runtime ABI decoding using `alloy-dyn-abi`
+- [ ] `POST /api/v1/data-decoder/` endpoint
+- [ ] Etherscan ABI fetching via `foundry-block-explorers`
+  - Study `references/foundry-block-explorers/src/` for API patterns
+- [ ] `GET/GET /api/v1/contracts/`, `GET /api/v1/contracts/{address}/`
+
+**Phase 6.2 Exit Criteria**:
+```rust
+#[test]
+fn decode_safe_exec_transaction() {
+    // Known execTransaction calldata → decoded function name + args
+}
+#[test]
+fn decode_aave_deposit() {
+    // Known Aave deposit calldata → decoded correctly
+}
+```
+
+### 6.3 Token Registry & Metadata
+
+**Reference Python**: `tokens/models.py`, `tokens/tasks.py`, `tokens/clients/`
+
+**Tasks**:
+- [ ] `Token` model DB queries
+- [ ] `create_from_blockchain()` — auto-discover ERC20 metadata via alloy RPC calls
+- [ ] Logo fetching, resize to 256×256 PNG (use `image` crate), upload to S3 (`aws-sdk-s3`)
+- [ ] `GET /api/v1/tokens/`, `GET /api/v1/tokens/{address}/`
+- [ ] Token logo endpoint
+
+**Phase 6.3 Exit Criteria**:
+```rust
+#[tokio::test]
+async fn create_erc20_from_blockchain_fetches_metadata() {
+    // USDC address on ganache fork → Token row with correct name/symbol/decimals
+}
+```
+
+### 6.4 Safe Messages (EIP-712 Off-Chain Signing)
+
+**Reference Python**: `safe_messages/models.py`, `safe_messages/views.py`
+
+**Tasks**:
+- [ ] `SafeMessage` and `SafeMessageConfirmation` models
+- [ ] Message hash computation (EIP-191 and EIP-712)
+- [ ] `GET/POST /api/v1/safes/{address}/messages/`
+- [ ] `POST /api/v1/messages/{hash}/signatures/`
+
+---
+
+## Phase 7 — Event Bus & Real-Time Publishing (`crates/common/src/events/`)
+
+**Reference Python**: `events/services/queue_service.py`
+
+**Tasks**:
+- [ ] `QueueService` — RabbitMQ connection management via `lapin`
+- [ ] All 16 event type payloads serialized as JSON
+- [ ] Fanout exchange publish with retry
+- [ ] `MockQueueService` — no-op fallback when `EVENTS_QUEUE_URL` not set
+- [ ] Event publishing integrated into all state-changing operations:
+  - Safe created, tx proposed/executed/deleted, confirmation added
+  - Module tx, incoming/outgoing transfers, delegates, messages, reorgs
+
+**Phase 7 Exit Criteria**:
+```rust
+#[tokio::test]
+async fn event_published_on_multisig_tx_proposed() {
+    // Propose a tx via API → verify RabbitMQ receives PENDING_MULTISIG_TRANSACTION event
+}
+
+#[tokio::test]
+async fn event_published_on_safe_created() {
+    // Indexer detects new Safe → SAFE_CREATED event in RabbitMQ
+}
+
+#[tokio::test]
+async fn mock_queue_service_does_not_panic_when_disabled() {
+    // MockQueueService.publish() returns Ok(()) without connecting to RabbitMQ
+}
+```
+
+---
+
+## Phase 8 — Production Hardening & Shadow Comparison
+
+**Goal**: The Rust service is production-ready and provably produces identical output to the Python service across all chains and edge cases.
+
+### 8.1 Shadow Mode Deployment
+
+Run both services against the same PostgreSQL database in read-write mode, but only the **Python service** writes. The Rust service shadows (reads from its own shadow DB) and compares output.
+
+```
+┌─────────────┐    ┌────────────────────────────────────────┐
+│   Nginx     │───>│  Python service (primary)              │
+│  (primary)  │    │  writes to → PostgreSQL (primary DB)   │
+└─────────────┘    └────────────────────────────────────────┘
+                               │ replicated via logical replication
+                   ┌───────────▼────────────────────────────┐
+┌─────────────┐    │  Rust service (shadow)                 │
+│   Nginx     │───>│  writes to → PostgreSQL (shadow DB)    │
+│  (shadow)   │    └────────────────────────────────────────┘
+└─────────────┘
+          │
+          ▼ Compare responses for every request (sampled 10%)
+    comparison-service logs divergences
+```
+
+### 8.2 Comparison Test Suite
+
+```rust
+// tests/shadow_comparison.rs
+#[tokio::test]
+#[ignore]  // run manually with --include-ignored
+async fn compare_all_transactions_endpoint_for_100_safes() {
+    // Fetch 100 most active Safe addresses from Python service.
+    // For each: call Python GET /api/v1/safes/{addr}/all-transactions/
+    // and Rust GET /api/v1/safes/{addr}/all-transactions/
+    // Compare responses. Report divergences.
+}
+```
+
+### 8.3 Performance Benchmarks
+
+```rust
+// benches/indexer_throughput.rs (criterion)
+fn bench_safe_events_indexer(c: &mut Criterion) {
+    c.bench_function("index_1000_blocks", |b| {
+        b.iter(|| /* run indexer over 1000 blocks */)
+    });
+}
+
+fn bench_safe_tx_hash(c: &mut Criterion) {
+    c.bench_function("safe_tx_hash_1000x", |b| {
+        b.iter(|| /* compute hash 1000 times */)
+    });
+}
+```
+
+**Performance targets** (vs Python service):
+- Indexing throughput: ≥3× Python (blocks/second)
+- API P95 latency: ≤50% of Python
+- Memory usage: ≤40% of Python (no GC overhead)
+
+### 8.4 Final Production Checklist
+
+- [ ] All environment variables documented with validation at startup
+- [ ] Graceful shutdown (SIGTERM → finish in-flight requests + stop indexer cleanly)
+- [ ] Health endpoint reports indexing lag in blocks
+- [ ] Prometheus metrics via `axum-prometheus` (request rates, latencies, indexing lag)
+- [ ] Docker multi-stage build (builder + minimal runtime image)
+- [ ] `docker-compose.yml` updated to support both Python and Rust services side-by-side
+- [ ] Database migration strategy: Rust uses existing schema, Python migrations remain authoritative
+- [ ] No `unwrap()` or `expect()` in non-test code — all errors propagated via `?`
+- [ ] `cargo clippy -- -D warnings` passes with zero warnings
+- [ ] `cargo audit` passes (no known CVEs in dependencies)
+
+### 8.5 Phase 8 Exit Criteria
+
+| Gate | Criterion |
+|------|-----------|
+| Shadow parity | <0.1% response divergence across 10,000 sampled requests |
+| Indexing parity | Rust and Python DB state identical after indexing same 10,000 blocks |
+| Performance | Indexing throughput ≥3× Python baseline |
+| Test coverage | `cargo tarpaulin` reports ≥80% line coverage |
+| Clippy clean | `cargo clippy -- -D warnings` exits 0 |
+| Audit clean | `cargo audit` exits 0 |
+
+---
+
+## Appendix A — Test Infrastructure
+
+### A.1 Test Database Setup
+
+```toml
+# .env.test
+DATABASE_URL=postgresql://postgres:postgres@localhost:5432/safe_tx_test
+REDIS_URL=redis://localhost:6379
+ETHEREUM_NODE_URL=http://localhost:8545
+```
+
+```rust
+// tests/common/mod.rs
+pub async fn test_db() -> PgPool {
+    let pool = PgPool::connect(&env::var("DATABASE_URL").unwrap()).await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    pool
+}
+
+pub fn ganache_provider() -> EthereumProvider {
+    EthereumProvider::new(&env::var("ETHEREUM_NODE_URL").unwrap())
+}
+```
+
+### A.2 Test Data Factories
+
+Create factory functions mirroring Python's `factory-boy` setup:
+
+```rust
+// tests/factories.rs
+pub fn safe_tx_factory() -> SafeTx { /* default values */ }
+pub fn multisig_tx_row_factory() -> MultisigTransaction { /* insert into test DB */ }
+pub fn ethereum_block_factory(number: u64) -> EthereumBlock { ... }
+```
+
+### A.3 Known Test Vectors
+
+Collect known safe_tx_hash values from the Python service:
+
+```rust
+// tests/vectors/safe_tx_hashes.rs
+pub const TEST_VECTORS: &[(SafeTxInput, &str)] = &[
+    (SafeTxInput { safe: "0xabc...", ... }, "0x1234..."),
+    // Add 20+ vectors covering all Safe versions and edge cases
+];
+```
+
+---
+
+## Appendix B — Crate Dependency Graph
+
+```
+api ──────────────────────────────► common
+ │                                     ▲
+ ├──────────────► indexer ─────────────┤
+ │                  │                  │
+ │                  ▼                  │
+ └─────────────► safe-protocol ────────┘
+                    │
+                    ▼
+              alloy (external)
+```
+
+---
+
+## Appendix C — Key Reference Files by Phase
+
+| Phase | Python Source | Rust Reference |
+|-------|--------------|----------------|
+| 1 | `safe-eth-py/gnosis/safe/` | `references/alloy/crates/sol-types/` |
+| 2 | `history/models.py` | `references/reth/crates/storage/` |
+| 3 | `history/indexers/` | `references/cryo/crates/cryo_freeze/src/datasets/` |
+| 3 | `history/services/reorg_service.py` | `references/reth/crates/node-core/` |
+| 3 | `history/services/index_service.py` | `references/brontes/` |
+| 4 | `history/views.py`, `serializers.py` | `references/alloy/examples/` |
+| 6.1 | `account_abstraction/services/` | `references/UoIndexer/src/` |
+| 6.2 | `contracts/tx_decoder.py` | `references/alloy/crates/dyn-abi/` |
+| 6.2 | Etherscan calls | `references/foundry-block-explorers/src/` |
+| 6.1 | `account_abstraction/models.py` | `references/silius/crates/primitives/` |
+
+---
+
+*Plan authored: 2026-03-03. Revise after each phase based on implementation learnings.*

@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common",
+    "crates/safe-protocol",
+    "crates/indexer",
+    "crates/api",
+]
+
+[workspace.package]
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT"
+repository  = "https://github.com/your-org/safe-transaction-service-rs"
+rust-version = "1.81"
+
+[workspace.dependencies]
+# ─── Ethereum / Blockchain ────────────────────────────────────────────────────
+alloy = { version = "0.12", features = [
+    "full",
+    "rpc-types-trace",
+    "provider-trace-api",
+    "signer-local",
+] }
+alloy-primitives = "0.8"
+alloy-sol-types  = "0.8"
+alloy-dyn-abi    = "0.8"
+alloy-json-abi   = "0.8"
+foundry-block-explorers = "0.8"
+
+# ─── Web framework ────────────────────────────────────────────────────────────
+axum        = "0.8"
+tower       = "0.5"
+tower-http  = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }
+utoipa      = { version = "5",  features = ["axum_extras"] }
+utoipa-swagger-ui = { version = "8", features = ["axum"] }
+
+# ─── Serialization ────────────────────────────────────────────────────────────
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# ─── Async runtime ────────────────────────────────────────────────────────────
+tokio = { version = "1", features = ["full"] }
+
+# ─── Database ─────────────────────────────────────────────────────────────────
+sqlx = { version = "0.8", features = [
+    "runtime-tokio",
+    "postgres",
+    "chrono",
+    "bigdecimal",
+] }
+
+# ─── Caching / Messaging ──────────────────────────────────────────────────────
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+lapin = "2"                    # RabbitMQ (AMQP 0.9.1)
+
+# ─── HTTP client ──────────────────────────────────────────────────────────────
+reqwest = { version = "0.12", features = ["json"] }
+
+# ─── Storage / image processing ───────────────────────────────────────────────
+aws-sdk-s3 = "1"
+image      = "0.25"
+
+# ─── Crypto ───────────────────────────────────────────────────────────────────
+k256 = "0.13"
+
+# ─── Observability ────────────────────────────────────────────────────────────
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# ─── Utilities ────────────────────────────────────────────────────────────────
+anyhow  = "1"
+thiserror = "2"
+chrono  = { version = "0.4", features = ["serde"] }
+uuid    = { version = "1",   features = ["v4", "serde"] }
+config  = "0.14"
+dotenvy = "0.15"
+
+# ─── Internal crates ──────────────────────────────────────────────────────────
+common        = { path = "crates/common" }
+safe-protocol = { path = "crates/safe-protocol" }
+indexer       = { path = "crates/indexer" }
