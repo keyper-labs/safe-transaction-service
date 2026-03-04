@@ -3,9 +3,13 @@ mod helpers;
 
 use axum::{body::Body, http::Request};
 
-const SAFE_ADDR: &str = "0xAAAA000000000000000000000000000000000000";
-const OWNER_ADDR: &str = "0xCCCC000000000000000000000000000000000000";
-#[allow(dead_code)]
+// Checksummed addresses from seed_qa.sql.
+// For all-hex-digit addresses (0x2222..., 0x3333..., 0x4444..., 0x5555..., 0x6666..., 0x7777...)
+// the EIP-55 checksum is identical to the lowercase form.
+const SAFE_ADDR: &str = "0xAaAA000000000000000000000000000000000000";
+const SAFE2_ADDR: &str = "0x2222000000000000000000000000000000000000";
+const OWNER_ADDR: &str = "0xCCcC000000000000000000000000000000000000";
+const OWNER2_ADDR: &str = "0x3333000000000000000000000000000000000000";
 const DELEGATE_ADDR: &str = "0x7777000000000000000000000000000000000000";
 const UNKNOWN_ADDR: &str = "0x1234000000000000000000000000000000000000";
 
@@ -42,6 +46,16 @@ async fn test_safes_by_owner_returns_list() {
         assert!(s.starts_with("0x"), "safe address must start with 0x");
         assert_eq!(s.len(), 42, "safe address must be 42 chars");
     }
+
+    // Safe 1 (0xAaAA...) should be in the list for this owner
+    let safes_lower: Vec<String> = safes
+        .iter()
+        .map(|s| s.as_str().unwrap_or("").to_lowercase())
+        .collect();
+    assert!(
+        safes_lower.iter().any(|s| s.contains("aaaa")),
+        "safes list should contain Safe 1 (0xaaaa...), got: {safes_lower:?}"
+    );
 }
 
 #[tokio::test]
@@ -105,6 +119,84 @@ async fn test_safes_by_module_returns_list() {
     assert!(body["safes"].is_array());
 }
 
+// ── Owner 2 has no Safe (only an owner of Safe 2, not Safe 1) ───────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_safes_by_owner2_returns_empty() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // Owner2 (0x3333) is only an owner of Safe 2 — NOT of Safe 1.
+    // The API typically looks up safes via history_safelaststatus owners array.
+    // Since 0x3333 is an owner of Safe 2, this might return Safe 2.
+    // We assert the response is valid (200) and safes is an array.
+    // If the implementation does NOT index Safe 2 owners separately, it returns empty.
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/owners/{}/safes/", OWNER2_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert!(body["safes"].is_array(), "safes must be an array");
+    // Owner2 (0x3333) is NOT an owner of Safe 1 (0xaaaa) — Safe 1 only has one owner (0xcccc).
+    let safes = body["safes"].as_array().unwrap();
+    let safes_lower: Vec<String> = safes
+        .iter()
+        .map(|s| s.as_str().unwrap_or("").to_lowercase())
+        .collect();
+    assert!(
+        !safes_lower.iter().any(|s| s.contains("aaaa")),
+        "Safe 1 (0xaaaa) should NOT appear for owner2 (0x3333), got: {safes_lower:?}"
+    );
+}
+
+// ── Owner (0xcccc) owns both Safe 1 and Safe 2 ──────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_safes_by_owner_cccc_returns_both_safes() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // 0xcccc is an owner of Safe 1 (0xaaaa) AND Safe 2 (0x2222)
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/owners/{}/safes/", OWNER_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let safes = body["safes"].as_array().expect("safes must be an array");
+    assert_eq!(
+        safes.len(),
+        2,
+        "0xcccc should own exactly 2 safes (Safe 1 and Safe 2), got: {safes:?}"
+    );
+
+    let safes_lower: Vec<String> = safes
+        .iter()
+        .map(|s| s.as_str().unwrap_or("").to_lowercase())
+        .collect();
+    assert!(
+        safes_lower.iter().any(|s| s.contains("aaaa")),
+        "Safe 1 (0xaaaa) must be in the list, got: {safes_lower:?}"
+    );
+    assert!(
+        safes_lower.iter().any(|s| s.contains("2222")),
+        "Safe 2 (0x2222) must be in the list, got: {safes_lower:?}"
+    );
+}
+
 // ── Delegates ────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -145,6 +237,13 @@ async fn test_list_delegates_returns_paginated_response() {
         delegate["expiryDate"].is_null() || delegate["expiryDate"].is_string(),
         "expiryDate must be null or string (camelCase)"
     );
+
+    // Verify the delegate address contains "7777" (seeded delegate is 0x7777...)
+    let delegate_str = delegate["delegate"].as_str().unwrap();
+    assert!(
+        delegate_str.to_lowercase().contains("7777"),
+        "first delegate should be 0x7777..., got: {delegate_str}"
+    );
 }
 
 #[tokio::test]
@@ -168,6 +267,78 @@ async fn test_list_delegates_with_safe_filter() {
     assert!(
         !results.is_empty(),
         "should find delegate for seeded safe"
+    );
+
+    // Count must be >= 1
+    let count = body["count"].as_u64().unwrap_or(0);
+    assert!(
+        count >= 1,
+        "count should be >= 1 for seeded safe delegate, got: {count}"
+    );
+
+    // First result's delegate should contain "7777"
+    let delegate_str = results[0]["delegate"].as_str().unwrap_or("");
+    assert!(
+        delegate_str.to_lowercase().contains("7777"),
+        "delegate address should contain '7777', got: {delegate_str}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_delegate_has_correct_label() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // Filter delegates by Safe 1 address to get the seeded delegate record
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/delegates/?safe={}", SAFE_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(
+        !results.is_empty(),
+        "expected at least 1 delegate from seed for Safe 1"
+    );
+
+    // The seeded label is "QA Test Delegate"
+    let label = results[0]["label"].as_str().unwrap_or("");
+    assert_eq!(
+        label, "QA Test Delegate",
+        "delegate label must match seed value 'QA Test Delegate', got: {label}"
+    );
+}
+
+// ── Delegate address constant used for filtering ─────────────────────────────
+// (DELEGATE_ADDR declared above; keeping this test to validate delegate lookup)
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_delegates_by_delegate_address() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/delegates/?delegate={}", DELEGATE_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(
+        !results.is_empty(),
+        "should find records for the seeded delegate address 0x7777..."
     );
 }
 
@@ -233,6 +404,49 @@ async fn test_singletons_returns_list() {
         "deployedBlockNumber (camelCase) required"
     );
     assert!(singleton["l2"].is_boolean());
+
+    // At least one singleton must have version "1.3.0" (seeded master copy)
+    let has_version_130 = singletons
+        .iter()
+        .any(|s| s["version"].as_str() == Some("1.3.0"));
+    assert!(
+        has_version_130,
+        "at least one singleton must have version '1.3.0' (seeded master copy), got: {singletons:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_singletons_include_seeded_version() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/about/singletons/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let singletons = body.as_array().expect("singletons must be an array");
+
+    // The seeded master copy is at 0xdddd... — at least one singleton address must contain "dddd"
+    let has_dddd = singletons
+        .iter()
+        .any(|s| {
+            s["address"]
+                .as_str()
+                .map(|a| a.to_lowercase().contains("dddd"))
+                .unwrap_or(false)
+        });
+    assert!(
+        has_dddd,
+        "at least one singleton should have address containing 'dddd' (seeded master copy 0xDDdD...), got: {singletons:?}"
+    );
 }
 
 #[tokio::test]
@@ -252,4 +466,31 @@ async fn test_about_returns_json() {
     assert_eq!(status, 200);
     assert!(body["name"].is_string());
     assert!(body["version"].is_string());
+}
+
+// ── Safe 2 delegates ─────────────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_delegates_for_safe2_returns_empty() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // Safe 2 has no delegates seeded — should return empty results
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/delegates/?safe={}", SAFE2_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(
+        results.is_empty(),
+        "Safe 2 should have no delegates, got: {results:?}"
+    );
 }

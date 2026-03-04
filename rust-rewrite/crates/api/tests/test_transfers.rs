@@ -3,7 +3,13 @@ mod helpers;
 use axum::body::Body;
 use axum::http::Request;
 
+/// Safe 1 address (EIP-55 checksummed for display; parse_address accepts any valid hex).
 const SAFE_ADDR: &str = "0xAAAA000000000000000000000000000000000000";
+
+/// Safe 2 address — no transfers seeded.
+const SAFE2_ADDR: &str = "0x2222000000000000000000000000000000000000";
+
+/// An address that has never been seeded with any data.
 const UNKNOWN_ADDR: &str = "0x1234000000000000000000000000000000000000";
 
 // ---------------------------------------------------------------------------
@@ -31,10 +37,29 @@ async fn test_list_transfers_returns_paginated_response() {
     assert!(body["count"].is_number());
     assert!(body["results"].is_array());
 
-    let results = body["results"].as_array().unwrap();
-    assert!(!results.is_empty(), "expected at least 1 transfer from seed");
+    // Safe 1 has 1 ERC20 + 1 ERC721 transfer seeded
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        2,
+        "expected 2 transfers for Safe 1 (1 ERC20 + 1 ERC721)"
+    );
 
-    // Verify TransferResponse shape
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "results must contain 2 transfers");
+
+    // There must be at least one ERC20_TRANSFER
+    let has_erc20 = results
+        .iter()
+        .any(|t| t["type"].as_str() == Some("ERC20_TRANSFER"));
+    assert!(has_erc20, "results must contain an ERC20_TRANSFER");
+
+    // There must be at least one ERC721_TRANSFER
+    let has_erc721 = results
+        .iter()
+        .any(|t| t["type"].as_str() == Some("ERC721_TRANSFER"));
+    assert!(has_erc721, "results must contain an ERC721_TRANSFER");
+
+    // Verify TransferResponse shape on first item
     let transfer = &results[0];
     assert!(transfer["type"].is_string(), "type field required");
     assert!(
@@ -260,8 +285,8 @@ async fn test_list_module_txs_returns_paginated_response() {
     assert_eq!(status, 200);
     assert!(body["count"].is_number());
     assert!(body["results"].is_array());
-    // No module txs in seed, so count = 0 is fine
-    assert_eq!(body["count"].as_i64().unwrap(), 0);
+    // Seed now includes 1 module tx for Safe 1
+    assert_eq!(body["count"].as_i64().unwrap(), 1, "expected 1 module tx for Safe 1");
 }
 
 #[tokio::test]
@@ -309,4 +334,235 @@ async fn test_transfers_empty_for_unknown_safe() {
     assert_eq!(count, 0);
     let results = body["results"].as_array().unwrap();
     assert!(results.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// New tests — ERC20 / ERC721 transfer assertions
+// ---------------------------------------------------------------------------
+
+/// At least one result has type == "ERC20_TRANSFER" and tokenAddress containing "5555".
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_transfers_includes_erc20_transfer() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/safes/{SAFE_ADDR}/transfers/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+
+    let erc20 = results
+        .iter()
+        .find(|t| t["type"].as_str() == Some("ERC20_TRANSFER"))
+        .expect("must have at least one ERC20_TRANSFER");
+
+    // tokenAddress must reference the ERC20 token (0x5555...)
+    let token_addr = erc20["tokenAddress"].as_str().unwrap().to_lowercase();
+    assert!(
+        token_addr.contains("5555"),
+        "ERC20 transfer tokenAddress must contain '5555', got: {token_addr}"
+    );
+}
+
+/// At least one result has type == "ERC721_TRANSFER" and tokenId == "42".
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_transfers_includes_erc721_transfer() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/safes/{SAFE_ADDR}/transfers/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+
+    let erc721 = results
+        .iter()
+        .find(|t| t["type"].as_str() == Some("ERC721_TRANSFER"))
+        .expect("must have at least one ERC721_TRANSFER");
+
+    // tokenId must be "42" (the seeded value)
+    assert_eq!(
+        erc721["tokenId"].as_str().unwrap(),
+        "42",
+        "ERC721 transfer tokenId must be '42'"
+    );
+
+    // tokenAddress must reference the ERC721 token (0x6666...)
+    let token_addr = erc721["tokenAddress"].as_str().unwrap().to_lowercase();
+    assert!(
+        token_addr.contains("6666"),
+        "ERC721 transfer tokenAddress must contain '6666', got: {token_addr}"
+    );
+}
+
+/// The ERC20 transfer has value == "500000000000000000" (from seed).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_transfers_erc20_has_correct_value() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/safes/{SAFE_ADDR}/transfers/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+
+    let erc20 = results
+        .iter()
+        .find(|t| t["type"].as_str() == Some("ERC20_TRANSFER"))
+        .expect("must have at least one ERC20_TRANSFER");
+
+    assert_eq!(
+        erc20["value"].as_str().unwrap(),
+        "500000000000000000",
+        "ERC20 transfer value must be 500000000000000000 (0.5 ETH equivalent)"
+    );
+}
+
+/// Safe 1 has 3 entries in history_saferelevanttransaction (0xbbbb, 0xeeee, 0xdddd).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_all_transactions_count_equals_3() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/safes/{SAFE_ADDR}/all-transactions/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    // 3 saferelevanttransaction rows for Safe 1:
+    //   - 0xbbbb (ERC20+ERC721 eth tx)
+    //   - 0xeeee (module tx eth tx)
+    //   - 0xdddd (executed-failed multisig eth tx)
+    // The pending multisig (0x1111) has no ethereum_tx_id so it has no saferelevanttransaction entry.
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        3,
+        "Safe 1 must have 3 entries in history_saferelevanttransaction"
+    );
+}
+
+/// all-transactions for Safe 1 must include at least one item — the current implementation
+/// labels all entries as ETHEREUM_TRANSACTION; verify txType is present.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_all_transactions_contains_ethereum_transaction() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/safes/{SAFE_ADDR}/all-transactions/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(!results.is_empty(), "all-transactions must have at least 1 item");
+
+    let has_ethereum_tx = results
+        .iter()
+        .any(|item| item["txType"].as_str() == Some("ETHEREUM_TRANSACTION"));
+    assert!(
+        has_ethereum_tx,
+        "all-transactions must contain at least one ETHEREUM_TRANSACTION item"
+    );
+}
+
+/// GET /api/v1/safes/{safe1}/module-transactions/ — exactly 1 module tx seeded.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_returns_one_seeded_module_tx() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/safes/{SAFE_ADDR}/module-transactions/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        1,
+        "exactly 1 module transaction was seeded for Safe 1"
+    );
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+
+    // The module tx uses module=0x3333... (from seed)
+    let module = results[0]["module"].as_str().unwrap().to_lowercase();
+    assert!(
+        module.contains("3333"),
+        "module address must contain '3333', got: {module}"
+    );
+}
+
+/// GET /api/v1/safes/0x2222.../transfers/ — Safe 2 has no transfers.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_second_safe_has_no_transfers() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/safes/{SAFE2_ADDR}/transfers/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        0,
+        "Safe 2 has no transfers seeded"
+    );
+    let results = body["results"].as_array().unwrap();
+    assert!(results.is_empty(), "Safe 2 results must be empty");
 }

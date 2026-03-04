@@ -7,9 +7,13 @@ use helpers::{clean_db, response_json, seed_db, test_app, test_pool};
 
 // ---------------------------------------------------------------------------
 // Seed data addresses (checksummed versions computed from seed_qa.sql).
-// Safe:        0xAaAA000000000000000000000000000000000000
+// Safe 1:      0xAaAA000000000000000000000000000000000000 (threshold=1, nonce=0, 1 owner)
+// Safe 2:      0x2222000000000000000000000000000000000000 (threshold=2, 3 owners)
 // Owner:       0xCCcC000000000000000000000000000000000000
-// MasterCopy:  0xDDDd000000000000000000000000000000000000
+// Owner2:      0x3333000000000000000000000000000000000000
+// Owner3:      0x4444000000000000000000000000000000000000
+// MasterCopy:  0xDDdD000000000000000000000000000000000000
+// EthTxHash:   0xBBbB000000000000000000000000000000000000000000000000000000000000
 // ---------------------------------------------------------------------------
 
 /// Helper: build a GET request for the given URI.
@@ -44,8 +48,19 @@ async fn safe_info_returns_200_for_seeded_safe() {
     // owners should contain the checksummed owner address
     let owners = json["owners"].as_array().expect("owners should be an array");
     assert_eq!(owners.len(), 1);
-    // masterCopy should be present (camelCase)
+    // Verify the owner contains the "CCcC" or "cccc" pattern (case-insensitive)
+    let owner_str = owners[0].as_str().expect("owner must be a string");
+    assert!(
+        owner_str.to_lowercase().contains("cccc"),
+        "owner address should contain 'cccc', got: {owner_str}"
+    );
+    // masterCopy should be present (camelCase) and contain the DDdD pattern
     assert!(json["masterCopy"].is_string(), "masterCopy missing");
+    let master_copy_str = json["masterCopy"].as_str().unwrap();
+    assert!(
+        master_copy_str.to_lowercase().contains("dddd"),
+        "masterCopy should contain 'dddd', got: {master_copy_str}"
+    );
     // fallbackHandler should be present
     assert!(json["fallbackHandler"].is_string(), "fallbackHandler missing");
 }
@@ -104,6 +119,62 @@ async fn safe_info_response_has_expected_fields() {
 }
 
 // ==========================================================================
+// GET /api/v1/safes/{address}/ — Safe 2 (multi-owner)
+// ==========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn safe_info_multi_owner_safe_has_threshold_2() {
+    let pool = test_pool().await;
+    clean_db(&pool).await;
+    seed_db(&pool).await;
+    let app = test_app(pool).await;
+
+    // Safe 2: 0x2222... — threshold=2, 3 owners
+    let (status, json) =
+        response_json(app, get("/api/v1/safes/0x2222000000000000000000000000000000000000/")).await;
+
+    assert_eq!(status, StatusCode::OK, "body: {json}");
+    assert_eq!(json["threshold"], 2, "Safe 2 threshold must be 2");
+
+    let owners = json["owners"].as_array().expect("owners should be an array");
+    assert_eq!(owners.len(), 3, "Safe 2 must have exactly 3 owners");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn safe_info_multi_owner_safe_owners_contains_all_three() {
+    let pool = test_pool().await;
+    clean_db(&pool).await;
+    seed_db(&pool).await;
+    let app = test_app(pool).await;
+
+    let (status, json) =
+        response_json(app, get("/api/v1/safes/0x2222000000000000000000000000000000000000/")).await;
+
+    assert_eq!(status, StatusCode::OK, "body: {json}");
+
+    let owners = json["owners"].as_array().expect("owners should be an array");
+    let owners_lower: Vec<String> = owners
+        .iter()
+        .map(|o| o.as_str().unwrap_or("").to_lowercase())
+        .collect();
+
+    assert!(
+        owners_lower.iter().any(|o| o.contains("cccc")),
+        "owners must contain 0xcccc address, got: {owners_lower:?}"
+    );
+    assert!(
+        owners_lower.iter().any(|o| o.contains("3333")),
+        "owners must contain 0x3333 address, got: {owners_lower:?}"
+    );
+    assert!(
+        owners_lower.iter().any(|o| o.contains("4444")),
+        "owners must contain 0x4444 address, got: {owners_lower:?}"
+    );
+}
+
+// ==========================================================================
 // GET /api/v1/safes/{address}/creation/
 // ==========================================================================
 
@@ -128,6 +199,31 @@ async fn safe_creation_returns_200_for_seeded_safe() {
     assert!(json["transactionHash"].is_string(), "missing transactionHash");
     // creator should be present
     assert!(json["creator"].is_string() || json["creator"].is_null(), "unexpected creator type");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn safe_creation_transaction_hash_matches_seeded_eth_tx() {
+    let pool = test_pool().await;
+    clean_db(&pool).await;
+    seed_db(&pool).await;
+    let app = test_app(pool).await;
+
+    let (status, json) = response_json(
+        app,
+        get("/api/v1/safes/0xAaAA000000000000000000000000000000000000/creation/"),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "body: {json}");
+    // EthTxHash is 0xBBbB... — verify transactionHash contains "bbbb" (case-insensitive)
+    let tx_hash = json["transactionHash"]
+        .as_str()
+        .expect("transactionHash must be a string");
+    assert!(
+        tx_hash.to_lowercase().contains("bbbb"),
+        "transactionHash should contain 'bbbb' (seeded 0xBBbB... eth tx hash), got: {tx_hash}"
+    );
 }
 
 #[tokio::test]

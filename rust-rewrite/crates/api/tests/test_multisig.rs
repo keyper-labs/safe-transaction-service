@@ -5,12 +5,20 @@ mod helpers;
 // Constants matching scripts/seed_qa.sql
 // ---------------------------------------------------------------------------
 
-/// Safe address (lowercase hex — parse_address accepts any valid hex).
+/// Safe 1 address (lowercase hex — parse_address accepts any valid hex).
 const SAFE_ADDR: &str = "0xaaaa000000000000000000000000000000000000";
 
-/// safe_tx_hash of the seeded multisig transaction (lowercase).
+/// safe_tx_hash of the first seeded multisig transaction (executed, nonce=0, value=1ETH, trusted=true).
 const SEEDED_TX_HASH: &str =
     "0xffff000000000000000000000000000000000000000000000000000000000000";
+
+/// safe_tx_hash of the pending (unexecuted) multisig tx (nonce=1, trusted=false).
+const PENDING_TX_HASH: &str =
+    "0x1111000000000000000000000000000000000000000000000000000000000000";
+
+/// safe_tx_hash of the executed-and-failed multisig tx (nonce=2, failed=true).
+const FAILED_TX_HASH: &str =
+    "0x2222000000000000000000000000000000000000000000000000000000000000";
 
 /// A hash that does not exist in the seed data.
 const UNKNOWN_TX_HASH: &str =
@@ -43,7 +51,8 @@ async fn test_list_multisig_txs_returns_200() {
     assert_eq!(status, 200);
     assert!(body["results"].is_array(), "results should be an array");
     assert!(body["count"].is_number(), "count should be a number");
-    assert!(body["count"].as_i64().unwrap() >= 1);
+    // Safe 1 has 3 seeded multisig transactions: 0xffff (executed), 0x1111 (pending), 0x2222 (executed+failed)
+    assert_eq!(body["count"].as_i64().unwrap(), 3, "expected 3 multisig txs for Safe 1");
 }
 
 #[tokio::test]
@@ -106,8 +115,10 @@ async fn test_list_multisig_txs_response_shape() {
     assert!(tx["safeTxHash"].is_string());
     assert!(tx["safe"].is_string());
     assert!(tx["value"].is_string());
-    assert!(tx["nonce"].is_number());
-    assert!(tx["isExecuted"].is_boolean());
+    // nonce is serialized as u64 (number)
+    assert!(tx["nonce"].is_number(), "nonce must be a number");
+    // isExecuted is a boolean field
+    assert!(tx["isExecuted"].is_boolean(), "isExecuted must be a boolean");
     assert!(tx["submissionDate"].is_string());
     assert!(tx["confirmations"].is_array());
 }
@@ -231,8 +242,24 @@ async fn test_get_multisig_tx_returns_200() {
     assert!(body["safeTxHash"].is_string());
     assert!(body["safe"].is_string());
     assert!(body["isExecuted"].is_boolean());
-    // The seeded tx has ethereum_tx_id set, so isExecuted should be true
-    assert_eq!(body["isExecuted"].as_bool().unwrap(), true);
+    // SafeTxHash1 (0xffff) has ethereum_tx_id set, so isExecuted must be true
+    assert_eq!(
+        body["isExecuted"].as_bool().unwrap(),
+        true,
+        "executed tx must have isExecuted=true"
+    );
+    // Seeded value is 1000000000000000000 (1 ETH in wei)
+    assert_eq!(
+        body["value"].as_str().unwrap(),
+        "1000000000000000000",
+        "value must be 1 ETH in wei"
+    );
+    // nonce is serialized as a JSON number (u64)
+    assert_eq!(
+        body["nonce"].as_u64().unwrap(),
+        0,
+        "nonce must be 0 for SafeTxHash1"
+    );
 }
 
 #[tokio::test]
@@ -294,6 +321,12 @@ async fn test_list_confirmations_returns_200() {
     assert_eq!(status, 200);
     assert!(body["results"].is_array());
     assert!(body["count"].is_number());
+    // Exactly 1 confirmation was seeded for SafeTxHash1 (0xffff)
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        1,
+        "expected 1 confirmation for the executed tx"
+    );
 }
 
 #[tokio::test]
@@ -469,7 +502,6 @@ async fn test_delete_multisig_tx_wrong_signer_returns_403() {
     // To get 403, we need recovered == sender but sender != proposer.
     // Since we can't easily produce a valid sig here, let's test that wrong sender
     // with an invalid sig gets rejected (422 from sig validation).
-    // For 403 specifically, we'd need crypto. Let's test the 422 path for wrong sig.
     let wrong_sender = "0x1111000000000000000000000000000000000000";
     let delete_body = serde_json::json!({
         "sender": wrong_sender,
@@ -538,6 +570,222 @@ async fn test_delete_multisig_tx_no_body_returns_422() {
     // The seeded tx is executed so it returns 400 before checking body.
     // That's fine — we're verifying the endpoint handles the request.
     assert!(status == 400 || status == 422);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 7. New tests — pending and failed tx scenarios
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// GET /api/v1/multisig-transactions/0x1111.../ — pending tx must not be executed.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_pending_multisig_tx_is_not_executed() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/multisig-transactions/{}/",
+        PENDING_TX_HASH
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200, "pending tx must return 200");
+    assert_eq!(
+        body["isExecuted"].as_bool().unwrap(),
+        false,
+        "pending tx must have isExecuted=false (no ethereum_tx_id)"
+    );
+}
+
+/// GET /api/v1/multisig-transactions/0x2222.../ — failed tx must be executed (has ethereum_tx_id).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_failed_multisig_tx_is_executed() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/multisig-transactions/{}/",
+        FAILED_TX_HASH
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200, "failed tx must return 200");
+    // The failed tx has ethereum_tx_id=0xdddd... so isExecuted must be true
+    assert_eq!(
+        body["isExecuted"].as_bool().unwrap(),
+        true,
+        "failed tx has an ethereum_tx_id so isExecuted must be true"
+    );
+    // isSuccessful must be false because failed=TRUE in the seed
+    assert_eq!(
+        body["isSuccessful"].as_bool().unwrap(),
+        false,
+        "failed tx must have isSuccessful=false"
+    );
+}
+
+/// GET /api/v1/safes/{safe1}/multisig-transactions/?executed=true — only executed txs.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_multisig_txs_executed_filter_returns_only_executed() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?executed=true",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(
+        !results.is_empty(),
+        "should have at least one executed tx"
+    );
+    for tx in results {
+        assert_eq!(
+            tx["isExecuted"].as_bool().unwrap(),
+            true,
+            "all results with executed=true filter must have isExecuted=true"
+        );
+    }
+}
+
+/// GET /api/v1/safes/{safe1}/multisig-transactions/?executed=false — only pending txs.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_multisig_txs_executed_false_returns_only_pending() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?executed=false",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    // Only SafeTxHash2 (0x1111) is unexecuted — count must be 1
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        1,
+        "only 1 pending tx seeded for Safe 1 (SafeTxHash2)"
+    );
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0]["isExecuted"].as_bool().unwrap(),
+        false,
+        "the pending tx must have isExecuted=false"
+    );
+}
+
+/// GET /api/v1/safes/{safe1}/multisig-transactions/?limit=1 — pagination.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_multisig_txs_pagination_limit_1() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?limit=1",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "limit=1 must return exactly 1 result");
+    // Total count is still 3 (all multisig txs for Safe 1)
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        3,
+        "count must be 3 regardless of pagination limit"
+    );
+}
+
+/// DELETE /api/v1/multisig-transactions/0x1111.../ without body must return 422.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_delete_pending_tx_without_body_returns_422() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // DELETE without a body — the pending tx is not executed, so 400 is skipped.
+    // The handler requires sender+signature, so it must return 422.
+    let req = axum::http::Request::delete(&format!(
+        "/api/v1/multisig-transactions/{}/",
+        PENDING_TX_HASH
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, _body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 422, "missing body on pending DELETE must return 422");
+}
+
+/// GET /api/v1/multisig-transactions/0xffff.../confirmations/ — confirmation count and owner.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_confirmation_count_matches_seeded() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/multisig-transactions/{}/confirmations/",
+        SEEDED_TX_HASH
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        1,
+        "exactly 1 confirmation was seeded for SafeTxHash1"
+    );
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    // Owner must contain "cccc" (case-insensitive — the route returns EIP-55 checksummed)
+    let owner = results[0]["owner"].as_str().unwrap().to_lowercase();
+    assert!(
+        owner.contains("cccc"),
+        "confirmation owner must be 0xCCcC... (got: {owner})"
+    );
 }
 
 // ---------------------------------------------------------------------------
