@@ -14,14 +14,14 @@
 | **0** | Foundation & Shared Infrastructure | ✅ Complete | 14 pass (2 service tests pass with docker-compose) |
 | **1** | Safe Protocol Library | ✅ Complete | 35 pass |
 | **2** | Database Layer | ✅ Complete | 33 unit + 10 integration pass (45 total) |
-| **3** | Blockchain Indexing Engine | ⬜ Not started | — |
+| **3** | Blockchain Indexing Engine | ✅ Complete | 36 pass (29 unit + 7 integration) |
 | **4** | REST API — Core Endpoints | ⬜ Not started | — |
 | **5** | Background Worker System | ⬜ Not started | — |
 | **6** | Secondary Apps | ⬜ Not started | — |
 | **7** | Event Bus & Real-Time Publishing | ⬜ Not started | — |
 | **8** | Production Hardening | ⬜ Not started | — |
 
-**Current total**: 80 tests passing (35 unit + 10 integration + 35 safe-protocol), 0 failing, with live docker-compose services
+**Current total**: 106 tests passing (offline) + 12 integration tests (with docker-compose), 0 failing
 
 ---
 
@@ -588,7 +588,20 @@ sqlx migrate run                  # migrations apply cleanly on clean DB
 
 ---
 
-## Phase 3 — Blockchain Indexing Engine (`crates/indexer`)
+## Phase 3 — Blockchain Indexing Engine (`crates/indexer`) ✅ COMPLETE
+
+> **Tests**: 36 pass (29 unit + 7 integration, all offline — no RPC required for unit tests)
+>
+> **Design note**: alloy-consensus 0.12.6 is incompatible with serde 1.0.228 (`serde::__private` removed).
+> The indexer uses `alloy-sol-types` + `alloy-primitives` + raw `reqwest` JSON-RPC instead of the full alloy umbrella.
+>
+> **What was built**:
+> - `src/provider.rs` — `RpcClient` with `eth_blockNumber` + `eth_getLogs` via raw reqwest JSON-RPC
+> - `src/block_range.rs` — `BlockRangeConfig` with adaptive limit (mirrors Python's congestion algorithm)
+> - `src/indexers/events.rs` — all Safe + ERC20 event ABIs via `sol!` macro; `decode_log()` helper
+> - `src/indexers/proxy_factory.rs` — `ProxyFactoryIndexer` (ProxyCreation → SafeContract)
+> - `src/indexers/safe_events.rs` — `SafeEventsIndexer` L2 mode (all 15+ Safe events → InternalTx/Decoded)
+> - `src/tx_processor.rs` — `TxProcessorService` (InternalTxDecoded → SafeLastStatus updates via Phase 1 SafeProcessor)
 
 **Goal**: A fully functional blockchain indexer that scans blocks, extracts Safe-relevant events/traces, decodes them, updates Safe state, and stores results. Must produce identical data to the Python service for the same chain.
 

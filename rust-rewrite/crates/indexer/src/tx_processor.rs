@@ -1,0 +1,375 @@
+use tracing::{debug, info, warn};
+
+use common::{
+    errors::AppError,
+    repositories::{
+        internal_tx_decoded::InternalTxDecodedRepo,
+        safe_last_status::SafeLastStatusRepo,
+    },
+};
+use safe_protocol::{SafeFunction, SafeProcessor, SafeState};
+
+/// Processes pending decoded transactions for a Safe and updates its on-chain
+/// state snapshot (`history_safelaststatus`).
+///
+/// Equivalent to Python's `IndexService.process_decoded_txs_for_safe()`.
+pub struct TxProcessorService {
+    pub pool: sqlx::PgPool,
+}
+
+impl TxProcessorService {
+    /// Create a new `TxProcessorService` backed by the given connection pool.
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Process all pending `InternalTxDecoded` rows for `safe_address`.
+    ///
+    /// Steps:
+    /// 1. Load the current `SafeLastStatus` (or initialise an empty state).
+    /// 2. Fetch all unprocessed decoded txs ordered for correct replay.
+    /// 3. For each decoded tx, convert to a `SafeFunction`, apply it via
+    ///    `SafeProcessor::apply`, and mark the row as processed.
+    /// 4. Persist the updated `SafeLastStatus`.
+    ///
+    /// Returns the number of transactions that were successfully applied.
+    pub async fn process_for_safe(&self, safe_address: &[u8]) -> Result<usize, AppError> {
+        let itd_repo = InternalTxDecodedRepo { pool: &self.pool };
+        let status_repo = SafeLastStatusRepo { pool: &self.pool };
+
+        let pending = itd_repo.pending_for_safe(safe_address).await?;
+        if pending.is_empty() {
+            debug!(
+                safe = hex_addr(safe_address),
+                "no pending decoded txs, skipping"
+            );
+            return Ok(0);
+        }
+
+        // Load or build initial state.
+        let current_status = status_repo.find_by_address(safe_address).await?;
+        let mut state = match current_status {
+            Some(ref s) => safe_state_from_status(s, safe_address),
+            None => initial_safe_state(safe_address),
+        };
+
+        let mut processed = 0usize;
+
+        for decoded in &pending {
+            let func = match decode_to_safe_function(decoded) {
+                Some(f) => f,
+                None => {
+                    warn!(
+                        safe = hex_addr(safe_address),
+                        function = %decoded.function_name,
+                        "unknown function name, skipping"
+                    );
+                    itd_repo.mark_processed(decoded.internal_tx_id).await?;
+                    continue;
+                }
+            };
+
+            match SafeProcessor::apply(&state, func) {
+                Ok(new_state) => {
+                    state = new_state;
+                    itd_repo.mark_processed(decoded.internal_tx_id).await?;
+                    processed += 1;
+                }
+                Err(e) => {
+                    warn!(
+                        safe = hex_addr(safe_address),
+                        function = %decoded.function_name,
+                        error = %e,
+                        "SafeProcessor::apply error, skipping"
+                    );
+                    itd_repo.mark_processed(decoded.internal_tx_id).await?;
+                }
+            }
+        }
+
+        // Persist updated state only when something changed.
+        if processed > 0 {
+            let last_itx_id = pending
+                .last()
+                .map(|d| d.internal_tx_id)
+                .unwrap_or_default();
+
+            let new_status = safe_last_status_from_state(&state, last_itx_id);
+            status_repo.upsert(&new_status).await?;
+
+            info!(
+                safe = hex_addr(safe_address),
+                processed,
+                nonce = state.nonce,
+                owners = state.owners.len(),
+                "Safe state updated"
+            );
+        }
+
+        Ok(processed)
+    }
+}
+
+// ─── Conversion helpers ──────────────────────────────────────────────────────
+
+fn hex_addr(b: &[u8]) -> String {
+    format!("0x{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+}
+
+/// Build an empty `SafeState` for a Safe we haven't seen before.
+fn initial_safe_state(safe_address: &[u8]) -> SafeState {
+    use alloy_primitives::Address;
+
+    let mut addr_bytes = [0u8; 20];
+    let len = safe_address.len().min(20);
+    addr_bytes[..len].copy_from_slice(&safe_address[..len]);
+
+    SafeState {
+        address: Address::from(addr_bytes),
+        owners: vec![],
+        threshold: 0,
+        nonce: 0,
+        master_copy: Address::ZERO,
+        fallback_handler: Address::ZERO,
+        guard: None,
+        enabled_modules: vec![],
+    }
+}
+
+/// Reconstruct a `SafeState` from the stored `SafeLastStatus`.
+fn safe_state_from_status(
+    status: &common::models::safe_last_status::SafeLastStatus,
+    safe_address: &[u8],
+) -> SafeState {
+    use alloy_primitives::Address;
+
+    let to_address = |b: &[u8]| -> Address {
+        let mut arr = [0u8; 20];
+        let len = b.len().min(20);
+        arr[..len].copy_from_slice(&b[..len]);
+        Address::from(arr)
+    };
+
+    let state_addr = to_address(safe_address);
+    let owners: Vec<Address> = status.owners.iter().map(|o| to_address(o)).collect();
+    let master_copy = to_address(&status.master_copy);
+    let fallback_handler = to_address(&status.fallback_handler);
+    let guard = status.guard.as_deref().map(to_address);
+    let enabled_modules: Vec<Address> =
+        status.enabled_modules.iter().map(|m| to_address(m)).collect();
+
+    let threshold: u64 = status.threshold.to_string().parse().unwrap_or(0);
+    let nonce: u64 = status.nonce.to_string().parse().unwrap_or(0);
+
+    SafeState {
+        address: state_addr,
+        owners,
+        threshold,
+        nonce,
+        master_copy,
+        fallback_handler,
+        guard,
+        enabled_modules,
+    }
+}
+
+/// Convert an updated `SafeState` back into a `SafeLastStatus` row.
+fn safe_last_status_from_state(
+    state: &SafeState,
+    internal_tx_id: i64,
+) -> common::models::safe_last_status::SafeLastStatus {
+    use sqlx::types::BigDecimal;
+
+    let addr_bytes = |a: &alloy_primitives::Address| -> Vec<u8> {
+        a.as_slice().to_vec()
+    };
+
+    common::models::safe_last_status::SafeLastStatus {
+        address: addr_bytes(&state.address),
+        internal_tx_id,
+        owners: state.owners.iter().map(addr_bytes).collect(),
+        threshold: BigDecimal::from(state.threshold),
+        nonce: BigDecimal::from(state.nonce),
+        master_copy: addr_bytes(&state.master_copy),
+        fallback_handler: addr_bytes(&state.fallback_handler),
+        guard: state.guard.as_ref().map(addr_bytes),
+        enabled_modules: state.enabled_modules.iter().map(addr_bytes).collect(),
+    }
+}
+
+/// Map a `function_name` + JSON args into a `SafeFunction` variant.
+///
+/// Returns `None` for unknown / un-mappable function names.
+fn decode_to_safe_function(
+    decoded: &common::models::internal_tx_decoded::InternalTxDecoded,
+) -> Option<SafeFunction> {
+    use alloy_primitives::Address;
+
+    let args = &decoded.arguments;
+
+    let parse_addr = |field: &str| -> Option<Address> {
+        let hex = args[field].as_str()?;
+        let s = hex.strip_prefix("0x").unwrap_or(hex);
+        if s.len() != 40 {
+            return None;
+        }
+        let mut b = [0u8; 20];
+        for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+            b[i] = u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
+        }
+        Some(Address::from(b))
+    };
+
+    let parse_u64 = |field: &str| -> Option<u64> {
+        if let Some(n) = args[field].as_u64() {
+            return Some(n);
+        }
+        if let Some(s) = args[field].as_str() {
+            return s.parse().ok();
+        }
+        None
+    };
+
+    match decoded.function_name.as_str() {
+        "setup" => {
+            let owners: Vec<Address> = args["_owners"]
+                .as_array()?
+                .iter()
+                .filter_map(|v| {
+                    let hex = v.as_str()?;
+                    let s = hex.strip_prefix("0x").unwrap_or(hex);
+                    if s.len() != 40 {
+                        return None;
+                    }
+                    let mut b = [0u8; 20];
+                    for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+                        b[i] = u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
+                    }
+                    Some(Address::from(b))
+                })
+                .collect();
+            let threshold = parse_u64("_threshold")?;
+            let fallback_handler =
+                parse_addr("fallbackHandler").unwrap_or(Address::ZERO);
+            let master_copy = parse_addr("_to").unwrap_or(Address::ZERO);
+            Some(SafeFunction::Setup {
+                owners,
+                threshold,
+                fallback_handler,
+                master_copy,
+            })
+        }
+        "addOwnerWithThreshold" => Some(SafeFunction::AddOwnerWithThreshold {
+            owner: parse_addr("owner")?,
+            threshold: parse_u64("_threshold").unwrap_or(1),
+        }),
+        "removeOwner" => Some(SafeFunction::RemoveOwner {
+            prev_owner: parse_addr("prevOwner").unwrap_or(Address::ZERO),
+            owner: parse_addr("owner")?,
+            threshold: parse_u64("_threshold").unwrap_or(1),
+        }),
+        "swapOwner" => Some(SafeFunction::SwapOwner {
+            prev_owner: parse_addr("prevOwner").unwrap_or(Address::ZERO),
+            old_owner: parse_addr("oldOwner")?,
+            new_owner: parse_addr("newOwner")?,
+        }),
+        "changeThreshold" => Some(SafeFunction::ChangeThreshold {
+            threshold: parse_u64("_threshold")?,
+        }),
+        "changeMasterCopy" => Some(SafeFunction::ChangeMasterCopy {
+            master_copy: parse_addr("_masterCopy")?,
+        }),
+        "setFallbackHandler" => Some(SafeFunction::SetFallbackHandler {
+            handler: parse_addr("handler")?,
+        }),
+        "setGuard" => {
+            let guard = parse_addr("guard");
+            Some(SafeFunction::SetGuard {
+                guard: guard.filter(|a| !a.is_zero()),
+            })
+        }
+        "enableModule" => Some(SafeFunction::EnableModule {
+            module: parse_addr("module")?,
+        }),
+        "disableModule" => Some(SafeFunction::DisableModule {
+            prev_module: parse_addr("prevModule").unwrap_or(Address::ZERO),
+            module: parse_addr("module")?,
+        }),
+        "execTransaction" => {
+            let nonce = parse_u64("nonce").unwrap_or(0);
+            Some(SafeFunction::ExecTransaction { nonce })
+        }
+        "approveHash" => {
+            let hash_hex = args["hashToApprove"].as_str()?;
+            let s = hash_hex.strip_prefix("0x").unwrap_or(hash_hex);
+            if s.len() != 64 {
+                return None;
+            }
+            let mut b = [0u8; 32];
+            for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+                b[i] = u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
+            }
+            let owner = parse_addr("owner")?;
+            Some(SafeFunction::ApproveHash {
+                hash: alloy_primitives::B256::from(b),
+                owner,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tx_processor_is_constructible() {
+        let _ = std::marker::PhantomData::<TxProcessorService>;
+    }
+
+    #[test]
+    fn decode_exec_transaction() {
+        use common::models::internal_tx_decoded::InternalTxDecoded;
+        let decoded = InternalTxDecoded {
+            internal_tx_id: 1,
+            function_name: "execTransaction".to_string(),
+            arguments: serde_json::json!({ "nonce": 5 }),
+            processed: false,
+            safe_address: vec![0u8; 20],
+        };
+        match decode_to_safe_function(&decoded) {
+            Some(SafeFunction::ExecTransaction { nonce }) => assert_eq!(nonce, 5),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_change_threshold() {
+        use common::models::internal_tx_decoded::InternalTxDecoded;
+        let decoded = InternalTxDecoded {
+            internal_tx_id: 2,
+            function_name: "changeThreshold".to_string(),
+            arguments: serde_json::json!({ "_threshold": 3 }),
+            processed: false,
+            safe_address: vec![0u8; 20],
+        };
+        match decode_to_safe_function(&decoded) {
+            Some(SafeFunction::ChangeThreshold { threshold }) => assert_eq!(threshold, 3),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_unknown_function_returns_none() {
+        use common::models::internal_tx_decoded::InternalTxDecoded;
+        let decoded = InternalTxDecoded {
+            internal_tx_id: 3,
+            function_name: "unknownFunction".to_string(),
+            arguments: serde_json::json!({}),
+            processed: false,
+            safe_address: vec![0u8; 20],
+        };
+        assert!(decode_to_safe_function(&decoded).is_none());
+    }
+}

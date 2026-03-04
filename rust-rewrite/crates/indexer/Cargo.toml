@@ -4,12 +4,26 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-# Use individual alloy crates to avoid alloy-consensus serde version conflict
+# alloy-consensus 0.12.6 is incompatible with serde 1.0.228 (uses removed serde::__private).
+# We use individual sub-crates that don't pull in alloy-consensus:
+#   alloy-sol-types  — sol! macro for event ABI definitions + log decoding
+#   alloy-primitives — Address, B256, U256, Bytes, FixedBytes
+# Raw JSON-RPC calls are made via reqwest (no alloy-provider).
 alloy-primitives = { workspace = true }
+alloy-sol-types  = { workspace = true }
+alloy-dyn-abi    = { workspace = true }
+
 tokio           = { workspace = true }
 serde           = { workspace = true }
+serde_json      = { workspace = true }
+reqwest         = { workspace = true }
 tracing         = { workspace = true }
 thiserror       = { workspace = true }
 anyhow          = { workspace = true }
+chrono          = { workspace = true }
+sqlx            = { workspace = true }
 common          = { workspace = true }
 safe-protocol   = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
