@@ -135,4 +135,59 @@ mod tests {
         let result = bigdecimal_to_u256(&bd);
         assert!(result.is_err());
     }
+
+    #[test]
+    fn test_address_zero_roundtrip() {
+        let addr = Address::ZERO;
+        let bytes = address_to_bytes(addr);
+        assert_eq!(bytes, vec![0u8; 20]);
+        let recovered = bytes_to_address(&bytes).unwrap();
+        assert_eq!(addr, recovered);
+    }
+
+    #[test]
+    fn test_address_empty_bytes_fails() {
+        let result = bytes_to_address(&[]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_b256_zero_roundtrip() {
+        let hash = B256::ZERO;
+        let bytes = b256_to_bytes(hash);
+        assert_eq!(bytes, vec![0u8; 32]);
+        let recovered = bytes_to_b256(&bytes).unwrap();
+        assert_eq!(hash, recovered);
+    }
+
+    #[test]
+    fn test_b256_empty_bytes_fails() {
+        let result = bytes_to_b256(&[]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_bigdecimal_to_u256_fractional_fails() {
+        let bd = BigDecimal::from_str("1.5").unwrap();
+        let result = bigdecimal_to_u256(&bd);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_u256_large_value_roundtrip() {
+        // Test with a value that exercises the full 256-bit range (2^128)
+        let val = U256::from(1u128) << 128;
+        let bd = u256_to_bigdecimal(val);
+        let recovered = bigdecimal_to_u256(&bd).unwrap();
+        assert_eq!(val, recovered);
+    }
+
+    #[test]
+    fn test_bigdecimal_to_u256_overflow_fails() {
+        // U256::MAX + 1 should fail
+        let max_str = U256::MAX.to_string();
+        let bd: BigDecimal = BigDecimal::from_str(&max_str).unwrap() + BigDecimal::from(1);
+        let result = bigdecimal_to_u256(&bd);
+        assert!(result.is_err());
+    }
 }

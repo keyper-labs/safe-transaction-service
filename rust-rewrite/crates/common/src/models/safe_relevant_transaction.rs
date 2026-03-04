@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 
-/// Maps to the `history_saferelevanthttptransaction` table.
+/// Maps to the `history_saferelevantransaction` table.
 /// Junction model linking all transaction types for the `all-transactions` endpoint.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SafeRelevantTransaction {

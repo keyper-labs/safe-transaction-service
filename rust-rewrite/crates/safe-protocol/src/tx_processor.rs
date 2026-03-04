@@ -403,4 +403,129 @@ mod tests {
         assert_eq!(new.threshold, state.threshold);
         assert_eq!(new.nonce, state.nonce);
     }
+
+    #[test]
+    fn exec_tx_multiple_nonces() {
+        let state = test_state();
+        let s1 =
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 0 }).unwrap();
+        assert_eq!(s1.nonce, 1);
+        let s2 =
+            SafeProcessor::apply(&s1, SafeFunction::ExecTransaction { nonce: 1 }).unwrap();
+        assert_eq!(s2.nonce, 2);
+        let s3 =
+            SafeProcessor::apply(&s2, SafeFunction::ExecTransaction { nonce: 2 }).unwrap();
+        assert_eq!(s3.nonce, 3);
+    }
+
+    #[test]
+    fn setup_clears_existing_state() {
+        // Simulate a state with modules and guard, then setup should reset everything
+        let mut state = test_state();
+        state.enabled_modules = vec![
+            address!("7777777777777777777777777777777777777777"),
+        ];
+        state.guard = Some(address!("8888888888888888888888888888888888888888"));
+        state.nonce = 42;
+
+        let new = SafeProcessor::apply(
+            &state,
+            SafeFunction::Setup {
+                owners: vec![address!("4444444444444444444444444444444444444444")],
+                threshold: 1,
+                fallback_handler: Address::ZERO,
+                master_copy: address!("dddddddddddddddddddddddddddddddddddddddd"),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(new.nonce, 0);
+        assert!(new.enabled_modules.is_empty());
+        assert!(new.guard.is_none());
+        assert_eq!(new.owners.len(), 1);
+    }
+
+    #[test]
+    fn add_multiple_owners_ordering() {
+        // Python inserts at index 0, so newest owners are at the front
+        let state = test_state();
+        let owner_3 = address!("3333333333333333333333333333333333333333");
+        let owner_4 = address!("4444444444444444444444444444444444444444");
+
+        let s1 = SafeProcessor::apply(
+            &state,
+            SafeFunction::AddOwnerWithThreshold {
+                owner: owner_3,
+                threshold: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(s1.owners[0], owner_3);
+
+        let s2 = SafeProcessor::apply(
+            &s1,
+            SafeFunction::AddOwnerWithThreshold {
+                owner: owner_4,
+                threshold: 2,
+            },
+        )
+        .unwrap();
+        // owner_4 should now be at front
+        assert_eq!(s2.owners[0], owner_4);
+        assert_eq!(s2.owners[1], owner_3);
+        assert_eq!(s2.owners.len(), 4);
+    }
+
+    #[test]
+    fn swap_owner_in_middle_position() {
+        // Test swap of owner that is NOT at position 0
+        let state = test_state();
+        let old_owner = address!("2222222222222222222222222222222222222222"); // at index 1
+        let new_owner = address!("9999999999999999999999999999999999999999");
+        let new = SafeProcessor::apply(
+            &state,
+            SafeFunction::SwapOwner {
+                prev_owner: Address::ZERO,
+                old_owner,
+                new_owner,
+            },
+        )
+        .unwrap();
+        // Position 0 should remain unchanged
+        assert_eq!(new.owners[0], address!("1111111111111111111111111111111111111111"));
+        // Position 1 should have the new owner
+        assert_eq!(new.owners[1], new_owner);
+        assert_eq!(new.owners.len(), 2);
+    }
+
+    #[test]
+    fn enable_multiple_modules() {
+        let state = test_state();
+        let module_1 = address!("7777777777777777777777777777777777777777");
+        let module_2 = address!("8888888888888888888888888888888888888888");
+
+        let s1 = SafeProcessor::apply(&state, SafeFunction::EnableModule { module: module_1 })
+            .unwrap();
+        let s2 =
+            SafeProcessor::apply(&s1, SafeFunction::EnableModule { module: module_2 }).unwrap();
+
+        assert_eq!(s2.enabled_modules.len(), 2);
+        assert!(s2.enabled_modules.contains(&module_1));
+        assert!(s2.enabled_modules.contains(&module_2));
+    }
+
+    #[test]
+    fn set_guard_with_null_address_none() {
+        // In Python, setGuard with NULL_ADDRESS sets guard to None
+        let state = test_state();
+        let guard = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab");
+        let s1 = SafeProcessor::apply(&state, SafeFunction::SetGuard { guard: Some(guard) })
+            .unwrap();
+        assert_eq!(s1.guard, Some(guard));
+
+        // Unsetting guard with None (Python passes NULL_ADDRESS -> None)
+        let s2 =
+            SafeProcessor::apply(&s1, SafeFunction::SetGuard { guard: None }).unwrap();
+        assert_eq!(s2.guard, None);
+    }
 }

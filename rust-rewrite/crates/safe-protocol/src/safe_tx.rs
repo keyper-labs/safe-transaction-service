@@ -189,4 +189,93 @@ mod tests {
         );
         assert_eq!(B256::from(computed), expected);
     }
+
+    #[test]
+    fn domain_typehash_without_chain_id_matches_known_value() {
+        // Known keccak256("EIP712Domain(address verifyingContract)")
+        let expected =
+            b256!("035aff83d86937d35b32e04f0ddc6ff469290eef2f1b692d8a815c89404d4749");
+        let computed = keccak256(b"EIP712Domain(address verifyingContract)");
+        assert_eq!(B256::from(computed), expected);
+    }
+
+    #[test]
+    fn safe_tx_typehash_v0_datagas_matches_known_value() {
+        // Verified keccak256 of the pre-1.0.0 SafeTx typehash with "dataGas"
+        let expected =
+            b256!("14d461bc7412367e924637b363c7bf29b8f47e2f84869f4426e5633d8af47b20");
+        let computed = keccak256(b"SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 dataGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)");
+        assert_eq!(B256::from(computed), expected);
+    }
+
+    #[test]
+    fn safe_tx_hash_with_data() {
+        // Test with non-empty data to ensure data hashing works correctly
+        let tx = SafeTx {
+            safe: address!("d9Db270c1B5E3Bd161E8c8503c55cEABeE709552"),
+            to: address!("1111111111111111111111111111111111111111"),
+            value: U256::from(1000u64),
+            data: Bytes::from(vec![0x61, 0x62, 0x63]), // "abc"
+            operation: 0,
+            safe_tx_gas: U256::from(100000u64),
+            base_gas: U256::from(50000u64),
+            gas_price: U256::from(1_000_000_000u64), // 1 gwei
+            gas_token: Address::ZERO,
+            refund_receiver: Address::ZERO,
+            nonce: U256::from(5u64),
+        };
+        let hash = tx.safe_tx_hash(1, &SafeVersion::V1_3_0);
+        assert_ne!(hash, B256::ZERO);
+
+        // Changing data should produce a different hash
+        let tx2 = SafeTx {
+            data: Bytes::from(vec![0x64, 0x65, 0x66]), // "def"
+            ..tx.clone()
+        };
+        let hash2 = tx2.safe_tx_hash(1, &SafeVersion::V1_3_0);
+        assert_ne!(hash, hash2);
+    }
+
+    #[test]
+    fn domain_separator_v1_0_0_ignores_chain_id() {
+        // For Safe 1.0.0 - 1.2.x, domain separator should not include chain_id
+        let safe = address!("d9Db270c1B5E3Bd161E8c8503c55cEABeE709552");
+        let sep_chain_1 = SafeTx::domain_separator(safe, 1, &SafeVersion::V1_0_0);
+        let sep_chain_42 = SafeTx::domain_separator(safe, 42, &SafeVersion::V1_0_0);
+        assert_eq!(sep_chain_1, sep_chain_42);
+    }
+
+    #[test]
+    fn domain_separator_v1_4_1_includes_chain_id() {
+        let safe = address!("d9Db270c1B5E3Bd161E8c8503c55cEABeE709552");
+        let version = SafeVersion::V1_4_1;
+        let sep1 = SafeTx::domain_separator(safe, 1, &version);
+        let sep2 = SafeTx::domain_separator(safe, 42, &version);
+        assert_ne!(sep1, sep2);
+    }
+
+    #[test]
+    fn safe_tx_hash_nonce_affects_output() {
+        let base_tx = SafeTx {
+            safe: address!("d9Db270c1B5E3Bd161E8c8503c55cEABeE709552"),
+            to: address!("d9Db270c1B5E3Bd161E8c8503c55cEABeE709552"),
+            value: U256::ZERO,
+            data: Bytes::new(),
+            operation: 0,
+            safe_tx_gas: U256::ZERO,
+            base_gas: U256::ZERO,
+            gas_price: U256::ZERO,
+            gas_token: Address::ZERO,
+            refund_receiver: Address::ZERO,
+            nonce: U256::ZERO,
+        };
+        let h0 = base_tx.safe_tx_hash(1, &SafeVersion::V1_3_0);
+
+        let tx_nonce_1 = SafeTx {
+            nonce: U256::from(1u64),
+            ..base_tx
+        };
+        let h1 = tx_nonce_1.safe_tx_hash(1, &SafeVersion::V1_3_0);
+        assert_ne!(h0, h1, "Different nonces must produce different hashes");
+    }
 }

@@ -421,4 +421,127 @@ mod tests {
         assert_eq!(first_owner, owner_a);
         assert_eq!(second_owner, owner_b);
     }
+
+    #[test]
+    fn parse_trailing_bytes_less_than_65_ignored() {
+        // Python ignores trailing bytes shorter than 65 (ignore_trailing=True default)
+        let owner = Address::from_slice(
+            &hex::decode("d9Db270c1B5E3Bd161E8c8503c55cEABeE709552").unwrap(),
+        );
+        let mut sig = vec![0u8; 65];
+        sig[12..32].copy_from_slice(owner.as_slice());
+        sig[64] = 1; // approved hash
+
+        // Add trailing garbage (less than 65 bytes)
+        sig.extend_from_slice(&[0xAA; 30]);
+
+        let parsed = SafeSignature::parse_signatures(&sig, B256::ZERO).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].owner, owner);
+        assert_eq!(parsed[0].sig_type, SafeSignatureType::ApprovedHash);
+    }
+
+    #[test]
+    fn parse_v_2_to_26_returns_error() {
+        // v values 2..=26 are invalid in the Rust implementation
+        // (Python also does not explicitly handle these as valid signatures)
+        for v in 2..=26 {
+            let mut sig = [0u8; 65];
+            sig[64] = v;
+            let result = SafeSignature::parse_signatures(&sig, B256::ZERO);
+            assert!(result.is_err(), "v={} should error", v);
+        }
+    }
+
+    #[test]
+    fn parse_v_29_and_30_return_error() {
+        // v=29 and v=30 are in the gap between EOA (27/28) and eth_sign (>30)
+        for v in [29u8, 30] {
+            let mut sig = [0u8; 65];
+            sig[64] = v;
+            let result = SafeSignature::parse_signatures(&sig, B256::ZERO);
+            assert!(result.is_err(), "v={} should error", v);
+        }
+    }
+
+    #[test]
+    fn export_contract_signature_with_dynamic_data() {
+        let owner = Address::from_slice(
+            &hex::decode("05c85Ab5B09Eb8A55020d72daf6091E04e264af9").unwrap(),
+        );
+        let contract_sig_data = Bytes::from(b"contract_sig_payload".to_vec());
+
+        let mut sig_bytes = [0u8; 65];
+        sig_bytes[12..32].copy_from_slice(owner.as_slice());
+        sig_bytes[64] = 0; // v=0 for contract sig
+
+        let mut sigs = vec![SafeSignature {
+            owner,
+            sig_type: SafeSignatureType::Contract,
+            signature_bytes: Bytes::copy_from_slice(&sig_bytes),
+            contract_signature: Some(contract_sig_data.clone()),
+        }];
+
+        let exported = SafeSignature::export_signatures(&mut sigs);
+
+        // Parse it back
+        let parsed = SafeSignature::parse_signatures(&exported, B256::ZERO).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].sig_type, SafeSignatureType::Contract);
+        assert_eq!(parsed[0].owner, owner);
+        assert_eq!(
+            parsed[0].contract_signature.as_ref().unwrap().as_ref(),
+            contract_sig_data.as_ref()
+        );
+    }
+
+    #[test]
+    fn parse_multiple_contract_signatures() {
+        // Two contract signatures with dynamic data
+        let owner_a = Address::from_slice(
+            &hex::decode("1111111111111111111111111111111111111111").unwrap(),
+        );
+        let owner_b = Address::from_slice(
+            &hex::decode("2222222222222222222222222222222222222222").unwrap(),
+        );
+        let sig_data_a = Bytes::from(b"sig_a".to_vec());
+        let sig_data_b = Bytes::from(b"sig_b".to_vec());
+
+        let mut sig_bytes_a = [0u8; 65];
+        sig_bytes_a[12..32].copy_from_slice(owner_a.as_slice());
+        sig_bytes_a[64] = 0;
+        let mut sig_bytes_b = [0u8; 65];
+        sig_bytes_b[12..32].copy_from_slice(owner_b.as_slice());
+        sig_bytes_b[64] = 0;
+
+        let mut sigs = vec![
+            SafeSignature {
+                owner: owner_a,
+                sig_type: SafeSignatureType::Contract,
+                signature_bytes: Bytes::copy_from_slice(&sig_bytes_a),
+                contract_signature: Some(sig_data_a.clone()),
+            },
+            SafeSignature {
+                owner: owner_b,
+                sig_type: SafeSignatureType::Contract,
+                signature_bytes: Bytes::copy_from_slice(&sig_bytes_b),
+                contract_signature: Some(sig_data_b.clone()),
+            },
+        ];
+
+        let exported = SafeSignature::export_signatures(&mut sigs);
+        let parsed = SafeSignature::parse_signatures(&exported, B256::ZERO).unwrap();
+        assert_eq!(parsed.len(), 2);
+        // Both should be contract signatures, sorted by owner
+        assert_eq!(parsed[0].owner, owner_a);
+        assert_eq!(parsed[1].owner, owner_b);
+        assert_eq!(
+            parsed[0].contract_signature.as_ref().unwrap().as_ref(),
+            sig_data_a.as_ref()
+        );
+        assert_eq!(
+            parsed[1].contract_signature.as_ref().unwrap().as_ref(),
+            sig_data_b.as_ref()
+        );
+    }
 }

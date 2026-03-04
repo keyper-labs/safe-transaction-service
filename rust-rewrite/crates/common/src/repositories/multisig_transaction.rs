@@ -44,6 +44,7 @@ impl<'a> MultisigTransactionRepo<'a> {
             FROM history_multisigtransaction
             WHERE safe = $1
               AND nonce > $2
+              AND ethereum_tx_id IS NULL
             ORDER BY nonce ASC
             "#,
         )

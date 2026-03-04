@@ -106,4 +106,65 @@ mod tests {
             SafeVersion::V1_4_1
         );
     }
+
+    #[test]
+    fn parse_version_with_l2_suffix() {
+        assert_eq!(
+            SafeVersion::from_str("1.3.0+L2").unwrap(),
+            SafeVersion::V1_3_0
+        );
+        assert_eq!(
+            SafeVersion::from_str("1.4.1+L2").unwrap(),
+            SafeVersion::V1_4_1
+        );
+    }
+
+    #[test]
+    fn parse_version_with_alpha_suffix() {
+        // Python uses `Version(Version(s).base_version)` to strip suffixes
+        assert_eq!(
+            SafeVersion::from_str("1.3.0-alpha").unwrap(),
+            SafeVersion::V1_3_0
+        );
+    }
+
+    #[test]
+    fn v1_2_x_maps_to_v1_0_0() {
+        assert_eq!(
+            SafeVersion::from_str("1.2.0").unwrap(),
+            SafeVersion::V1_0_0
+        );
+        assert_eq!(
+            SafeVersion::from_str("1.2.9").unwrap(),
+            SafeVersion::V1_0_0
+        );
+    }
+
+    #[test]
+    fn v1_3_x_maps_to_v1_3_0() {
+        assert_eq!(
+            SafeVersion::from_str("1.3.0").unwrap(),
+            SafeVersion::V1_3_0
+        );
+        assert_eq!(
+            SafeVersion::from_str("1.3.1").unwrap(),
+            SafeVersion::V1_3_0
+        );
+        assert_eq!(
+            SafeVersion::from_str("1.3.99").unwrap(),
+            SafeVersion::V1_3_0
+        );
+    }
+
+    #[test]
+    fn v0_x_maps_to_v0_0_1() {
+        assert_eq!(
+            SafeVersion::from_str("0.1.0").unwrap(),
+            SafeVersion::V0_0_1
+        );
+        assert_eq!(
+            SafeVersion::from_str("0.99.99").unwrap(),
+            SafeVersion::V0_0_1
+        );
+    }
 }
