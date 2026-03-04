@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
+use alloy_sol_types::SolEvent;
 use tracing::debug;
 
 use crate::{
     block_range::BlockRangeConfig,
     errors::IndexerError,
-    indexers::events::{safe_event_topics, topic0_to_function_name, hex_to_bytes},
+    indexers::events::{hex_to_b256, hex_to_bytes, safe_event_topics, topic0_to_function_name, SafeSetup},
     provider::{block_to_hex, EthLog, LogFilter, RpcClient},
 };
 
@@ -132,7 +133,24 @@ impl SafeEventsIndexer {
         };
 
         // ── 3. Insert InternalTxDecoded ──────────────────────────────────────────
-        let args = build_args_json(log);
+        let mut args = build_args_json(log);
+
+        // For SafeSetup events, decode the event data and inject structured args
+        // (_owners, _threshold, fallbackHandler) so that TxProcessorService can
+        // reconstruct the initial Safe state.  Without this, decode_to_safe_function
+        // silently returns None because the keys are absent (BUG-P3-007 fix).
+        if function_name == "setup" {
+            if let Some(setup_args) = decode_safe_setup_args(log) {
+                if let (Some(base), Some(extra)) =
+                    (args.as_object_mut(), setup_args.as_object())
+                {
+                    for (k, v) in extra {
+                        base.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+
         sqlx::query(
             r#"
             INSERT INTO history_internaltxdecoded (internal_tx_id, function_name, arguments, processed, safe_address)
@@ -167,6 +185,48 @@ fn build_args_json(log: &EthLog) -> serde_json::Value {
     })
 }
 
+/// Decode a `SafeSetup` event log and return the structured arguments needed by
+/// `TxProcessorService::decode_to_safe_function("setup")`:
+/// `_owners` (array of hex addresses), `_threshold` (u64), `fallbackHandler`.
+///
+/// Returns `None` when the log cannot be decoded as a `SafeSetup` event.
+pub fn decode_safe_setup_args(log: &EthLog) -> Option<serde_json::Value> {
+    let all_topics: Vec<alloy_primitives::B256> = log
+        .topics
+        .iter()
+        .filter_map(|t| hex_to_b256(t).map(alloy_primitives::B256::from))
+        .collect();
+
+    let data_bytes = hex_to_bytes(&log.data).unwrap_or_default();
+
+    let decoded = SafeSetup::decode_raw_log(&all_topics, &data_bytes, true).ok()?;
+
+    let owners: Vec<serde_json::Value> = decoded
+        .owners
+        .iter()
+        .map(|a| {
+            let hex: String = a.as_slice().iter().map(|b| format!("{b:02x}")).collect();
+            serde_json::Value::String(format!("0x{hex}"))
+        })
+        .collect();
+
+    // Use string conversion to safely handle U256 → u64 (threshold is always small).
+    let threshold: u64 = decoded.threshold.to_string().parse().unwrap_or(0);
+
+    let fallback_hex: String = decoded
+        .fallbackHandler
+        .as_slice()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    Some(serde_json::json!({
+        "_owners": owners,
+        "_threshold": threshold,
+        "fallbackHandler": format!("0x{fallback_hex}"),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,7 +241,6 @@ mod tests {
         // ExecutionSuccess does NOT produce an InternalTxDecoded row — must be None.
         // Only SafeMultiSigTransaction maps to "execTransaction".
         use crate::indexers::events::ExecutionSuccess;
-        use alloy_sol_types::SolEvent;
 
         let t0 = format!(
             "0x{}",
@@ -200,5 +259,91 @@ mod tests {
             "0x0000000000000000000000000000000000000000000000000000000000000000",
         );
         assert!(name.is_none());
+    }
+
+    #[test]
+    fn decode_safe_setup_args_extracts_owners_threshold_fallback() {
+        // BUG-P3-007: verify that SafeSetup event data is decoded into the
+        // structured keys (_owners, _threshold, fallbackHandler) required by
+        // decode_to_safe_function("setup") in tx_processor.rs.
+        //
+        // SafeSetup(address indexed initiator, address[] owners, uint256 threshold,
+        //           address initializer, address fallbackHandler)
+        // Non-indexed data ABI encoding for (address[], uint256, address, address):
+        //   Slot 0: 0x80 (offset to owners array)
+        //   Slot 1: 2    (threshold)
+        //   Slot 2: 0    (initializer = address(0))
+        //   Slot 3: 3    (fallbackHandler = address(3))
+        //   Slot 4: 1    (owners array length)
+        //   Slot 5: 2    (owners[0] = address(2))
+
+        let topic0 = format!(
+            "0x{}",
+            SafeSetup::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        // topics[1] = initiator (indexed) = address(1) padded to 32 bytes
+        let topic1 = "0x0000000000000000000000000000000000000000000000000000000000000001";
+
+        // ABI-encoded data (6 words × 64 hex chars = 384 chars + "0x" prefix)
+        let data = concat!(
+            "0x",
+            "0000000000000000000000000000000000000000000000000000000000000080",
+            "0000000000000000000000000000000000000000000000000000000000000002",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000003",
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            "0000000000000000000000000000000000000000000000000000000000000002",
+        );
+
+        let log = EthLog {
+            address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            topics: vec![topic0, topic1.to_string()],
+            data: data.to_string(),
+            block_number: "0x1".to_string(),
+            transaction_hash: format!("0x{}", "0".repeat(64)),
+            block_hash: format!("0x{}", "0".repeat(64)),
+            log_index: "0x0".to_string(),
+        };
+
+        let args = decode_safe_setup_args(&log)
+            .expect("SafeSetup decode must succeed for well-formed log");
+
+        let owners = args["_owners"].as_array().expect("_owners must be an array");
+        assert_eq!(owners.len(), 1, "_owners must have exactly 1 element");
+        let owner0 = owners[0].as_str().expect("owner must be a string");
+        assert!(
+            owner0.to_lowercase().ends_with("0000000000000000000000000000000000000002"),
+            "owners[0] must be address(2), got: {owner0}"
+        );
+
+        let threshold = args["_threshold"].as_u64().expect("_threshold must be a number");
+        assert_eq!(threshold, 2, "_threshold must be 2");
+
+        let fh = args["fallbackHandler"]
+            .as_str()
+            .expect("fallbackHandler must be a string");
+        assert!(
+            fh.to_lowercase().ends_with("0000000000000000000000000000000000000003"),
+            "fallbackHandler must be address(3), got: {fh}"
+        );
+    }
+
+    #[test]
+    fn decode_safe_setup_args_returns_none_for_invalid_data() {
+        let log = EthLog {
+            address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            topics: vec!["0x000000000000000000000000000000000000000000000000000000000000dead"
+                .to_string()],
+            data: "0xinvaliddata".to_string(),
+            block_number: "0x1".to_string(),
+            transaction_hash: format!("0x{}", "0".repeat(64)),
+            block_hash: format!("0x{}", "0".repeat(64)),
+            log_index: "0x0".to_string(),
+        };
+        // Wrong topic0 + invalid data → None
+        assert!(decode_safe_setup_args(&log).is_none());
     }
 }

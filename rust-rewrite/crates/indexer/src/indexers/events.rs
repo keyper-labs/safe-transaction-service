@@ -5,13 +5,34 @@ use crate::provider::EthLog;
 
 // ─── Solidity event ABIs ────────────────────────────────────────────────────
 
-sol! {
-    // ── ProxyFactory events ──────────────────────────────────────────────
-    /// Gnosis Safe v1.1.1 — proxy address only
-    event ProxyCreationV111(address proxy);
-    /// Gnosis Safe v1.3.0 — proxy + singleton (both non-indexed)
-    event ProxyCreationV130(address proxy, address singleton);
+// ProxyFactory events are declared in sub-modules so the Rust type can have a
+// versioned name while keeping the correct Solidity event name (and therefore
+// the correct topic0 / SIGNATURE_HASH).
+//
+// The real on-chain events are:
+//   v1.1.1 GnosisSafeProxyFactory: event ProxyCreation(address proxy)
+//   v1.3.0+ GnosisSafeProxyFactory: event ProxyCreation(address proxy, address singleton)
+//   v1.4.1  GnosisSafeProxyFactory: event ProxyCreation(address indexed proxy, address singleton)
 
+pub mod proxy_v111 {
+    use alloy_sol_types::sol;
+    sol! {
+        /// v1.1.1: proxy is non-indexed.
+        event ProxyCreation(address proxy);
+    }
+}
+pub mod proxy_v130 {
+    use alloy_sol_types::sol;
+    sol! {
+        /// v1.3.0: proxy and singleton are both non-indexed.
+        event ProxyCreation(address proxy, address singleton);
+    }
+}
+
+pub use proxy_v111::ProxyCreation as ProxyCreationV111;
+pub use proxy_v130::ProxyCreation as ProxyCreationV130;
+
+sol! {
     // ── Safe lifecycle events (v1.3.0 layout) ───────────────────────────
     event SafeSetup(
         address indexed initiator,
@@ -102,7 +123,7 @@ pub mod v141 {
         event RemovedOwner(address indexed owner);
         event ChangedFallbackHandler(address indexed handler);
         event ChangedGuard(address indexed guard);
-        /// v1.4.1 ProxyFactory — proxy becomes indexed
+        /// v1.4.1 ProxyFactory: proxy becomes indexed (same topic0 as proxy_v130::ProxyCreation)
         event ProxyCreation(address indexed proxy, address singleton);
     }
 }
@@ -139,12 +160,16 @@ pub fn safe_event_topics() -> Vec<B256> {
 }
 
 /// Returns the `topic0` hashes for ProxyFactory creation events.
+///
+/// `ProxyCreationV111` = keccak256("ProxyCreation(address)")
+/// `ProxyCreationV130` = keccak256("ProxyCreation(address,address)")
+///
+/// Note: v1.4.1 ProxyCreation shares its topic0 with v1.3.0 and is handled
+/// via fallback decoding in `decode_log`, not a separate filter topic.
 pub fn proxy_factory_topics() -> Vec<B256> {
     vec![
         ProxyCreationV111::SIGNATURE_HASH,
         ProxyCreationV130::SIGNATURE_HASH,
-        // v141::ProxyCreation shares the same SIGNATURE_HASH as ProxyCreationV130
-        // (same event name, indexed does not affect the hash).
     ]
 }
 
@@ -164,7 +189,7 @@ pub struct DecodedEvent {
 // ─── Decode helpers ─────────────────────────────────────────────────────────
 
 /// Parse a "0x…" hex string into exactly 32 bytes.
-fn hex_to_b256(s: &str) -> Option<[u8; 32]> {
+pub fn hex_to_b256(s: &str) -> Option<[u8; 32]> {
     let s = s.strip_prefix("0x").unwrap_or(s);
     if s.len() != 64 {
         return None;
@@ -274,8 +299,8 @@ pub fn decode_log(log: &EthLog) -> Option<DecodedEvent> {
     try_decode!(ChangedMasterCopy, "ChangedMasterCopy");
     try_decode!(SafeReceived, "SafeReceived");
     try_decode!(ProxyCreationV111, "ProxyCreationV111");
-    // ProxyCreationV130 and ProxyCreationV141 share the same topic0:
-    // try v1.3.0 (proxy in data) then v1.4.1 (proxy in topics[1])
+    // ProxyCreationV130 and v141::ProxyCreation share the same topic0:
+    // try v1.3.0 (both proxy+singleton in data) then v1.4.1 (proxy indexed in topics[1])
     try_decode!(ProxyCreationV130, "ProxyCreationV130");
     try_decode!(ProxyCreationV141, "ProxyCreationV141");
     try_decode!(Transfer, "Transfer");
@@ -349,6 +374,29 @@ mod tests {
     }
 
     #[test]
+    fn proxy_creation_topics_match_real_solidity_signatures() {
+        // Verify the topic0 hashes match the canonical Solidity event signatures,
+        // not the previous incorrect Rust-identifier-based hashes.
+        use alloy_primitives::keccak256;
+
+        let expected_v111 = keccak256("ProxyCreation(address)");
+        let expected_v130 = keccak256("ProxyCreation(address,address)");
+
+        assert_eq!(
+            ProxyCreationV111::SIGNATURE_HASH,
+            B256::from(expected_v111.0),
+            "ProxyCreationV111 topic0 must match keccak256(\"ProxyCreation(address)\")"
+        );
+        assert_eq!(
+            ProxyCreationV130::SIGNATURE_HASH,
+            B256::from(expected_v130.0),
+            "ProxyCreationV130 topic0 must match keccak256(\"ProxyCreation(address,address)\")"
+        );
+        // v1.4.1 shares topic0 with v1.3.0
+        assert_eq!(ProxyCreationV130::SIGNATURE_HASH, v141::ProxyCreation::SIGNATURE_HASH);
+    }
+
+    #[test]
     fn execution_success_topic0_matches() {
         let topics = safe_event_topics();
         assert!(topics.contains(&ExecutionSuccess::SIGNATURE_HASH));
@@ -366,8 +414,6 @@ mod tests {
         assert_eq!(DisabledModule::SIGNATURE_HASH, v141::DisabledModule::SIGNATURE_HASH);
         assert_eq!(ChangedFallbackHandler::SIGNATURE_HASH, v141::ChangedFallbackHandler::SIGNATURE_HASH);
         assert_eq!(ChangedGuard::SIGNATURE_HASH, v141::ChangedGuard::SIGNATURE_HASH);
-        // ProxyCreationV130 is named differently so its topic0 differs from v141::ProxyCreation.
-        // This is a pre-existing naming issue tracked separately (BUG-P3-008).
     }
 
     #[test]

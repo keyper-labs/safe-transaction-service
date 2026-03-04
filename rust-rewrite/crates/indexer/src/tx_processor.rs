@@ -263,7 +263,8 @@ fn decode_to_safe_function(
             owner: parse_addr("owner")?,
             threshold: parse_u64("_threshold").unwrap_or(1),
         }),
-        "removeOwner" => Some(SafeFunction::RemoveOwner {
+        // Python handles both names in the same branch (BUG-P3-006 fix).
+        "removeOwner" | "removeOwnerWithThreshold" => Some(SafeFunction::RemoveOwner {
             prev_owner: parse_addr("prevOwner").unwrap_or(Address::ZERO),
             owner: parse_addr("owner")?,
             threshold: parse_u64("_threshold").unwrap_or(1),
@@ -357,6 +358,48 @@ mod tests {
         match decode_to_safe_function(&decoded) {
             Some(SafeFunction::ChangeThreshold { threshold }) => assert_eq!(threshold, 3),
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_remove_owner_with_threshold_alias() {
+        // Python handles "removeOwnerWithThreshold" in the same branch as "removeOwner".
+        // Ensure the alias maps to SafeFunction::RemoveOwner (BUG-P3-006).
+        use common::models::internal_tx_decoded::InternalTxDecoded;
+        let decoded = InternalTxDecoded {
+            internal_tx_id: 10,
+            function_name: "removeOwnerWithThreshold".to_string(),
+            arguments: serde_json::json!({
+                "prevOwner": "0x0000000000000000000000000000000000000001",
+                "owner":     "0x0000000000000000000000000000000000000002",
+                "_threshold": 1
+            }),
+            processed: false,
+            safe_address: vec![0u8; 20],
+        };
+        match decode_to_safe_function(&decoded) {
+            Some(SafeFunction::RemoveOwner { .. }) => {}
+            other => panic!("expected RemoveOwner, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_remove_owner_standard_name_still_works() {
+        use common::models::internal_tx_decoded::InternalTxDecoded;
+        let decoded = InternalTxDecoded {
+            internal_tx_id: 11,
+            function_name: "removeOwner".to_string(),
+            arguments: serde_json::json!({
+                "prevOwner": "0x0000000000000000000000000000000000000001",
+                "owner":     "0x0000000000000000000000000000000000000002",
+                "_threshold": 1
+            }),
+            processed: false,
+            safe_address: vec![0u8; 20],
+        };
+        match decode_to_safe_function(&decoded) {
+            Some(SafeFunction::RemoveOwner { .. }) => {}
+            other => panic!("expected RemoveOwner, got: {other:?}"),
         }
     }
 

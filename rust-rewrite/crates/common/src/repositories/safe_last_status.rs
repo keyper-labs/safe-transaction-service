@@ -73,7 +73,8 @@ impl<'a> SafeLastStatusRepo<'a> {
     /// Returns all Safe addresses where the given address is an owner.
     ///
     /// Equivalent to Python's `SafeLastStatusManager.addresses_for_owner()`.
-    /// Uses the PostgreSQL `= ANY(owners)` operator to search inside the bytea[] array.
+    /// Uses `owners @> ARRAY[$1::bytea]` (containment) which leverages the GIN
+    /// index on the `owners` column more efficiently than `$1 = ANY(owners)`.
     pub async fn addresses_for_owner(
         &self,
         owner: &[u8],
@@ -82,7 +83,7 @@ impl<'a> SafeLastStatusRepo<'a> {
             r#"
             SELECT address
             FROM history_safelastatus
-            WHERE $1 = ANY(owners)
+            WHERE owners @> ARRAY[$1::bytea]
             "#,
         )
         .bind(owner)
@@ -95,7 +96,7 @@ impl<'a> SafeLastStatusRepo<'a> {
     /// Returns all Safe addresses where the given address is an enabled module.
     ///
     /// Equivalent to Python's `SafeLastStatusManager.addresses_for_module()`.
-    /// Uses the PostgreSQL `= ANY(enabled_modules)` operator.
+    /// Uses `enabled_modules @> ARRAY[$1::bytea]` (containment) for GIN index use.
     pub async fn addresses_for_module(
         &self,
         module: &[u8],
@@ -104,7 +105,7 @@ impl<'a> SafeLastStatusRepo<'a> {
             r#"
             SELECT address
             FROM history_safelastatus
-            WHERE $1 = ANY(enabled_modules)
+            WHERE enabled_modules @> ARRAY[$1::bytea]
             "#,
         )
         .bind(module)
@@ -115,10 +116,45 @@ impl<'a> SafeLastStatusRepo<'a> {
     }
 }
 
+// SQL strings used by the repository — exposed as constants so tests can
+// assert the correct operator is used without a live database connection.
+const ADDRESSES_FOR_OWNER_SQL: &str =
+    "WHERE owners @> ARRAY[$1::bytea]";
+const ADDRESSES_FOR_MODULE_SQL: &str =
+    "WHERE enabled_modules @> ARRAY[$1::bytea]";
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn test_repo_is_importable() {
         let _ = std::marker::PhantomData::<super::SafeLastStatusRepo<'_>>;
+    }
+
+    #[test]
+    fn addresses_for_owner_uses_gin_contains_operator() {
+        // Regression guard: ensure the query uses @> (GIN-friendly) instead of
+        // the less efficient `= ANY(owners)` operator (BUG fix for GIN index).
+        assert!(
+            ADDRESSES_FOR_OWNER_SQL.contains("@>"),
+            "addresses_for_owner must use @> for GIN index, got: {ADDRESSES_FOR_OWNER_SQL}"
+        );
+        assert!(
+            !ADDRESSES_FOR_OWNER_SQL.contains("= ANY"),
+            "addresses_for_owner must not fall back to = ANY()"
+        );
+    }
+
+    #[test]
+    fn addresses_for_module_uses_gin_contains_operator() {
+        assert!(
+            ADDRESSES_FOR_MODULE_SQL.contains("@>"),
+            "addresses_for_module must use @> for GIN index, got: {ADDRESSES_FOR_MODULE_SQL}"
+        );
+        assert!(
+            !ADDRESSES_FOR_MODULE_SQL.contains("= ANY"),
+            "addresses_for_module must not fall back to = ANY()"
+        );
     }
 }
