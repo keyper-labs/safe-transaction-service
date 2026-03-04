@@ -2,7 +2,9 @@ pub mod config;
 pub mod db;
 pub mod errors;
 pub mod logging;
+pub mod models;
 pub mod redis_client;
+pub mod repositories;
 pub mod types;
 
 pub use config::AppConfig;

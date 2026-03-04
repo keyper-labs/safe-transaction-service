@@ -4,13 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-alloy           = { workspace = true }
-sqlx            = { workspace = true }
-redis           = { workspace = true }
-lapin           = { workspace = true }
+# Use individual alloy crates to avoid alloy-consensus serde version conflict
+alloy-primitives = { workspace = true }
 tokio           = { workspace = true }
 serde           = { workspace = true }
-serde_json      = { workspace = true }
 tracing         = { workspace = true }
 thiserror       = { workspace = true }
 anyhow          = { workspace = true }

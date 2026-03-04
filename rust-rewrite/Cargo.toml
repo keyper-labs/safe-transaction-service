@@ -48,6 +48,7 @@ sqlx = { version = "0.8", features = [
     "postgres",
     "chrono",
     "bigdecimal",
+    "json",
 ] }
 
 # ─── Caching / Messaging ──────────────────────────────────────────────────────
