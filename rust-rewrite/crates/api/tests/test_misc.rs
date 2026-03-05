@@ -722,3 +722,170 @@ async fn test_list_delegates_for_safe2_returns_empty() {
         "Safe 2 should have no delegates, got: {results:?}"
     );
 }
+
+// ── Ported from Python test_owners_view: multiple safes returned for owner ────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_owners_view_returns_all_safes_for_owner() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // Owner 0xcccc owns Safe 1 (0xaaaa) and Safe 2 (0x2222)
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/owners/{}/safes/", OWNER_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let safes = body["safes"].as_array().unwrap();
+    assert_eq!(safes.len(), 2, "owner 0xcccc should own 2 safes");
+}
+
+// ── Ported from Python test_owners_view: empty result for non-owner ──────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_owners_view_empty_for_non_owner() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/owners/{}/safes/", UNKNOWN_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let safes = body["safes"].as_array().unwrap();
+    assert!(safes.is_empty(), "unknown owner should return empty safes");
+}
+
+// ── Ported from Python test_modules_view: safes with module enabled ──────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_modules_view_with_enabled_module() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+
+    // Manually enable a module for Safe 1 so we can test modules lookup
+    let module_addr: Vec<u8> = vec![0x88, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    sqlx::query(
+        "UPDATE history_safelaststatus SET enabled_modules = ARRAY[$1::BYTEA]
+         WHERE address = $2",
+    )
+    .bind(&module_addr)
+    .bind(&vec![0xAA_u8, 0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/modules/0x8888000000000000000000000000000000000000/safes/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let safes = body["safes"].as_array().unwrap();
+    assert_eq!(safes.len(), 1, "module should be enabled for 1 safe");
+    let safe_addr = safes[0].as_str().unwrap().to_lowercase();
+    assert!(
+        safe_addr.contains("aaaa"),
+        "module safe should be Safe 1, got: {safe_addr}"
+    );
+}
+
+// ── Ported from Python test_delegates_get: safe field present in response ────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_delegate_response_includes_safe_field() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/delegates/?safe={}", SAFE_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+
+    // The seeded delegate has safe_contract_id = Safe 1
+    let safe_field = results[0]["safe"].as_str().unwrap().to_lowercase();
+    assert!(
+        safe_field.contains("aaaa"),
+        "delegate safe field should be Safe 1 address, got: {safe_field}"
+    );
+}
+
+// ── Ported from Python test_delegates_get: expiry_date is null for seeded delegate
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_delegate_expiry_date_null_for_seeded() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/delegates/?safe={}", SAFE_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+
+    assert!(
+        results[0]["expiryDate"].is_null(),
+        "seeded delegate should have null expiryDate"
+    );
+}
+
+// ── Ported from Python test_about_view: health check endpoint ────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_health_check_returns_200() {
+    let pool = helpers::test_pool().await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, _body) = helpers::response_json(
+        app,
+        Request::get("/check/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+}

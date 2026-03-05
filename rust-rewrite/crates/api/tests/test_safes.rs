@@ -370,6 +370,71 @@ async fn safe_creation_short_invalid_address_returns_422() {
 }
 
 // ==========================================================================
+// Ported from Python test_safe_info_view: version comes from master_copy table
+// ==========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn safe_info_version_from_master_copy() {
+    let pool = test_pool().await;
+    clean_db(&pool).await;
+    seed_db(&pool).await;
+    let app = test_app(pool).await;
+
+    let (status, json) =
+        response_json(app, get("/api/v1/safes/0xAaAA000000000000000000000000000000000000/")).await;
+
+    assert_eq!(status, StatusCode::OK);
+    // Seed data has master_copy 0xdddd... with version "1.3.0"
+    let version = json["version"].as_str().unwrap();
+    assert_eq!(version, "1.3.0", "version should come from SafeMasterCopy table");
+}
+
+// ==========================================================================
+// Ported from Python test_safe_info_view: fallback_handler is present
+// ==========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn safe_info_fallback_handler_is_null_address() {
+    let pool = test_pool().await;
+    clean_db(&pool).await;
+    seed_db(&pool).await;
+    let app = test_app(pool).await;
+
+    let (status, json) =
+        response_json(app, get("/api/v1/safes/0xAaAA000000000000000000000000000000000000/")).await;
+
+    assert_eq!(status, StatusCode::OK);
+    let fallback = json["fallbackHandler"].as_str().unwrap();
+    assert_eq!(
+        fallback, "0x0000000000000000000000000000000000000000",
+        "fallback_handler should be the null address from seed data"
+    );
+}
+
+// ==========================================================================
+// Ported from Python test_safe_info_view: Safe 2 version (same master copy)
+// ==========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn safe_info_safe2_has_same_master_copy_version() {
+    let pool = test_pool().await;
+    clean_db(&pool).await;
+    seed_db(&pool).await;
+    let app = test_app(pool).await;
+
+    let (status, json) =
+        response_json(app, get("/api/v1/safes/0x2222000000000000000000000000000000000000/")).await;
+
+    assert_eq!(status, StatusCode::OK);
+    // Safe 2 also uses 0xdddd... master copy -> version "1.3.0"
+    let version = json["version"].as_str().unwrap();
+    assert_eq!(version, "1.3.0");
+}
+
+// ==========================================================================
 // Ported from Python test_safe_creation_view: response has camelCase fields
 // ==========================================================================
 

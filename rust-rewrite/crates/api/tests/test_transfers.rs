@@ -881,3 +881,196 @@ async fn test_transfers_second_safe_has_no_transfers() {
     let results = body["results"].as_array().unwrap();
     assert!(results.is_empty(), "Safe 2 results must be empty");
 }
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_transfers_view: outgoing transfers also show (from=safe)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_include_outgoing_from_safe() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+
+    // Insert an outgoing ERC20 transfer (from=Safe, to=someone else)
+    let safe_addr: Vec<u8> = vec![0xAA, 0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let token_addr: Vec<u8> = vec![0x55, 0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let to_addr: Vec<u8> = vec![0xCC, 0xCC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let eth_tx_hash: Vec<u8> = vec![0xEE, 0xEE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                     0x00, 0x00];
+    sqlx::query(
+        r#"INSERT INTO history_erc20transfer
+           (ethereum_tx_id, timestamp, block_number, address, _from, "to", log_index, value)
+           VALUES ($1, '2024-01-02T12:00:00Z', 1001, $2, $3, $4, 10, 100000000000000000)
+           ON CONFLICT DO NOTHING"#,
+    )
+    .bind(&eth_tx_hash)
+    .bind(&token_addr)
+    .bind(&safe_addr) // from = safe (outgoing)
+    .bind(&to_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/safes/{SAFE_ADDR}/transfers/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    // Should have 3 transfers: 1 ERC20 in + 1 ERC721 in + 1 ERC20 out
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        3,
+        "should have 3 transfers (2 incoming + 1 outgoing)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_all_transactions_ordering: newest first by default
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_all_transactions_default_order_is_newest_first() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/all-transactions/"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(results.len() >= 2, "need at least 2 results to test ordering");
+
+    // Default ordering is descending by timestamp (newest first)
+    let date1 = results[0]["executionDate"].as_str().unwrap();
+    let date2 = results[1]["executionDate"].as_str().unwrap();
+    assert!(
+        date1 >= date2,
+        "results should be ordered newest first: {} should >= {}",
+        date1,
+        date2
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_get_module_transactions: safe field matches request
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_safe_field_matches_request() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/module-transactions/"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+
+    for tx in results {
+        let safe = tx["safe"].as_str().unwrap().to_lowercase();
+        assert!(
+            safe.ends_with("aaaa000000000000000000000000000000000000"),
+            "module tx safe must match requested safe, got: {safe}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_incoming_transfers_view: from is NOT the safe
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_incoming_transfers_from_is_not_the_safe() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/incoming-transfers/"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+
+    for transfer in results {
+        let from = transfer["from"].as_str().unwrap().to_lowercase();
+        assert!(
+            !from.ends_with("aaaa000000000000000000000000000000000000"),
+            "incoming transfer 'from' must not be the safe address, got: {from}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_all_transactions_view: all-transactions for Safe 2
+// is empty (no saferelevanttransaction entries for Safe 2 at Safe 2's address)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_all_transactions_safe2_has_entries() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE2_ADDR}/all-transactions/"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    // Safe 2 has 1 entry in saferelevanttransaction (0xeeee... for its creation)
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(
+        count, 1,
+        "Safe 2 should have 1 relevant transaction (creation)"
+    );
+}

@@ -1255,6 +1255,329 @@ async fn test_list_multisig_txs_contains_trusted_and_untrusted() {
     }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Ported from Python test_get_multisig_transactions: trusted=true filter
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_multisig_txs_trusted_true_filter() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // trusted=true should return only txs with trusted=TRUE
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?trusted=true",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    // Seed has 2 trusted txs: 0xffff (trusted=TRUE) and 0x2222 (trusted=TRUE)
+    // The pending tx 0x1111 has trusted=FALSE
+    assert_eq!(
+        results.len(),
+        2,
+        "trusted=true should return 2 txs, got {}",
+        results.len()
+    );
+    for tx in results {
+        assert_eq!(
+            tx["trusted"].as_bool().unwrap(),
+            true,
+            "all returned txs must have trusted=true"
+        );
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Ported from Python test_get_multisig_transactions: trusted=false shows all
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_multisig_txs_trusted_false_shows_all() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?trusted=false",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    // trusted=false means show all (including untrusted): 3 total txs for safe 1
+    assert_eq!(count, 3, "trusted=false should return all 3 txs");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Ported from Python test_get_multisig_transactions_filters: ?executed=true
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_multisig_txs_executed_true_filter() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?executed=true",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    // Only executed txs: 0xffff and 0x2222 (both have ethereum_tx_id)
+    assert_eq!(results.len(), 2, "executed=true should return 2 txs");
+    for tx in results {
+        assert_eq!(
+            tx["isExecuted"].as_bool().unwrap(),
+            true,
+            "all returned txs must be executed"
+        );
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Ported from Python test_get_multisig_transactions_filters: ?executed=false
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_multisig_txs_executed_false_filter() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?executed=false",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    // Only pending tx: 0x1111 (no ethereum_tx_id)
+    assert_eq!(results.len(), 1, "executed=false should return 1 tx");
+    assert_eq!(
+        results[0]["isExecuted"].as_bool().unwrap(),
+        false,
+        "returned tx must not be executed"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Ported from Python test_get_multisig_transaction: origin field serialization
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_multisig_tx_origin_empty_object() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // The seeded tx 0xffff has origin='{}' (JSONB)
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/multisig-transactions/{}/",
+        SEEDED_TX_HASH
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    // Python serializes origin as a JSON string "{}"
+    let origin = body["origin"].as_str().unwrap();
+    assert_eq!(origin, "{}", "empty origin should be serialized as '{{}}'");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Ported from Python test_get_multisig_transaction: proposer field
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_multisig_tx_proposer_present() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/multisig-transactions/{}/",
+        SEEDED_TX_HASH
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    // The seeded tx 0xffff has proposer=0xcccc...
+    let proposer = body["proposer"].as_str().unwrap().to_lowercase();
+    assert!(
+        proposer.contains("cccc"),
+        "proposer should be 0xcccc..., got: {proposer}"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Ported from Python test_get_multisig_transaction: failed tx isSuccessful=false
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_failed_multisig_tx_is_successful_false() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // 0x2222... is the failed tx
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/multisig-transactions/{}/",
+        FAILED_TX_HASH
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["isSuccessful"].as_bool().unwrap(),
+        false,
+        "failed tx must have isSuccessful=false"
+    );
+    assert_eq!(
+        body["isExecuted"].as_bool().unwrap(),
+        true,
+        "failed tx is still executed"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Ported from Python test_get_multisig_transaction: successful tx isSuccessful=true
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_successful_multisig_tx_is_successful_true() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/multisig-transactions/{}/",
+        SEEDED_TX_HASH
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["isSuccessful"].as_bool().unwrap(),
+        true,
+        "seeded non-failed tx must have isSuccessful=true"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Ported from Python test_get_multisig_confirmation: count=0 for random hash
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_confirmations_random_hash_returns_empty() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // A hash that doesn't exist in seed data
+    let random_hash = "0xaaaa000000000000000000000000000000000000000000000000000000000099";
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/multisig-transactions/{}/confirmations/",
+        random_hash
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        0,
+        "unknown hash should return 0 confirmations"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Ported from Python test_get_multisig_confirmation: count=1 for seeded hash
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_confirmations_seeded_hash_returns_one() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // The seeded 0xffff... tx has one confirmation from 0xcccc...
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/multisig-transactions/{}/confirmations/",
+        SEEDED_TX_HASH
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        1,
+        "seeded tx should have exactly 1 confirmation"
+    );
+    let results = body["results"].as_array().unwrap();
+    let owner = results[0]["owner"].as_str().unwrap().to_lowercase();
+    assert!(
+        owner.contains("cccc"),
+        "confirmation owner should be 0xcccc..., got: {owner}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Utility
 // ---------------------------------------------------------------------------

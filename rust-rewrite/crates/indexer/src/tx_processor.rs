@@ -159,6 +159,111 @@ impl TxProcessorService {
     }
 }
 
+// ─── Transaction failure detection ───────────────────────────────────────────
+
+/// Execution failure event topic0 values.
+///
+/// Safe < 1.1.1: `ExecutionFailed(bytes32 txHash)` — topic0 only
+/// Safe >= 1.1.1: `ExecutionFailure(bytes32 txHash, uint256 payment)` — txHash in data (v1.3.0)
+///   or indexed (v1.4.1)
+const EXECUTION_FAILED_TOPIC: &str =
+    "0xabfd711ecdd15ae3a6b3ad16ff2e9d81aec026a39d16725ee164be4fbf857a7c";
+const EXECUTION_FAILURE_TOPIC: &str =
+    "0x23428b18acfb3ea64b08dc0c1d296ea9c09702c09083ca5272e64d115b687d23";
+
+/// Check if a transaction is a failed Safe execution by examining log topics/data.
+///
+/// Mirrors Python's `SafeTxProcessor.is_failed()`:
+/// - For Safe < 1.1.1: look for `ExecutionFailed(bytes32)` where data == safe_tx_hash
+/// - For Safe >= 1.1.1 (v1.3.0 layout): look for `ExecutionFailure(bytes32, uint256)` where
+///   `data[0..66]` == safe_tx_hash
+/// - For Safe >= 1.4.1: look for `ExecutionFailure` where `topics[1]` == safe_tx_hash
+pub fn is_failed(logs: &[serde_json::Value], safe_tx_hash: &str) -> bool {
+    let safe_tx_hash_lower = safe_tx_hash.to_lowercase();
+
+    for log_entry in logs {
+        let topics = match log_entry.get("topics").and_then(|t| t.as_array()) {
+            Some(t) => t,
+            None => continue,
+        };
+        let data = log_entry
+            .get("data")
+            .and_then(|d| d.as_str())
+            .unwrap_or("");
+
+        let topic0 = match topics.first().and_then(|t| t.as_str()) {
+            Some(t) => t.to_lowercase(),
+            None => continue,
+        };
+
+        // Safe < 1.1.1: ExecutionFailed(bytes32 txHash) -- txHash in data
+        if topic0 == EXECUTION_FAILED_TOPIC {
+            if data.to_lowercase() == safe_tx_hash_lower {
+                return true;
+            }
+        }
+
+        // Safe >= 1.1.1, v1.3.0 layout: ExecutionFailure(bytes32 txHash, uint256 payment)
+        // txHash is in data[0..66] (0x + 64 hex chars)
+        if topic0 == EXECUTION_FAILURE_TOPIC {
+            let data_lower = data.to_lowercase();
+            // v1.3.0: txHash in data -- first 64 hex chars after "0x" prefix
+            let data_trimmed = data_lower.strip_prefix("0x").unwrap_or(&data_lower);
+            if data_trimmed.len() >= 64 {
+                let tx_hash_from_data = &data_trimmed[..64];
+                let safe_hash_trimmed = safe_tx_hash_lower
+                    .strip_prefix("0x")
+                    .unwrap_or(&safe_tx_hash_lower);
+                if tx_hash_from_data == safe_hash_trimmed {
+                    return true;
+                }
+            }
+            // v1.4.1: txHash is indexed in topics[1]
+            if topics.len() >= 2 {
+                if let Some(topic1) = topics.get(1).and_then(|t| t.as_str()) {
+                    if topic1.to_lowercase() == safe_tx_hash_lower {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+// ─── Version breaking signatures ────────────────────────────────────────────
+
+/// Check if migrating between two Safe versions crosses a signature-breaking boundary.
+///
+/// Mirrors Python's `SafeTxProcessor.is_version_breaking_signatures()`.
+/// Breaking boundaries: V0 -> V1.0.0 (baseGas rename) and V1.0.0/V1.2.x -> V1.3.0 (chainId).
+pub fn is_version_breaking_signatures(old_version: &str, new_version: &str) -> bool {
+    use safe_protocol::SafeVersion;
+    let old_v = match SafeVersion::from_str(old_version) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let new_v = match SafeVersion::from_str(new_version) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let (lo, hi) = if new_v < old_v {
+        (new_v, old_v)
+    } else {
+        (old_v, new_v)
+    };
+    // Breaking boundary 1: V0_0_1 -> V1_0_0 (baseGas rename)
+    if lo < SafeVersion::V1_0_0 && hi >= SafeVersion::V1_0_0 {
+        return true;
+    }
+    // Breaking boundary 2: V1_0_0/V1_2_x -> V1_3_0 (chainId added)
+    if lo < SafeVersion::V1_3_0 && hi >= SafeVersion::V1_3_0 {
+        return true;
+    }
+    false
+}
+
 // ─── Conversion helpers ──────────────────────────────────────────────────────
 
 fn hex_addr(b: &[u8]) -> String {
@@ -805,5 +910,125 @@ mod tests {
         assert_eq!(recovered.fallback_handler, state.fallback_handler);
         assert_eq!(recovered.guard, state.guard);
         assert_eq!(recovered.enabled_modules, state.enabled_modules);
+    }
+
+    // ── Ported from Python test_tx_processor_is_failed ────────────────────
+
+    /// Port of Python test_tx_processor_is_failed — Safe < 1.1.1.
+    /// Event: ExecutionFailed(bytes32 txHash) where data == safe_tx_hash.
+    #[test]
+    fn is_failed_safe_pre_1_1_1() {
+        let safe_tx_hash =
+            "0x0034bff0dedc4c75f43df64a179ff26d56b99fa742fcfaeeee51e2da4e279b67";
+        let logs = vec![serde_json::json!({
+            "data": safe_tx_hash,
+            "topics": [
+                "0xabfd711ecdd15ae3a6b3ad16ff2e9d81aec026a39d16725ee164be4fbf857a7c"
+            ]
+        })];
+        assert!(
+            is_failed(&logs, safe_tx_hash),
+            "must detect ExecutionFailed for Safe < 1.1.1"
+        );
+        // Different hash should not match
+        assert!(
+            !is_failed(&logs, "0x0000000000000000000000000000000000000000000000000000000000000001"),
+            "must not match a different safe_tx_hash"
+        );
+    }
+
+    /// Port of Python test_tx_processor_is_failed — Safe >= 1.1.1 (v1.3.0 layout).
+    /// Event: ExecutionFailure(bytes32 txHash, uint256 payment) where txHash is in data.
+    #[test]
+    fn is_failed_safe_v130() {
+        let safe_tx_hash =
+            "0x4c15b21b9c3b57aebba3c274bf0a437950bd0eea46bc7a7b2df892f91f720311";
+        let logs = vec![serde_json::json!({
+            "data": "0x4c15b21b9c3b57aebba3c274bf0a437950bd0eea46bc7a7b2df892f91f7203110000000000000000000000000000000000000000000000000000000000000000",
+            "topics": [
+                "0x23428b18acfb3ea64b08dc0c1d296ea9c09702c09083ca5272e64d115b687d23"
+            ]
+        })];
+        assert!(
+            is_failed(&logs, safe_tx_hash),
+            "must detect ExecutionFailure for Safe >= 1.1.1"
+        );
+        assert!(
+            !is_failed(&logs, "0x0000000000000000000000000000000000000000000000000000000000000001"),
+            "must not match a different safe_tx_hash"
+        );
+    }
+
+    /// Port of Python test_tx_processor_is_failed — Safe >= 1.4.1.
+    /// Event: ExecutionFailure(bytes32 indexed txHash, uint256 payment) where txHash is in topics[1].
+    #[test]
+    fn is_failed_safe_v141() {
+        let safe_tx_hash =
+            "0x4c15b21b9c3b57aebba3c274bf0a437950bd0eea46bc7a7b2df892f91f720311";
+        let logs = vec![serde_json::json!({
+            "data": "0000000000000000000000000000000000000000000000000000000000000000",
+            "topics": [
+                "0x23428b18acfb3ea64b08dc0c1d296ea9c09702c09083ca5272e64d115b687d23",
+                safe_tx_hash
+            ]
+        })];
+        assert!(
+            is_failed(&logs, safe_tx_hash),
+            "must detect ExecutionFailure for Safe >= 1.4.1 with indexed txHash"
+        );
+        assert!(
+            !is_failed(&logs, "0x0000000000000000000000000000000000000000000000000000000000000001"),
+            "must not match a different safe_tx_hash"
+        );
+    }
+
+    /// is_failed returns false when logs are empty.
+    #[test]
+    fn is_failed_empty_logs() {
+        assert!(!is_failed(&[], "0xabcd"));
+    }
+
+    /// is_failed returns false when topic0 does not match any failure event.
+    #[test]
+    fn is_failed_non_failure_event() {
+        let logs = vec![serde_json::json!({
+            "data": "0x0000000000000000000000000000000000000000000000000000000000000001",
+            "topics": [
+                "0x442e715f626346e8c54381002da614f62bee8d27386535b2521ec8540898556e"
+            ]
+        })];
+        assert!(
+            !is_failed(&logs, "0x0000000000000000000000000000000000000000000000000000000000000001"),
+            "ExecutionSuccess topic should not be detected as failed"
+        );
+    }
+
+    // ── Ported from Python test_tx_is_version_breaking_signatures ─────────
+
+    #[test]
+    fn version_breaking_signatures_forward() {
+        assert!(is_version_breaking_signatures("0.0.1", "1.1.1"));
+        assert!(is_version_breaking_signatures("0.0.1", "1.3.0"));
+        assert!(is_version_breaking_signatures("0.0.1", "1.4.0"));
+        assert!(is_version_breaking_signatures("1.0.0", "1.3.0"));
+        assert!(is_version_breaking_signatures("1.1.1", "1.3.0"));
+        assert!(is_version_breaking_signatures("1.2.0", "1.3.0"));
+        assert!(is_version_breaking_signatures("1.2.1", "1.4.0"));
+        assert!(!is_version_breaking_signatures("1.0.0", "1.2.2"));
+        assert!(!is_version_breaking_signatures("1.1.0", "1.2.0"));
+        assert!(!is_version_breaking_signatures("0.0.1", "0.9.0"));
+    }
+
+    #[test]
+    fn version_breaking_signatures_reversed() {
+        assert!(is_version_breaking_signatures("1.1.1", "0.0.1"));
+        assert!(is_version_breaking_signatures("1.3.0", "0.0.1"));
+        assert!(is_version_breaking_signatures("1.3.0", "1.0.0"));
+        assert!(is_version_breaking_signatures("1.3.0", "1.1.1"));
+        assert!(is_version_breaking_signatures("1.3.0", "1.2.0"));
+        assert!(is_version_breaking_signatures("1.4.0", "1.2.1"));
+        assert!(!is_version_breaking_signatures("1.2.2", "1.0.0"));
+        assert!(!is_version_breaking_signatures("1.2.0", "1.1.0"));
+        assert!(!is_version_breaking_signatures("0.9.0", "0.0.1"));
     }
 }

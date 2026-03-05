@@ -583,3 +583,106 @@ async fn test_balance_net_computation() {
         "balance should be net of incoming minus outgoing"
     );
 }
+
+// ==========================================================================
+// Ported from Python test_token_querysets: ERC20 with decimals=0
+// ==========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_erc20_token_zero_decimals() {
+    let pool = test_pool().await;
+    clean_db(&pool).await;
+
+    let token_addr = vec![0xDDu8; 20];
+    sqlx::query(
+        "INSERT INTO tokens_token (address, name, symbol, decimals, trusted, spam)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(&token_addr)
+    .bind("Zero Decimal Token")
+    .bind("ZDT")
+    .bind(Some(0i32))
+    .bind(false)
+    .bind(false)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = test_app(pool).await;
+    let addr_hex = format!("0x{}", hex::encode(&token_addr));
+    let (status, json) = response_json(
+        app,
+        get(&format!("/api/v1/tokens/{}/", addr_hex)),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK.as_u16(), "body: {json}");
+    assert_eq!(json["name"], "Zero Decimal Token");
+    assert_eq!(json["decimals"], 0, "decimals=0 should be returned as 0, not null");
+    assert_eq!(json["type"], "ERC20", "decimals=0 should be classified as ERC20");
+}
+
+// ==========================================================================
+// Ported from Python test_token_view: ERC20 + ERC721 in same response
+// ==========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_token_view_erc20_and_erc721() {
+    let pool = test_pool().await;
+    clean_db(&pool).await;
+
+    // Insert ERC20 token with decimals=18
+    let erc20_addr = vec![0x10u8; 20];
+    sqlx::query(
+        "INSERT INTO tokens_token (address, name, symbol, decimals, trusted)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(&erc20_addr)
+    .bind("MyToken")
+    .bind("MT")
+    .bind(Some(18i32))
+    .bind(false)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Insert ERC721 token with decimals=NULL
+    let erc721_addr = vec![0x20u8; 20];
+    sqlx::query(
+        "INSERT INTO tokens_token (address, name, symbol, decimals, trusted)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(&erc721_addr)
+    .bind("MyNFT")
+    .bind("NFT")
+    .bind(None::<i32>)
+    .bind(false)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = test_app(pool.clone()).await;
+
+    // Verify ERC20 detail
+    let (status, json) = response_json(
+        app,
+        get(&format!("/api/v1/tokens/{}/", format!("0x{}", hex::encode(&erc20_addr)))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK.as_u16());
+    assert_eq!(json["type"], "ERC20");
+    assert_eq!(json["decimals"], 18);
+
+    // Verify ERC721 detail
+    let app2 = test_app(pool).await;
+    let (status2, json2) = response_json(
+        app2,
+        get(&format!("/api/v1/tokens/{}/", format!("0x{}", hex::encode(&erc721_addr)))),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK.as_u16());
+    assert_eq!(json2["type"], "ERC721");
+    assert!(json2["decimals"].is_null());
+}

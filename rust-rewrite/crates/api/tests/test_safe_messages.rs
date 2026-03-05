@@ -920,3 +920,188 @@ async fn test_create_message_missing_signature_returns_422() {
 
     assert_eq!(status, 422);
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 18. GET message — message field keys are NOT camelCased
+//     Ported from Python test_safe_message_not_camel_case_view
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_message_field_keys_not_camelcased() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+
+    sqlx::query("TRUNCATE history_safemessageconfirmation, history_safemessage CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let msg_hash = vec![0x66u8; 32];
+    let safe_bytes: Vec<u8> = vec![
+        0xaa, 0xaa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let proposed_by = vec![0xccu8; 20];
+
+    // Store message with snake_case keys — they must NOT be converted to camelCase
+    sqlx::query(
+        r#"
+        INSERT INTO history_safemessage (message_hash, safe, message, proposed_by, safe_app_id, origin, created, modified)
+        VALUES ($1, $2, '{"test_not_camel": 2, "another_key": "value"}'::jsonb, $3, NULL, '{}'::jsonb, NOW(), NOW())
+        "#,
+    )
+    .bind(&msg_hash)
+    .bind(&safe_bytes)
+    .bind(&proposed_by)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = helpers::test_app(pool).await;
+
+    let hash_hex = format!(
+        "0x{}",
+        msg_hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let req = Request::get(&format!("/api/v1/messages/{}/", hash_hex))
+        .body(Body::empty())
+        .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    // The message field keys should preserve their original snake_case form
+    let message = &body["message"];
+    assert!(
+        message.get("test_not_camel").is_some(),
+        "message key 'test_not_camel' should be preserved, not camelCased. Got: {message}"
+    );
+    assert_eq!(message["test_not_camel"], 2);
+    assert!(
+        message.get("another_key").is_some(),
+        "message key 'another_key' should be preserved, not camelCased"
+    );
+    // Verify they are NOT camelCased
+    assert!(
+        message.get("testNotCamel").is_none(),
+        "message keys should NOT be converted to camelCase"
+    );
+    assert!(
+        message.get("anotherKey").is_none(),
+        "message keys should NOT be converted to camelCase"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 19. List messages — message field keys are NOT camelCased
+//     Ported from Python test_safe_messages_list_not_camel_case_view
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_messages_field_keys_not_camelcased() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+
+    sqlx::query("TRUNCATE history_safemessageconfirmation, history_safemessage CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let msg_hash = vec![0x77u8; 32];
+    let safe_bytes: Vec<u8> = vec![
+        0xaa, 0xaa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let proposed_by = vec![0xccu8; 20];
+
+    sqlx::query(
+        r#"
+        INSERT INTO history_safemessage (message_hash, safe, message, proposed_by, safe_app_id, origin, created, modified)
+        VALUES ($1, $2, '{"snake_case_key": 42}'::jsonb, $3, NULL, '{}'::jsonb, NOW(), NOW())
+        "#,
+    )
+    .bind(&msg_hash)
+    .bind(&safe_bytes)
+    .bind(&proposed_by)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = helpers::test_app(pool).await;
+
+    let req = Request::get(&format!("/api/v1/safes/{}/messages/", SAFE_ADDR))
+        .body(Body::empty())
+        .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    assert_eq!(body["count"].as_i64().unwrap(), 1);
+    let results = body["results"].as_array().unwrap();
+    let message = &results[0]["message"];
+    assert!(
+        message.get("snake_case_key").is_some(),
+        "list view: message key 'snake_case_key' should be preserved. Got: {message}"
+    );
+    assert_eq!(message["snake_case_key"], 42);
+    assert!(
+        message.get("snakeCaseKey").is_none(),
+        "list view: message keys should NOT be converted to camelCase"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 20. List messages for different safe returns empty (not another safe's messages)
+//     Ported from Python test_safe_messages_list_view (isolation check)
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_messages_different_safe_returns_empty() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+
+    sqlx::query("TRUNCATE history_safemessageconfirmation, history_safemessage CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Insert message for SAFE_ADDR (0xaaaa...)
+    let msg_hash = vec![0x88u8; 32];
+    let safe_bytes: Vec<u8> = vec![
+        0xaa, 0xaa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let proposed_by = vec![0xccu8; 20];
+
+    sqlx::query(
+        r#"
+        INSERT INTO history_safemessage (message_hash, safe, message, proposed_by, safe_app_id, origin, created, modified)
+        VALUES ($1, $2, '"hello"'::jsonb, $3, NULL, '{}'::jsonb, NOW(), NOW())
+        "#,
+    )
+    .bind(&msg_hash)
+    .bind(&safe_bytes)
+    .bind(&proposed_by)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = helpers::test_app(pool).await;
+
+    // Query a DIFFERENT safe address — should return empty
+    let req = Request::get("/api/v1/safes/0xbbbb000000000000000000000000000000000000/messages/")
+        .body(Body::empty())
+        .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(status, 200);
+    assert_eq!(body["count"].as_i64().unwrap(), 0);
+    assert!(body["results"].as_array().unwrap().is_empty());
+}

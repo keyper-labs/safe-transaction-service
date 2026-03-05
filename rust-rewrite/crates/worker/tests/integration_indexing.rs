@@ -19,6 +19,14 @@ use worker::jobs::indexing::{
 };
 use worker::jobs::processing::{process_decoded_txs, ProcessDecodedTxsJob};
 
+/// Decode a hex string (without 0x prefix) into bytes.
+fn hex_decode(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .filter_map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect()
+}
+
 const DB_URL: &str = "postgres://postgres:postgres@localhost:5433/safe_tx_test";
 const RPC_URL: &str =
     "https://lively-greatest-tab.quiknode.pro/542448ba03f1ac656c906cd4536bda8a7284e96b";
@@ -456,4 +464,290 @@ async fn test_worker_state_with_rpc_shows_has_rpc_true() {
     let state = make_state(pool, true, Some(Arc::new(rpc)));
     let dbg = format!("{:?}", state);
     assert!(dbg.contains("has_rpc: true"), "debug format: {}", dbg);
+}
+
+// ── Ported from Python test_safe_events_indexer.py ──────────────────────────
+
+/// Port of Python test_safe_events_indexer — SafeEventsIndexer.process_log
+/// writes EthereumTx, InternalTx, and InternalTxDecoded rows.
+/// Requires a real DB to verify the SQL inserts.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_safe_events_process_log_inserts_rows() {
+    use indexer::indexers::safe_events::SafeEventsIndexer;
+    use indexer::provider::EthLog;
+    use indexer::block_range::BlockRangeConfig;
+
+    let pool = test_pool().await;
+
+    // Clean up any previous test data
+    sqlx::query("DELETE FROM history_internaltxdecoded WHERE function_name = 'setup' AND safe_address = decode('0059c65c3d2325d77e9288e022d24d3972b1799d', 'hex')")
+        .execute(&pool).await.ok();
+    sqlx::query("DELETE FROM history_internaltx WHERE _from = decode('0059c65c3d2325d77e9288e022d24d3972b1799d', 'hex')")
+        .execute(&pool).await.ok();
+
+    let rpc = Arc::new(test_rpc());
+    let indexer = SafeEventsIndexer {
+        client: rpc,
+        pool: pool.clone(),
+        config: BlockRangeConfig::default(),
+    };
+
+    // SafeSetup event from Python mock data
+    let log = EthLog {
+        address: "0x0059c65c3d2325D77E9288E022D24d3972b1799D".to_string(),
+        topics: vec![
+            "0x141df868a6331af528e38c83b7aa03edc19be66e37ae67f9285bf4f8e3c6a1a8".to_string(),
+            "0x000000000000000000000000a21e2615ed32ce9ddfc53a1b0ccfe689e9152f25".to_string(),
+        ],
+        data: "0x0000000000000000000000000000000000000000000000000000000000000080000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000022d491bde2303f2f43325b2108d26f1eaba1e32b".to_string(),
+        block_number: "0x4c".to_string(),
+        transaction_hash: "0x2b4d9886e32fdd5b05072b592c7b5d2e50020282cd7d234a2054e71458887c36".to_string(),
+        block_hash: "0xdfa4d85183c64488211b6a270a9b1231463d014538fe61586fe83a650ca62576".to_string(),
+        log_index: "0x0".to_string(),
+    };
+
+    let result = indexer.process_log(&log, &pool).await;
+    assert!(result.is_ok(), "process_log must succeed: {:?}", result);
+
+    // Verify EthereumTx was inserted
+    let tx_hash = hex_decode("2b4d9886e32fdd5b05072b592c7b5d2e50020282cd7d234a2054e71458887c36");
+    let tx_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM history_ethereumtx WHERE tx_hash = $1)",
+    )
+    .bind(&tx_hash)
+    .fetch_one(&pool)
+    .await
+    .expect("tx check");
+    assert!(tx_exists, "EthereumTx row must be inserted");
+
+    // Verify InternalTxDecoded was inserted with function_name = 'setup'
+    let decoded_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM history_internaltxdecoded WHERE function_name = 'setup')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("decoded check");
+    assert!(decoded_exists, "InternalTxDecoded row must be inserted with function_name='setup'");
+
+    // Verify the SafeSetup args were decoded and include _owners, _threshold
+    let args: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT arguments FROM history_internaltxdecoded WHERE function_name = 'setup' ORDER BY internal_tx_id DESC LIMIT 1",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("args query")
+    .map(|v: sqlx::types::Json<serde_json::Value>| v.0);
+
+    if let Some(args) = args {
+        assert!(
+            args.get("_owners").is_some(),
+            "SafeSetup decoded args must include _owners"
+        );
+        assert!(
+            args.get("_threshold").is_some(),
+            "SafeSetup decoded args must include _threshold"
+        );
+    }
+
+    println!("test_safe_events_process_log_inserts_rows PASSED");
+}
+
+/// Port of Python test_safe_events_indexer — process_log is idempotent.
+/// Processing the same event twice should not create duplicates.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_safe_events_process_log_is_idempotent() {
+    use indexer::indexers::safe_events::SafeEventsIndexer;
+    use indexer::provider::EthLog;
+    use indexer::block_range::BlockRangeConfig;
+
+    let pool = test_pool().await;
+    let rpc = Arc::new(test_rpc());
+    let indexer = SafeEventsIndexer {
+        client: rpc,
+        pool: pool.clone(),
+        config: BlockRangeConfig::default(),
+    };
+
+    // Use a unique tx hash for this test.
+    // Use SafeSetup topic0 (known from Python mock) with well-formed data.
+    let log = EthLog {
+        address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        topics: vec![
+            // SafeSetup topic0
+            "0x141df868a6331af528e38c83b7aa03edc19be66e37ae67f9285bf4f8e3c6a1a8".to_string(),
+            "0x000000000000000000000000a21e2615ed32ce9ddfc53a1b0ccfe689e9152f25".to_string(),
+        ],
+        data: "0x0000000000000000000000000000000000000000000000000000000000000080000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000022d491bde2303f2f43325b2108d26f1eaba1e32b".to_string(),
+        block_number: "0xff".to_string(),
+        transaction_hash: format!("0x{}", "ee".repeat(32)),
+        block_hash: format!("0x{}", "ff".repeat(32)),
+        log_index: "0x0".to_string(),
+    };
+
+    // Process twice
+    indexer.process_log(&log, &pool).await.expect("first process_log");
+    indexer.process_log(&log, &pool).await.expect("second process_log");
+
+    // Verify only one InternalTx was created (ON CONFLICT DO NOTHING)
+    let tx_hash = vec![0xeeu8; 32];
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_internaltx WHERE ethereum_tx_id = $1",
+    )
+    .bind(&tx_hash)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+
+    assert!(count <= 1, "process_log must be idempotent (found {} rows)", count);
+    println!("test_safe_events_process_log_is_idempotent PASSED");
+}
+
+/// Port of Python test_check_reorgs — with real DB data.
+/// Insert a block, verify check_reorgs detects mismatched hash.
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_reorg_service_detects_mismatched_block_hash() {
+    use indexer::reorg::ReorgService;
+
+    let pool = test_pool().await;
+    let rpc = Arc::new(test_rpc());
+
+    // Get current block number
+    let current_block = rpc.block_number().await.expect("block_number");
+    // Pick a block from 200 blocks ago (should be final)
+    let test_block = current_block.saturating_sub(200);
+
+    // Get the real block hash
+    let real_block = rpc.get_block_by_number(test_block).await.expect("get_block");
+    let real_hash_bytes: Vec<u8> = {
+        let s = real_block.hash.strip_prefix("0x").unwrap_or(&real_block.hash);
+        (0..s.len() / 2)
+            .filter_map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+            .collect()
+    };
+
+    // Insert block with WRONG hash (fake hash)
+    let fake_hash = vec![0xFFu8; 32];
+    let parent_hash = vec![0u8; 32];
+    let now = chrono::Utc::now();
+    sqlx::query(
+        "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
+         VALUES ($1, 0, 0, $2, $3, $4, false)
+         ON CONFLICT (number) DO UPDATE SET block_hash = $3, confirmed = false",
+    )
+    .bind(test_block as i32)
+    .bind(now)
+    .bind(&fake_hash)
+    .bind(&parent_hash)
+    .execute(&pool)
+    .await
+    .expect("insert fake block");
+
+    let service = ReorgService {
+        client: rpc.clone(),
+        pool: pool.clone(),
+        eth_reorg_blocks: 10,
+        eth_reorg_rewind_blocks: 10,
+    };
+
+    // check_reorgs should detect the mismatch
+    let result = service.check_reorgs().await.expect("check_reorgs");
+    assert_eq!(
+        result, Some(test_block),
+        "check_reorgs should detect hash mismatch at block {test_block}"
+    );
+
+    // Now fix the block hash and verify it passes
+    sqlx::query(
+        "UPDATE history_ethereumblock SET block_hash = $1 WHERE number = $2",
+    )
+    .bind(&real_hash_bytes)
+    .bind(test_block as i32)
+    .execute(&pool)
+    .await
+    .expect("fix block hash");
+
+    let result2 = service.check_reorgs().await.expect("check_reorgs after fix");
+    assert!(
+        result2.is_none(),
+        "check_reorgs should return None after fixing block hash"
+    );
+
+    // Clean up
+    sqlx::query("DELETE FROM history_ethereumblock WHERE number = $1")
+        .bind(test_block as i32)
+        .execute(&pool)
+        .await
+        .ok();
+
+    println!("test_reorg_service_detects_mismatched_block_hash PASSED");
+}
+
+/// Port of Python test_recover_from_reorg — full recovery cycle with real DB.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_reorg_service_recover_from_reorg_cleans_blocks() {
+    use indexer::reorg::ReorgService;
+
+    let pool = test_pool().await;
+    let rpc = Arc::new(test_rpc());
+
+    let now = chrono::Utc::now();
+    let dummy_hash = vec![0xAAu8; 32];
+    let parent_hash = vec![0u8; 32];
+
+    // Insert 5 blocks: 1000, 1500, 2000, 2500, 3000
+    for block_num in [1000i32, 1500, 2000, 2500, 3000] {
+        sqlx::query(
+            "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
+             VALUES ($1, 0, 0, $2, $3, $4, false)
+             ON CONFLICT (number) DO NOTHING",
+        )
+        .bind(block_num)
+        .bind(now)
+        .bind(&dummy_hash)
+        .bind(&parent_hash)
+        .execute(&pool)
+        .await
+        .expect("insert block");
+    }
+
+    let service = ReorgService {
+        client: rpc,
+        pool: pool.clone(),
+        eth_reorg_blocks: 10,
+        eth_reorg_rewind_blocks: 10,
+    };
+
+    // Recover from reorg at block 2000
+    let result = service.recover_from_reorg(2000).await;
+    assert!(result.is_ok(), "recover_from_reorg must succeed: {:?}", result);
+
+    // Blocks >= 2000 should be deleted
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_ethereumblock WHERE number >= 2000 AND number IN (1000, 1500, 2000, 2500, 3000)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(remaining, 0, "blocks >= 2000 should be deleted");
+
+    // Blocks < 2000 should remain
+    let remaining_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_ethereumblock WHERE number < 2000 AND number IN (1000, 1500)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(remaining_before, 2, "blocks < 2000 should remain");
+
+    // Clean up
+    sqlx::query("DELETE FROM history_ethereumblock WHERE number IN (1000, 1500)")
+        .execute(&pool)
+        .await
+        .ok();
+
+    println!("test_reorg_service_recover_from_reorg_cleans_blocks PASSED");
 }

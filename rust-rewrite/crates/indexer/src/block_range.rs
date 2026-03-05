@@ -276,4 +276,49 @@ mod tests {
         assert_eq!(from, 1);
         assert_eq!(to, 100);
     }
+
+    // ── Ported from Python test_auto_adjust_block_limit ──────────────────
+
+    /// Port of Python test_auto_adjust_block_limit — step-by-step progression
+    /// with max cap.  Verifies:
+    /// 1. limit=1, fast scan → doubles to 2
+    /// 2. limit=2, fast scan → doubles to 4
+    /// 3. limit=4, fast scan → doubles to 8, but capped at max=5
+    /// 4. limit=5, fast scan → doubles to 10, but capped at max=5
+    #[test]
+    fn test_auto_adjust_block_limit_python_progression() {
+        let mut cfg = BlockRangeConfig {
+            block_process_limit: 1,
+            block_process_limit_max: 5,
+            ..Default::default()
+        };
+
+        // Fast scan: 100..100 → elapsed < 2000ms → limit doubles (1 → 2)
+        cfg.adjust_limit(0);
+        assert_eq!(cfg.block_process_limit, 2);
+
+        // Fast scan again: limit doubles (2 → 4)
+        cfg.adjust_limit(0);
+        assert_eq!(cfg.block_process_limit, 4);
+
+        // Fast scan again: limit wants 8, capped at 5
+        cfg.adjust_limit(0);
+        assert_eq!(cfg.block_process_limit, 5);
+
+        // Fast scan again: limit wants 10, still capped at 5
+        cfg.adjust_limit(0);
+        assert_eq!(cfg.block_process_limit, 5);
+    }
+
+    /// Port: verify min floor of 1 on slow scan.
+    #[test]
+    fn test_auto_adjust_block_limit_min_floor() {
+        let mut cfg = BlockRangeConfig {
+            block_process_limit: 1,
+            ..Default::default()
+        };
+        // Very slow scan → limit halves: 1/2 = 0, but floor is 1
+        cfg.adjust_limit(35_000);
+        assert_eq!(cfg.block_process_limit, 1);
+    }
 }
