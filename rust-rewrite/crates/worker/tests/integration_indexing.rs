@@ -695,19 +695,25 @@ async fn test_reorg_service_recover_from_reorg_cleans_blocks() {
     let rpc = Arc::new(test_rpc());
 
     let now = chrono::Utc::now();
-    let dummy_hash = vec![0xAAu8; 32];
-    let parent_hash = vec![0u8; 32];
 
     // Insert 5 blocks: 1000, 1500, 2000, 2500, 3000
+    // Each block needs a unique block_hash and parent_hash (unique constraints).
     for block_num in [1000i32, 1500, 2000, 2500, 3000] {
+        let mut block_hash = vec![0xAAu8; 32];
+        block_hash[0] = (block_num & 0xFF) as u8;
+        block_hash[1] = ((block_num >> 8) & 0xFF) as u8;
+        let mut parent_hash = vec![0xBBu8; 32];
+        parent_hash[0] = (block_num & 0xFF) as u8;
+        parent_hash[1] = ((block_num >> 8) & 0xFF) as u8;
+
         sqlx::query(
             "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
              VALUES ($1, 0, 0, $2, $3, $4, false)
-             ON CONFLICT (number) DO NOTHING",
+             ON CONFLICT (number) DO UPDATE SET block_hash = EXCLUDED.block_hash, parent_hash = EXCLUDED.parent_hash, confirmed = false",
         )
         .bind(block_num)
         .bind(now)
-        .bind(&dummy_hash)
+        .bind(&block_hash)
         .bind(&parent_hash)
         .execute(&pool)
         .await

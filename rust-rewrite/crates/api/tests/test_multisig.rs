@@ -51,8 +51,9 @@ async fn test_list_multisig_txs_returns_200() {
     assert_eq!(status, 200);
     assert!(body["results"].is_array(), "results should be an array");
     assert!(body["count"].is_number(), "count should be a number");
-    // Safe 1 has 3 seeded multisig transactions: 0xffff (executed), 0x1111 (pending), 0x2222 (executed+failed)
-    assert_eq!(body["count"].as_i64().unwrap(), 3, "expected 3 multisig txs for Safe 1");
+    // Default: trusted-only. Safe 1 has 2 trusted txs: 0xffff (executed) and 0x2222 (executed+failed).
+    // 0x1111 (pending, trusted=false) is excluded by the default filter.
+    assert_eq!(body["count"].as_i64().unwrap(), 2, "expected 2 trusted multisig txs for Safe 1");
 }
 
 #[tokio::test]
@@ -668,7 +669,8 @@ async fn test_list_multisig_txs_executed_filter_returns_only_executed() {
     }
 }
 
-/// GET /api/v1/safes/{safe1}/multisig-transactions/?executed=false — only pending txs.
+/// GET /api/v1/safes/{safe1}/multisig-transactions/?executed=false&trusted=false — only pending txs.
+/// The pending tx (0x1111) is trusted=false, so we must pass trusted=false to include it.
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_multisig_txs_executed_false_returns_only_pending() {
@@ -678,7 +680,7 @@ async fn test_list_multisig_txs_executed_false_returns_only_pending() {
     let app = helpers::test_app(pool).await;
 
     let req = axum::http::Request::get(&format!(
-        "/api/v1/safes/{}/multisig-transactions/?executed=false",
+        "/api/v1/safes/{}/multisig-transactions/?executed=false&trusted=false",
         SAFE_ADDR
     ))
     .body(axum::body::Body::empty())
@@ -703,6 +705,7 @@ async fn test_list_multisig_txs_executed_false_returns_only_pending() {
 }
 
 /// GET /api/v1/safes/{safe1}/multisig-transactions/?limit=1 — pagination.
+/// Default is trusted-only, so total count is 2 (0xffff and 0x2222).
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_multisig_txs_pagination_limit_1() {
@@ -723,11 +726,11 @@ async fn test_list_multisig_txs_pagination_limit_1() {
     assert_eq!(status, 200);
     let results = body["results"].as_array().unwrap();
     assert_eq!(results.len(), 1, "limit=1 must return exactly 1 result");
-    // Total count is still 3 (all multisig txs for Safe 1)
+    // Total count is 2 (trusted-only: 0xffff and 0x2222; 0x1111 is untrusted)
     assert_eq!(
         body["count"].as_i64().unwrap(),
-        3,
-        "count must be 3 regardless of pagination limit"
+        2,
+        "count must be 2 (trusted-only) regardless of pagination limit"
     );
 }
 
@@ -1369,8 +1372,9 @@ async fn test_list_multisig_txs_executed_false_filter() {
     helpers::seed_db(&pool).await;
     let app = helpers::test_app(pool).await;
 
+    // The pending tx (0x1111) is trusted=false, so we must pass trusted=false to include it.
     let req = axum::http::Request::get(&format!(
-        "/api/v1/safes/{}/multisig-transactions/?executed=false",
+        "/api/v1/safes/{}/multisig-transactions/?executed=false&trusted=false",
         SAFE_ADDR
     ))
     .body(axum::body::Body::empty())
@@ -1381,7 +1385,7 @@ async fn test_list_multisig_txs_executed_false_filter() {
     assert_eq!(status, 200);
     let results = body["results"].as_array().unwrap();
     // Only pending tx: 0x1111 (no ethereum_tx_id)
-    assert_eq!(results.len(), 1, "executed=false should return 1 tx");
+    assert_eq!(results.len(), 1, "executed=false&trusted=false should return 1 tx");
     assert_eq!(
         results[0]["isExecuted"].as_bool().unwrap(),
         false,

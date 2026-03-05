@@ -202,9 +202,16 @@ pub async fn list_multisig_txs(
     let limit = filters.limit.unwrap_or(100).min(200).max(1);
     let offset = filters.offset.unwrap_or(0).max(0);
 
+    // Python behavior: ?trusted=true filters to trusted-only, ?trusted=false means no filter (show all).
+    // Default (no param) = trusted-only. So only pass Some(true) to the repo when trusted=true.
+    let trusted_filter = match filters.trusted {
+        Some(true) | None => Some(true), // default: only trusted
+        Some(false) => None,             // show all
+    };
+
     let tx_repo = MultisigTransactionRepo { pool: &state.db };
     let (count, txs) = match tx_repo
-        .list_for_safe(&addr_bytes, filters.trusted, filters.executed, limit, offset)
+        .list_for_safe(&addr_bytes, trusted_filter, filters.executed, limit, offset)
         .await
     {
         Ok(r) => r,

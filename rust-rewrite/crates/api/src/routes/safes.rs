@@ -64,6 +64,18 @@ pub async fn safe_info(
     let response = if let Some(s) = status {
         let nonce: String = s.nonce.to_plain_string();
         let threshold: u64 = s.threshold.to_string().parse().unwrap_or(0);
+
+        // Look up version from SafeMasterCopy table using the master_copy address
+        let version: Option<String> = sqlx::query_as::<_, (String,)>(
+            "SELECT version FROM history_safemastercopy WHERE address = $1",
+        )
+        .bind(s.master_copy.as_slice())
+        .fetch_optional(state.db.as_ref())
+        .await
+        .ok()
+        .flatten()
+        .map(|(v,)| v);
+
         SafeInfoResponse {
             address: to_checksum_hex(&s.address),
             nonce,
@@ -81,7 +93,7 @@ pub async fn safe_info(
                 .as_deref()
                 .map(to_checksum_hex)
                 .unwrap_or_else(|| to_checksum_hex(&[0u8; 20])),
-            version: None, // TODO: join with SafeMasterCopy for version
+            version,
         }
     } else {
         // Safe exists in SafeContract but not yet indexed in SafeLastStatus

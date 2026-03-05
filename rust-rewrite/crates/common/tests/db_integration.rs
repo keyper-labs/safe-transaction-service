@@ -1315,7 +1315,11 @@ async fn test_oldest_than(pool: PgPool) {
             h[0] = i;
             h
         };
-        let ph = vec![0xFFu8; 32];
+        let ph = {
+            let mut h = vec![0xFFu8; 32];
+            h[0] = i;
+            h
+        };
         sqlx::query(
             "INSERT INTO history_ethereumblock
                  (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)

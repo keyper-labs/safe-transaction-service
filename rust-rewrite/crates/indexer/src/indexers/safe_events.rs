@@ -94,12 +94,35 @@ impl SafeEventsIndexer {
         // Convert hex strings to raw bytes.
         let tx_hash_bytes = hex_to_bytes(&log.transaction_hash).unwrap_or_default();
         let safe_addr_bytes = hex_to_bytes(&log.address).unwrap_or_default();
+        let block_hash_bytes = hex_to_bytes(&log.block_hash).unwrap_or_default();
+
+        // ── 0. Upsert EthereumBlock (minimal row; full data filled by a later pass) ──
+        //    block_id is an FK to history_ethereumblock(number), so we must ensure
+        //    the block row exists before inserting the tx.
+        let parent_hash_placeholder = {
+            // Unique parent_hash per block to satisfy the UNIQUE constraint.
+            let mut ph = vec![0u8; 32];
+            let bn_bytes = block_number.to_be_bytes();
+            ph[..4].copy_from_slice(&bn_bytes);
+            ph
+        };
+        sqlx::query(
+            "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
+             VALUES ($1, 0, 0, NOW(), $2, $3, false)
+             ON CONFLICT (number) DO NOTHING",
+        )
+        .bind(block_number)
+        .bind(&block_hash_bytes)
+        .bind(&parent_hash_placeholder)
+        .execute(pool)
+        .await
+        .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
         // ── 1. Upsert EthereumTx (minimal row; full data filled by a later pass) ──
         let _ = sqlx::query(
             r#"
-            INSERT INTO history_ethereumtx (tx_hash, block_number, transaction_index, _from, gas, gas_price, data, nonce, value)
-            VALUES ($1, $2, 0, '\x0000000000000000000000000000000000000000', 0, 0, '\x', 0, 0)
+            INSERT INTO history_ethereumtx (tx_hash, block_id, transaction_index, _from, gas, gas_price, data, nonce, value, created, modified)
+            VALUES ($1, $2, 0, '\x0000000000000000000000000000000000000000', 0, 0, '\x', 0, 0, NOW(), NOW())
             ON CONFLICT (tx_hash) DO NOTHING
             "#,
         )
@@ -113,7 +136,7 @@ impl SafeEventsIndexer {
         let internal_tx_id: Option<i64> = sqlx::query_scalar(
             r#"
             INSERT INTO history_internaltx
-                (ethereum_tx_id, timestamp, block_number, _from, gas, data, to, value, gas_used, tx_type, trace_address)
+                (ethereum_tx_id, timestamp, block_number, _from, gas, data, "to", value, gas_used, tx_type, trace_address)
             VALUES
                 ($1, NOW(), $2, $3, 0, '\x', $3, 0, 0, 0, '[]')
             ON CONFLICT DO NOTHING

@@ -227,8 +227,12 @@ async fn test_safe_balances_returns_token_info() {
     clean_db(&pool).await;
     seed_db(&pool).await;
 
-    // Seed a token with metadata
-    let token_addr = vec![0x55; 20]; // 0x5555... (matches ERC20 transfer in seed)
+    // Seed a token with metadata.
+    // Must match the ERC20 transfer address in seed_qa.sql:
+    //   \x5555000000000000000000000000000000000000
+    let mut token_addr = vec![0x00u8; 20];
+    token_addr[0] = 0x55;
+    token_addr[1] = 0x55;
     sqlx::query(
         "INSERT INTO tokens_token (address, name, symbol, decimals, logo_uri, trusted, spam)
          VALUES ($1, 'Test Token', 'TT', 18, 'https://example.com/logo.png', TRUE, FALSE)

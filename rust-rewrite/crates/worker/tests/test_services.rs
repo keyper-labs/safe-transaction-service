@@ -90,11 +90,11 @@ async fn clean_tables(pool: &PgPool) {
 /// Seed minimal infrastructure: a block, tx, and safe contract.
 /// Returns the safe address bytes.
 async fn seed_safe(pool: &PgPool) -> Vec<u8> {
-    let safe_addr = vec![0xaa; 20];
-    let owner_addr = vec![0xcc; 20];
-    let tx_hash = vec![0xbb; 32];
-    let block_hash = vec![0x01; 32];
-    let parent_hash = vec![0x00; 32];
+    let safe_addr = vec![0xaau8; 20];
+    let owner_addr = vec![0xccu8; 20];
+    let tx_hash = vec![0xbbu8; 32];
+    let block_hash = vec![0x01u8; 32];
+    let parent_hash = vec![0x00u8; 32];
 
     // Block
     sqlx::query(
@@ -159,11 +159,11 @@ async fn test_remove_not_trusted_txs_deletes_untrusted_without_confirmations() {
     let pool = test_pool().await;
     clean_tables(&pool).await;
     let safe_addr = seed_safe(&pool).await;
-    let tx_hash = vec![0xbb; 32];
+    let tx_hash = vec![0xbbu8; 32];
 
     // Insert trusted tx (should NOT be deleted)
     let trusted_hash = {
-        let mut h = vec![0x01; 32];
+        let mut h = vec![0x01u8; 32];
         h[0] = 0xf1;
         h
     };
@@ -177,7 +177,7 @@ async fn test_remove_not_trusted_txs_deletes_untrusted_without_confirmations() {
     )
     .bind(&trusted_hash)
     .bind(&safe_addr)
-    .bind(&vec![0xcc; 20])
+    .bind(&vec![0xccu8; 20])
     .bind(&tx_hash)
     .execute(&pool)
     .await
@@ -185,7 +185,7 @@ async fn test_remove_not_trusted_txs_deletes_untrusted_without_confirmations() {
 
     // Insert untrusted tx (should be deleted)
     let untrusted_hash = {
-        let mut h = vec![0x02; 32];
+        let mut h = vec![0x02u8; 32];
         h[0] = 0xf2;
         h
     };
@@ -199,7 +199,7 @@ async fn test_remove_not_trusted_txs_deletes_untrusted_without_confirmations() {
     )
     .bind(&untrusted_hash)
     .bind(&safe_addr)
-    .bind(&vec![0xcc; 20])
+    .bind(&vec![0xccu8; 20])
     .bind(&tx_hash)
     .execute(&pool)
     .await
@@ -243,11 +243,11 @@ async fn test_remove_not_trusted_txs_keeps_untrusted_with_confirmations() {
     let pool = test_pool().await;
     clean_tables(&pool).await;
     let safe_addr = seed_safe(&pool).await;
-    let tx_hash = vec![0xbb; 32];
+    let tx_hash = vec![0xbbu8; 32];
 
     // Insert untrusted tx that has a confirmation (should NOT be deleted)
     let untrusted_confirmed_hash = {
-        let mut h = vec![0x03; 32];
+        let mut h = vec![0x03u8; 32];
         h[0] = 0xf3;
         h
     };
@@ -261,7 +261,7 @@ async fn test_remove_not_trusted_txs_keeps_untrusted_with_confirmations() {
     )
     .bind(&untrusted_confirmed_hash)
     .bind(&safe_addr)
-    .bind(&vec![0xcc; 20])
+    .bind(&vec![0xccu8; 20])
     .bind(&tx_hash)
     .execute(&pool)
     .await
@@ -276,8 +276,8 @@ async fn test_remove_not_trusted_txs_keeps_untrusted_with_confirmations() {
     )
     .bind(&tx_hash)
     .bind(&untrusted_confirmed_hash)
-    .bind(&vec![0xcc; 20])
-    .bind(&vec![0xab; 65])
+    .bind(&vec![0xccu8; 20])
+    .bind(&vec![0xabu8; 65])
     .execute(&pool)
     .await
     .unwrap();
@@ -321,10 +321,10 @@ async fn test_delete_expired_delegates_removes_expired() {
     clean_tables(&pool).await;
     let safe_addr = seed_safe(&pool).await;
 
-    let delegate1 = vec![0x71; 20]; // no expiry — should NOT be deleted
-    let delegate2 = vec![0x72; 20]; // future expiry — should NOT be deleted
-    let delegate3 = vec![0x73; 20]; // past expiry — SHOULD be deleted
-    let delegator = vec![0xcc; 20];
+    let delegate1 = vec![0x71u8; 20]; // no expiry — should NOT be deleted
+    let delegate2 = vec![0x72u8; 20]; // future expiry — should NOT be deleted
+    let delegate3 = vec![0x73u8; 20]; // past expiry — SHOULD be deleted
+    let delegator = vec![0xccu8; 20];
 
     // delegate1: no expiry
     sqlx::query(
@@ -409,9 +409,9 @@ async fn test_delete_expired_delegates_keeps_non_expired() {
     let safe_addr = seed_safe(&pool).await;
 
     // Two delegates: one with no expiry, one with future expiry
-    let delegate1 = vec![0x81; 20];
-    let delegate2 = vec![0x82; 20];
-    let delegator = vec![0xcc; 20];
+    let delegate1 = vec![0x81u8; 20];
+    let delegate2 = vec![0x82u8; 20];
+    let delegator = vec![0xccu8; 20];
 
     sqlx::query(
         "INSERT INTO history_safecontractdelegate
@@ -556,8 +556,8 @@ async fn test_relevant_transactions_ordering() {
         .unwrap();
     }
 
-    let safe_addr = vec![0xaa; 20];
-    let owner_addr = vec![0xcc; 20];
+    let safe_addr = vec![0xaau8; 20];
+    let owner_addr = vec![0xccu8; 20];
 
     // Three ethereum txs, one per block
     for (i, block) in [2000i32, 2001, 2002].iter().enumerate() {
@@ -656,10 +656,10 @@ async fn test_relevant_transactions_only_executed() {
     let pool = test_pool().await;
     clean_tables(&pool).await;
     let safe_addr = seed_safe(&pool).await;
-    let tx_hash = vec![0xbb; 32];
+    let tx_hash = vec![0xbbu8; 32];
 
     // Insert an executed multisig tx — this creates a SafeRelevantTransaction row
-    let safe_tx_hash_exec = vec![0xf1; 32];
+    let safe_tx_hash_exec = vec![0xf1u8; 32];
     sqlx::query(
         r#"INSERT INTO history_multisigtransaction (
             safe_tx_hash, safe, proposer, ethereum_tx_id,
@@ -670,7 +670,7 @@ async fn test_relevant_transactions_only_executed() {
     )
     .bind(&safe_tx_hash_exec)
     .bind(&safe_addr)
-    .bind(&vec![0xcc; 20])
+    .bind(&vec![0xccu8; 20])
     .bind(&tx_hash)
     .execute(&pool)
     .await
@@ -689,7 +689,7 @@ async fn test_relevant_transactions_only_executed() {
     .unwrap();
 
     // Insert a pending multisig tx (no ethereum_tx_id)
-    let safe_tx_hash_pending = vec![0xf2; 32];
+    let safe_tx_hash_pending = vec![0xf2u8; 32];
     sqlx::query(
         r#"INSERT INTO history_multisigtransaction (
             safe_tx_hash, safe, proposer, ethereum_tx_id,
@@ -700,7 +700,7 @@ async fn test_relevant_transactions_only_executed() {
     )
     .bind(&safe_tx_hash_pending)
     .bind(&safe_addr)
-    .bind(&vec![0xcc; 20])
+    .bind(&vec![0xccu8; 20])
     .execute(&pool)
     .await
     .unwrap();
@@ -748,11 +748,11 @@ async fn test_process_decoded_txs_skips_banned_safe() {
     clean_tables(&pool).await;
 
     // Seed a banned Safe
-    let safe_addr = vec![0xba; 20];
-    let owner_addr = vec![0xcc; 20];
-    let tx_hash = vec![0xbb; 32];
-    let block_hash = vec![0x01; 32];
-    let parent_hash = vec![0x00; 32];
+    let safe_addr = vec![0xbau8; 20];
+    let owner_addr = vec![0xccu8; 20];
+    let tx_hash = vec![0xbbu8; 32];
+    let block_hash = vec![0x01u8; 32];
+    let parent_hash = vec![0x00u8; 32];
 
     sqlx::query(
         "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
