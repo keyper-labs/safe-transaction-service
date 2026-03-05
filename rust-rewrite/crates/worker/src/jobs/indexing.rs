@@ -87,7 +87,8 @@ pub async fn index_safe_events(
     let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
 
     // Fetch the last scanned block from the database (0 if never scanned).
-    let last_scanned: i64 = sqlx::query_scalar(
+    // block_number is INTEGER (INT4), so decode as i32 then widen to u64.
+    let last_scanned: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(block_number), 0) FROM history_internaltx",
     )
     .fetch_one(&state.pool)
@@ -167,7 +168,8 @@ pub async fn index_new_proxies(
     let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
 
     // Fetch last scanned block for proxy factory indexing.
-    let last_scanned: i64 = sqlx::query_scalar(
+    // tx_block_number is INTEGER (INT4), so decode as i32 then widen to u64.
+    let last_scanned: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MIN(tx_block_number), 0) FROM history_proxyfactory WHERE tx_block_number IS NOT NULL",
     )
     .fetch_one(&state.pool)

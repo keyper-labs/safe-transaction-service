@@ -267,6 +267,115 @@ async fn test_index_new_proxies_with_seeded_factory_does_not_error() {
     println!("SafeContract rows: before={}, after={}", before, after);
 }
 
+/// End-to-end test: verify a real Safe created on Creator Testnet is indexed.
+///
+/// Calls `ProxyFactoryIndexer` directly (not through the worker cron) so the
+/// test is self-contained and independent of other tests' DB side-effects.
+///
+/// Tx:  0x524f4c49109efce3460576b8836445ff6257db8fe2312bd24faabcbaa6aa8770
+/// Safe: 0x41675c099f32341bf84bfc5382af534df5c7461a  (block 109624)
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_index_new_proxies_discovers_creator_testnet_safe() {
+    use indexer::block_range::BlockRangeConfig;
+    use indexer::indexers::proxy_factory::ProxyFactoryIndexer;
+
+    const EXPECTED_SAFE: &str = "41675c099f32341bf84bfc5382af534df5c7461a";
+    // Block 109624 = 0x1ac38.  Use 109400 as the "factory deployed at" block.
+    const FACTORY_ADDR: &str = "4e1dcf7ad4e460cfd30791ccc4f9c8a4f820ec67";
+    const SINGLETON: &str    = "560a5e3f516018bfc220d203cb9d2200426aa36f";
+    const FROM_BLOCK: u64 = 109_400;
+    const TO_BLOCK:   u64 = 109_660; // covers block 109624
+
+    let pool = test_pool().await;
+    let rpc  = Arc::new(test_rpc());
+
+    // Seed: mastercopy must be present so the zkSync variant is detected.
+    sqlx::query(
+        "INSERT INTO history_safemastercopy
+             (address, initial_block_number, tx_block_number, version, deployer, l2)
+         VALUES (decode($1, 'hex'), 109000, 109000, '1.4.1', 'Safe Ecosystem Foundation', true)
+         ON CONFLICT (address) DO NOTHING",
+    )
+    .bind(SINGLETON)
+    .execute(&pool)
+    .await
+    .expect("seed mastercopy");
+
+    let indexer = ProxyFactoryIndexer {
+        client: Arc::clone(&rpc),
+        pool:   pool.clone(),
+        addresses: vec![format!("0x{FACTORY_ADDR}")],
+        config: BlockRangeConfig { confirmations: 5, ..Default::default() },
+    };
+
+    // Fetch and process logs for the known block range.
+    let logs = indexer.find_logs(FROM_BLOCK, TO_BLOCK).await
+        .expect("find_logs must succeed");
+    println!("find_logs({FROM_BLOCK}, {TO_BLOCK}): {} logs", logs.len());
+    assert!(!logs.is_empty(), "expected ≥1 ProxyCreation log in range {FROM_BLOCK}..{TO_BLOCK}");
+
+    let processed = indexer.process_logs(logs).await
+        .expect("process_logs must succeed");
+    println!("process_logs: {processed} rows inserted");
+
+    // Verify the specific Safe address is now in the DB.
+    let found: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM history_safecontract WHERE address = decode($1, 'hex'))",
+    )
+    .bind(EXPECTED_SAFE)
+    .fetch_one(&pool)
+    .await
+    .expect("existence check");
+
+    assert!(
+        found,
+        "Safe 0x{EXPECTED_SAFE} should have been inserted by process_logs \
+         (processed={processed} — check EthBlock/EthTx upserts and proxy extraction)"
+    );
+    println!("✓ Safe 0x{EXPECTED_SAFE} successfully indexed from Creator Testnet!");
+}
+
+/// Diagnostic: directly call ProxyFactoryIndexer::find_logs and print what comes back.
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_proxy_factory_find_logs_direct() {
+    use std::sync::Arc;
+    use indexer::indexers::proxy_factory::ProxyFactoryIndexer;
+    use indexer::block_range::BlockRangeConfig;
+
+    let pool = test_pool().await;
+    let rpc = Arc::new(test_rpc());
+
+    let indexer = ProxyFactoryIndexer {
+        client: rpc.clone(),
+        pool: pool.clone(),
+        addresses: vec![
+            "0x4e1dcf7ad4e460cfd30791ccc4f9c8a4f820ec67".to_string(),
+            "0xa6b71e26c5e0845f74c812102ca7114b6a896ab2".to_string(),
+        ],
+        config: BlockRangeConfig { confirmations: 5, ..Default::default() },
+    };
+
+    let from = 109_400u64;
+    let to   = 109_660u64;
+    println!("find_logs({from}, {to})...");
+    let result = indexer.find_logs(from, to).await;
+    match &result {
+        Ok(logs) => {
+            println!("find_logs OK: {} logs", logs.len());
+            for log in logs {
+                println!("  tx={} block={} topics={:?} data={}",
+                    log.transaction_hash, log.block_number, log.topics, log.data);
+            }
+        }
+        Err(e) => {
+            println!("find_logs ERROR: {e}");
+        }
+    }
+    assert!(result.is_ok(), "find_logs failed: {:?}", result);
+}
+
 // -- WorkerState construction -------------------------------------------------
 
 #[tokio::test]

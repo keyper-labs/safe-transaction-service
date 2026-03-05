@@ -33,6 +33,47 @@ pub struct EthLog {
     pub data: String,
 }
 
+/// Block header data from `eth_getBlockByNumber`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct EthBlock {
+    pub number: String,
+    pub hash: String,
+    #[serde(rename = "parentHash")]
+    pub parent_hash: String,
+    #[serde(rename = "gasLimit")]
+    pub gas_limit: String,
+    #[serde(rename = "gasUsed")]
+    pub gas_used: String,
+    /// Unix timestamp (hex).
+    pub timestamp: String,
+}
+
+/// Transaction data from `eth_getTransactionByHash`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct EthTransaction {
+    pub hash: String,
+    #[serde(rename = "blockNumber")]
+    pub block_number: String,
+    pub from: String,
+    pub gas: String,
+    /// `0x0` for EIP-1559 txs; use `max_fee_per_gas` there.
+    #[serde(rename = "gasPrice", default)]
+    pub gas_price: String,
+    #[serde(rename = "maxFeePerGas")]
+    pub max_fee_per_gas: Option<String>,
+    #[serde(rename = "maxPriorityFeePerGas")]
+    pub max_priority_fee_per_gas: Option<String>,
+    pub nonce: String,
+    /// `None` for contract-creation txs.
+    pub to: Option<String>,
+    pub value: String,
+    pub input: String,
+    #[serde(rename = "type", default)]
+    pub tx_type: String,
+    #[serde(rename = "transactionIndex", default)]
+    pub transaction_index: String,
+}
+
 /// Raw JSON-RPC client backed by reqwest.
 pub struct RpcClient {
     http: reqwest::Client,
@@ -94,6 +135,41 @@ impl RpcClient {
             .await?;
         let logs: Vec<EthLog> = serde_json::from_value(result)?;
         Ok(logs)
+    }
+
+    /// Fetches a block by number via `eth_getBlockByNumber` (header only, no txs).
+    pub async fn get_block_by_number(&self, block_number: u64) -> Result<EthBlock, IndexerError> {
+        let result = self
+            .call(
+                "eth_getBlockByNumber",
+                serde_json::json!([block_to_hex(block_number), false]),
+            )
+            .await?;
+        if result.is_null() {
+            return Err(IndexerError::Decode(format!(
+                "block {block_number} not found"
+            )));
+        }
+        serde_json::from_value(result).map_err(|e| IndexerError::Decode(e.to_string()))
+    }
+
+    /// Fetches a transaction by hash via `eth_getTransactionByHash`.
+    pub async fn get_transaction_by_hash(
+        &self,
+        tx_hash: &str,
+    ) -> Result<EthTransaction, IndexerError> {
+        let result = self
+            .call(
+                "eth_getTransactionByHash",
+                serde_json::json!([tx_hash]),
+            )
+            .await?;
+        if result.is_null() {
+            return Err(IndexerError::Decode(format!(
+                "transaction {tx_hash} not found"
+            )));
+        }
+        serde_json::from_value(result).map_err(|e| IndexerError::Decode(e.to_string()))
     }
 }
 
