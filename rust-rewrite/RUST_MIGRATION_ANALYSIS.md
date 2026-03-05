@@ -832,77 +832,97 @@ k256 = "0.13"  # secp256k1 for Ethereum signatures
 
 ## 14. Phased Migration Plan
 
-### Phase 0: Foundation (Weeks 1-4)
+> **Current status**: Phases 0–6 complete. See `IMPLEMENTATION_STATUS.md` for the full living status document.
 
-**Goal**: Set up Rust workspace, database connectivity, and core types.
+### Phase 0: Foundation ✅ DONE — commit `576a106d`
 
-- [ ] Initialize Cargo workspace with crate structure
-- [ ] Define all domain types matching the existing PostgreSQL schema (sqlx `FromRow`)
-- [ ] Set up database connection pooling (sqlx + deadpool)
-- [ ] Implement Ethereum client wrapper using alloy (JSON-RPC provider)
-- [ ] Port Safe protocol primitives:
-  - SafeTx hash computation (EIP-712 typed data)
-  - Signature parsing (EOA, contract, approved hash, EIP-1271)
-  - Safe operation encoding
-- [ ] Set up CI/CD for the Rust project
-- [ ] Write comprehensive tests comparing Rust outputs to Python reference implementations
+- [x] Initialize Cargo workspace with crate structure (`common`, `safe-protocol`, `indexer`, `api`, `worker`)
+- [x] Define all domain types matching PostgreSQL schema (16 sqlx `FromRow` models)
+- [x] Set up database connection pooling (sqlx PgPool, configurable min/max/timeout)
+- [x] Implement Ethereum JSON-RPC client (alloy-primitives; raw reqwest, NOT full alloy umbrella)
+- [x] Port Safe protocol primitives (EIP-712, signature parsing, state machine, version handling)
+- [ ] Set up CI/CD — **still missing** (GitHub Actions)
+- [x] Write comprehensive tests — 62 safe-protocol tests, golden-value EIP-712 cross-validation
 
-### Phase 1: Indexer Migration (Weeks 5-12)
+### Phase 1 (original) → Phases 1–6 in practice ✅ DONE
 
-**Goal**: Replace Celery indexing workers with Rust workers. The Django API continues to serve traffic.
+The original Phase 1 "Indexer Migration" scope was implemented across multiple project phases:
 
-- [ ] Port `EthereumIndexer` base logic (adaptive block scanning)
-- [ ] Port `Erc20EventsIndexer` (highest volume, best performance gain)
-- [ ] Port `SafeEventsIndexer` (L2 networks)
-- [ ] Port `InternalTxIndexer` (L1 tracing)
-- [ ] Port `ProxyFactoryIndexer`
-- [ ] Port `SafeTxProcessor` state machine (CRITICAL — must be 100% compatible)
-- [ ] Port `ReorgService`
-- [ ] Implement distributed locking with Redis
-- [ ] Implement periodic task scheduling
-- [ ] Run Rust indexers alongside Python for shadow comparison testing
-- [ ] Port `IndexService` orchestration
-- [ ] Port RabbitMQ event publishing (lapin)
+**Indexing (Phase 3 + 6)**
+- [x] Port `EthereumIndexer` base trait + `BlockRangeConfig` (adaptive block scanning)
+- [x] Port `Erc20EventsIndexer` — `eth_getLogs` Transfer events, Safe filter, indexing status tracking
+- [x] Port `SafeEventsIndexer` — L2 event mode (SafeSetup, owner changes, threshold, modules, guards)
+- [ ] Port `InternalTxIndexer` — **L1 tracing mode (`trace_filter`) NOT yet implemented**
+- [x] Port `ProxyFactoryIndexer` — v1.1.1/1.3.0/1.4.1 standard + zkSync event variant
+- [x] Port `SafeTxProcessor` state machine — 100% compatible, validated against Python test vectors
+- [x] Port `ReorgService` — hash comparison + cascade recovery via PostgreSQL DELETE CASCADE
+- [ ] Implement distributed Redis locking — **NOT yet implemented** (risk: double-processing in multi-instance deployments)
+- [x] Implement periodic task scheduling — apalis 0.7 CronStream (15s/60s/hourly crons)
+- [x] Port RabbitMQ event publishing — `lapin` crate, 14 `SafeEvent` variants, no-op when disabled
 
-**Validation strategy**: Run both Python and Rust indexers on the same chain. Compare database state after each block range. Zero divergence required before cutover.
+**API (Phase 4)**
+- [x] Set up Axum server with middleware skeleton
+- [x] Port 15 v1 REST endpoints (safes, multisig txs, confirmations, transfers, delegates, owners, modules, about)
+- [x] Implement Ethereum signature validation (ECDSA recovery via alloy-primitives)
+- [x] Port camelCase JSON serialization (`serde(rename_all = "camelCase")`)
+- [x] Implement LimitOffset pagination with next/previous URLs
+- [ ] Port ETag/conditional caching — **NOT yet implemented**
+- [ ] Set up OpenAPI schema (utoipa) — **NOT yet implemented**
+- [ ] CORS + request logging middleware — **NOT yet implemented** (placeholder only)
 
-### Phase 2: API Migration (Weeks 13-20)
+**Validation**: Creator Testnet Safe `0x41675c099f32341bf84bfc5382af534df5c7461a` successfully indexed end-to-end. 317 tests pass (0 failures).
 
-**Goal**: Replace Django REST API with Axum.
+### Phase 7: Supporting Services (next up)
 
-- [ ] Set up Axum server with middleware (CORS, logging, auth)
-- [ ] Port read endpoints first (GET routes — safes, transactions, balances)
-- [ ] Port write endpoints (POST routes — propose tx, add confirmation, create delegate)
-- [ ] Implement Ethereum signature validation
-- [ ] Port serializers/DTOs with camelCase naming
-- [ ] Implement pagination (LimitOffset)
-- [ ] Port ETag/conditional caching
-- [ ] Set up OpenAPI schema generation (utoipa)
-- [ ] Port data decoder endpoint
-- [ ] Run API compatibility tests against Python reference
-- [ ] Load testing and performance comparison
+**Goal**: Complete API surface parity with Python service for production deployments.
 
-### Phase 3: Supporting Services (Weeks 21-26)
+#### 7A — Safe Messages (Medium, 1–2 weeks)
+- [ ] `SafeMessage` + `SafeMessageConfirmation` models and repository
+- [ ] 4 API endpoints: `GET/POST /safes/{addr}/messages/`, `GET/PUT /messages/{hash}/`
+- [ ] EIP-712 typed data hashing for arbitrary message payloads
+- [ ] Signature aggregation
 
-**Goal**: Port remaining services and achieve full Rust stack.
+#### 7B — Token Metadata (Medium, 1–2 weeks)
+- [ ] `Token` model and repository
+- [ ] Token metadata fetcher via `eth_call` (name/symbol/decimals)
+- [ ] `GET /api/v1/tokens/` and `GET /api/v1/tokens/{addr}/` endpoints
+- [ ] Enrich transfer responses with token name/symbol/decimals
 
-- [ ] Port token metadata fetching (blockchain RPC + external lists)
-- [ ] Port collectibles/NFT metadata service
-- [ ] Port contract ABI decoder with known ABI registry
-- [ ] Port Safe messages functionality
-- [ ] Port account abstraction / ERC-4337 support
-- [ ] Port S3 logo storage
-- [ ] Implement admin interface (or keep Django admin as separate tool)
-- [ ] Port analytics endpoints
+#### 7C — Balance & Collectibles (Low-Medium, 1 week)
+- [ ] `eth_call` client for `balanceOf` / `ownerOf` queries
+- [ ] `GET /api/v1/safes/{addr}/balances/` (ETH + ERC20)
+- [ ] `GET /api/v1/safes/{addr}/collectibles/` (ERC721/ERC1155)
 
-### Phase 4: Cutover & Decommission (Weeks 27-30)
+#### 7D — InternalTxIndexer for L1 (High, 2–3 weeks)
+- [ ] `trace_filter` / `trace_block` RPC methods in provider
+- [ ] `InternalTxIndexer` — process trace results into `InternalTx` rows
+- [ ] Toggle via `ETHEREUM_TRACING_NODE_URL` (when set → tracing mode; otherwise L2 event mode)
+- **Blockers**: Requires OpenEthereum-compatible node for `trace_*` APIs
 
-- [ ] Full integration testing across all 40+ supported chains
-- [ ] Performance benchmarking
-- [ ] Gradual traffic migration (canary deployment)
-- [ ] Monitor for data inconsistencies
-- [ ] Decommission Python service
-- [ ] Documentation and runbook updates
+#### 7E — Distributed Locking (Low, 1–3 days)
+- [ ] `DistributedLock::acquire(key, ttl)` using Redis `SET NX PX`
+- [ ] Wrap indexing jobs to prevent double-processing in multi-instance deployments
+
+### Phase 8: Production Hardening
+
+- [ ] Dockerfile — multi-stage build for `api` and `worker` binaries (rust:1.87 → debian:bookworm-slim)
+- [ ] `docker-compose.prod.yml` — api + worker + postgres + redis services
+- [ ] GitHub Actions CI — `cargo test --workspace`, `cargo clippy`, `cargo fmt --check`
+- [ ] CORS middleware — configurable origin allowlist
+- [ ] Request logging middleware — method, path, status, latency
+- [ ] OpenAPI + Swagger UI (`utoipa` + `utoipa-swagger-ui`)
+- [ ] ETag / `If-None-Match` caching for GET endpoints
+- [ ] Health/readiness probes that verify DB + Redis connectivity (current `/check/` is naive)
+- [ ] Prometheus metrics — request counts, indexing lag, reorg events
+- [ ] Load testing against Python reference (ApacheBench / k6)
+- [ ] Gradual traffic migration (canary: route 5% → 50% → 100%)
+- [ ] Runbook: deployment, migration, rollback procedures
+
+### Phase 9: Optional — Account Abstraction / ERC-4337
+
+- [ ] UserOperation indexing (EntryPoint contract events)
+- [ ] AA-specific API endpoints (`/api/v1/account-abstraction/…`)
+- [ ] Low priority unless required for a specific chain deployment
 
 ---
 
