@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS history_safecontract (
     address         BYTEA       PRIMARY KEY,  -- 20 bytes
     ethereum_tx_id  BYTEA       NOT NULL REFERENCES history_ethereumtx(tx_hash) ON DELETE CASCADE,
     created         TIMESTAMPTZ NOT NULL,
+    modified        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     banned          BOOLEAN     NOT NULL DEFAULT FALSE
 );
 

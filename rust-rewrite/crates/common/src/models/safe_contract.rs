@@ -6,6 +6,7 @@ pub struct SafeContract {
     pub address: Vec<u8>,           // BYTEA 20 bytes, PK
     pub ethereum_tx_id: Vec<u8>,    // BYTEA 32 bytes FK -> ethereum_tx.tx_hash
     pub created: DateTime<Utc>,
+    pub modified: DateTime<Utc>,
     pub banned: bool,
 }
 
@@ -20,6 +21,7 @@ mod tests {
             address: vec![0u8; 20],
             ethereum_tx_id: vec![1u8; 32],
             created: Utc::now(),
+            modified: Utc::now(),
             banned: false,
         };
         assert_eq!(contract.address.len(), 20);
