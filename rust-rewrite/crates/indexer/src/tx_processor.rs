@@ -1,7 +1,10 @@
+use std::sync::Arc;
+
 use tracing::{debug, info, warn};
 
 use common::{
     errors::AppError,
+    events::{EventPublisher, SafeEvent},
     repositories::{
         internal_tx_decoded::InternalTxDecodedRepo,
         safe_last_status::SafeLastStatusRepo,
@@ -15,12 +18,33 @@ use safe_protocol::{SafeFunction, SafeProcessor, SafeState};
 /// Equivalent to Python's `IndexService.process_decoded_txs_for_safe()`.
 pub struct TxProcessorService {
     pub pool: sqlx::PgPool,
+    /// Optional event publisher. If `Some`, emits events after state changes.
+    pub event_publisher: Option<Arc<EventPublisher>>,
+    /// Chain ID for event payloads.
+    pub chain_id: String,
 }
 
 impl TxProcessorService {
     /// Create a new `TxProcessorService` backed by the given connection pool.
     pub fn new(pool: sqlx::PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            event_publisher: None,
+            chain_id: "1".to_string(),
+        }
+    }
+
+    /// Create a `TxProcessorService` with an event publisher.
+    pub fn with_events(
+        pool: sqlx::PgPool,
+        publisher: Arc<EventPublisher>,
+        chain_id: String,
+    ) -> Self {
+        Self {
+            pool,
+            event_publisher: Some(publisher),
+            chain_id,
+        }
     }
 
     /// Process all pending `InternalTxDecoded` rows for `safe_address`.
@@ -94,6 +118,7 @@ impl TxProcessorService {
                 .map(|d| d.internal_tx_id)
                 .unwrap_or_default();
 
+            let is_new = current_status.is_none();
             let new_status = safe_last_status_from_state(&state, last_itx_id);
             status_repo.upsert(&new_status).await?;
 
@@ -104,6 +129,30 @@ impl TxProcessorService {
                 owners = state.owners.len(),
                 "Safe state updated"
             );
+
+            // Emit event if publisher is configured.
+            if let Some(ref publisher) = self.event_publisher {
+                let addr_hex = hex_addr(safe_address);
+                let event = if is_new {
+                    SafeEvent::SafeCreated {
+                        address: addr_hex,
+                        tx_hash: String::new(),
+                        block_number: 0,
+                        chain_id: self.chain_id.clone(),
+                    }
+                } else {
+                    SafeEvent::ExecutedMultisigTransaction {
+                        address: addr_hex,
+                        safe_tx_hash: String::new(),
+                        tx_hash: String::new(),
+                        failed: "false".to_string(),
+                        chain_id: self.chain_id.clone(),
+                    }
+                };
+                if let Err(e) = publisher.publish(&event).await {
+                    warn!(error = %e, "failed to publish event");
+                }
+            }
         }
 
         Ok(processed)

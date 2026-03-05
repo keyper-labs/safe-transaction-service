@@ -6,6 +6,7 @@ use apalis::prelude::Data;
 
 use common::config::AppConfig;
 use indexer::block_range::BlockRangeConfig;
+use indexer::indexers::erc20::Erc20EventsIndexer;
 use indexer::indexers::safe_events::SafeEventsIndexer;
 use indexer::indexers::proxy_factory::ProxyFactoryIndexer;
 use indexer::provider::RpcClient;
@@ -123,10 +124,48 @@ pub async fn index_erc20_events(
     _job: IndexErc20EventsJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
-    // TODO: Wire Erc20EventsIndexer once it implements the EthereumIndexer trait.
-    // Requires: RpcClient in WorkerState, tracked token addresses from DB.
-    // See: crates/indexer/src/indexers/events.rs (Transfer event is defined)
-    tracing::info!(pool_size = state.pool.size(), "index_erc20_events: stub (pending Erc20EventsIndexer implementation)");
+    let Some(ref rpc) = state.rpc else {
+        tracing::warn!("index_erc20_events: no RPC client configured (ETHEREUM_NODE_URL not set)");
+        return Ok(());
+    };
+
+    let indexer = Erc20EventsIndexer {
+        client: Arc::clone(rpc),
+        pool: state.pool.clone(),
+        config: BlockRangeConfig {
+            confirmations: state.config.eth_reorg_blocks,
+            ..Default::default()
+        },
+    };
+
+    let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
+    let last_scanned = indexer
+        .get_last_scanned_block()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
+        tracing::debug!("index_erc20_events: already up to date");
+        return Ok(());
+    };
+
+    let logs = indexer
+        .find_transfer_logs(from, to)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let inserted = indexer
+        .process_logs(logs)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Update the indexing status so the next run picks up where we left off.
+    indexer
+        .update_last_scanned_block(to)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    tracing::info!(from, to, inserted, "index_erc20_events: completed scan");
     Ok(())
 }
 
@@ -193,15 +232,30 @@ pub async fn check_reorgs(
     _job: CheckReorgsJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
-    // TODO: Wire ReorgService once implemented in the indexer crate.
-    // Should compare stored block hashes against on-chain data and reset
-    // affected InternalTx/InternalTxDecoded rows when a reorg is detected.
-    // Requires: RpcClient, eth_reorg_blocks from AppConfig.
-    // See Python: safe_transaction_service/history/services/reorg_service.py
-    tracing::info!(
-        pool_size = state.pool.size(),
-        reorg_blocks = state.config.eth_reorg_blocks,
-        "check_reorgs: stub (pending ReorgService implementation)"
-    );
-    Ok(())
+    let Some(ref rpc) = state.rpc else {
+        tracing::warn!("check_reorgs: no RPC client configured (ETHEREUM_NODE_URL not set)");
+        return Ok(());
+    };
+
+    let service = indexer::reorg::ReorgService {
+        client: Arc::clone(rpc),
+        pool: state.pool.clone(),
+        eth_reorg_blocks: state.config.eth_reorg_blocks,
+        eth_reorg_rewind_blocks: 10,
+    };
+
+    match service.run().await {
+        Ok(Some(block)) => {
+            tracing::info!(reorg_block = block, "check_reorgs: reorg detected and recovered");
+            Ok(())
+        }
+        Ok(None) => {
+            tracing::debug!("check_reorgs: no reorg detected");
+            Ok(())
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "check_reorgs: failed");
+            Err(e.to_string())
+        }
+    }
 }

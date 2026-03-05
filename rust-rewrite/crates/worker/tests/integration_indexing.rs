@@ -124,15 +124,71 @@ async fn test_rpc_client_block_number() {
     assert!(block > 0);
 }
 
-// -- check_reorgs (stub) -----------------------------------------------------
+// -- check_reorgs -------------------------------------------------------------
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL + Ethereum RPC"]
-async fn test_check_reorgs_stub_ok() {
+async fn test_check_reorgs_no_rpc_returns_ok() {
     let pool = test_pool().await;
     let state = make_state(pool, true, None);
     let r = check_reorgs(CheckReorgsJob, Data::new(state)).await;
     assert!(r.is_ok(), "{:?}", r);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_check_reorgs_with_rpc_no_unconfirmed_blocks() {
+    let pool = test_pool().await;
+    // Ensure no unconfirmed blocks.
+    sqlx::query("UPDATE history_ethereumblock SET confirmed = true")
+        .execute(&pool)
+        .await
+        .ok();
+    let rpc = test_rpc();
+    let state = make_state(pool, true, Some(Arc::new(rpc)));
+    let r = check_reorgs(CheckReorgsJob, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_reorg_service_check_reorgs_empty_db() {
+    use indexer::reorg::ReorgService;
+
+    let pool = test_pool().await;
+    let rpc = Arc::new(test_rpc());
+
+    let service = ReorgService {
+        client: rpc,
+        pool,
+        eth_reorg_blocks: 10,
+        eth_reorg_rewind_blocks: 10,
+    };
+
+    let result = service.check_reorgs().await;
+    assert!(result.is_ok(), "{:?}", result);
+    assert!(result.unwrap().is_none(), "empty DB should report no reorg");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_reorg_service_recover_from_reorg_empty_db() {
+    use indexer::reorg::ReorgService;
+
+    let pool = test_pool().await;
+    let rpc = Arc::new(test_rpc());
+
+    let service = ReorgService {
+        client: rpc,
+        pool,
+        eth_reorg_blocks: 10,
+        eth_reorg_rewind_blocks: 10,
+    };
+
+    // Recovering from a reorg on an empty DB should succeed with 0 updates.
+    let result = service.recover_from_reorg(1000).await;
+    assert!(result.is_ok(), "{:?}", result);
+    println!("recover_from_reorg(1000) on empty DB: {} rows updated", result.unwrap());
 }
 
 // -- process_decoded_txs ------------------------------------------------------

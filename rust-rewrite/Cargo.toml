@@ -54,6 +54,7 @@ sqlx = { version = "0.8", features = [
 
 # ─── Caching / Messaging ──────────────────────────────────────────────────────
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+lapin = "2"
 
 # ─── Background Jobs ────────────────────────────────────────────────────────
 apalis      = { version = "0.7", features = ["retry", "timeout", "limit", "catch-panic", "tracing"] }

@@ -788,6 +788,219 @@ async fn test_confirmation_count_matches_seeded() {
     );
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 8. DELETE authorization: non-proposer gets 403 (gap analysis Task E)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// DELETE /api/v1/multisig-transactions/{hash}/ — with a valid ECDSA signature
+/// from a signer who is NOT the proposer must return 403.
+///
+/// This test creates a real ECDSA signature using k256 so the sig validation
+/// passes, but the recovered address differs from the proposer.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_delete_multisig_tx_non_proposer_valid_sig_returns_403() {
+    use k256::ecdsa::{signature::hazmat::PrehashSigner, SigningKey};
+
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+
+    // Use a deterministic private key (32 bytes, non-zero)
+    let secret_bytes: [u8; 32] = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+    ];
+    let signing_key = SigningKey::from_bytes(&secret_bytes.into())
+        .expect("valid private key");
+    let verifying_key = signing_key.verifying_key();
+
+    // Compute the Ethereum address from the public key
+    let uncompressed = verifying_key.to_encoded_point(false);
+    let pubkey_bytes = &uncompressed.as_bytes()[1..]; // skip 0x04 prefix
+    let hash = alloy_primitives::keccak256(pubkey_bytes);
+    let mut signer_addr = [0u8; 20];
+    signer_addr.copy_from_slice(&hash[12..]);
+    let signer_hex = format!(
+        "0x{}",
+        signer_addr.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+
+    // Insert an unexecuted tx with a DIFFERENT proposer
+    let unexecuted_hash_hex =
+        "0xeeee000000000000000000000000000000000000000000000000000000000099";
+    let hash_bytes_raw = hex_to_bytes(
+        "eeee000000000000000000000000000000000000000000000000000000000099",
+    );
+    let safe_bytes = hex_to_bytes("aaaa000000000000000000000000000000000000");
+    // Proposer is 0xcccc... (NOT the signer)
+    let proposer_bytes = hex_to_bytes("cccc000000000000000000000000000000000000");
+
+    sqlx::query(
+        "INSERT INTO history_multisigtransaction (
+            safe_tx_hash, safe, proposer, proposed_by_delegate, ethereum_tx_id,
+            \"to\", value, data, operation, safe_tx_gas, base_gas, gas_price,
+            gas_token, refund_receiver, signatures, nonce, failed, origin,
+            trusted, created, modified
+        ) VALUES (
+            $1, $2, $3, NULL, NULL,
+            NULL, 0, NULL, 0, 0, 0, 0,
+            NULL, NULL, NULL, 99, NULL, '{}',
+            TRUE, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z'
+        )",
+    )
+    .bind(&hash_bytes_raw)
+    .bind(&safe_bytes)
+    .bind(&proposer_bytes)
+    .execute(&pool)
+    .await
+    .expect("insert unexecuted tx for 403 test");
+
+    // Sign the safe_tx_hash with our key
+    let mut msg_hash = [0u8; 32];
+    msg_hash.copy_from_slice(&hash_bytes_raw);
+    let (sig, recid): (k256::ecdsa::Signature, k256::ecdsa::RecoveryId) =
+        signing_key.sign_prehash(&msg_hash).expect("signing must succeed");
+    let mut sig_bytes = Vec::with_capacity(65);
+    sig_bytes.extend_from_slice(&sig.to_bytes());
+    let v = recid.to_byte() + 27; // Ethereum v = 27 or 28
+    sig_bytes.push(v);
+
+    let sig_hex = format!(
+        "0x{}",
+        sig_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+
+    let app = helpers::test_app(pool).await;
+
+    let delete_body = serde_json::json!({
+        "sender": signer_hex,
+        "signature": sig_hex
+    });
+
+    let req = axum::http::Request::delete(&format!(
+        "/api/v1/multisig-transactions/{}/",
+        unexecuted_hash_hex
+    ))
+    .header("content-type", "application/json")
+    .body(axum::body::Body::from(delete_body.to_string()))
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+
+    assert_eq!(
+        status, 403,
+        "non-proposer with valid sig must get 403, got {status}; body: {body}"
+    );
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("proposer"),
+        "403 body must mention 'proposer', got: {body}"
+    );
+}
+
+/// DELETE /api/v1/multisig-transactions/{hash}/ — proposer with valid sig gets 204.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_delete_multisig_tx_proposer_valid_sig_returns_204() {
+    use k256::ecdsa::{signature::hazmat::PrehashSigner, SigningKey};
+
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+
+    // Use a different deterministic private key for this test
+    let secret_bytes: [u8; 32] = [
+        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+        0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30,
+        0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
+        0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40,
+    ];
+    let signing_key = SigningKey::from_bytes(&secret_bytes.into())
+        .expect("valid private key");
+    let verifying_key = signing_key.verifying_key();
+
+    // Compute Ethereum address
+    let uncompressed = verifying_key.to_encoded_point(false);
+    let pubkey_bytes = &uncompressed.as_bytes()[1..];
+    let hash = alloy_primitives::keccak256(pubkey_bytes);
+    let mut signer_addr = [0u8; 20];
+    signer_addr.copy_from_slice(&hash[12..]);
+    let signer_hex = format!(
+        "0x{}",
+        signer_addr.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+
+    // Insert an unexecuted tx with the signer AS the proposer
+    let unexecuted_hash_hex =
+        "0xeeee000000000000000000000000000000000000000000000000000000000098";
+    let hash_bytes_raw = hex_to_bytes(
+        "eeee000000000000000000000000000000000000000000000000000000000098",
+    );
+    let safe_bytes = hex_to_bytes("aaaa000000000000000000000000000000000000");
+
+    sqlx::query(
+        "INSERT INTO history_multisigtransaction (
+            safe_tx_hash, safe, proposer, proposed_by_delegate, ethereum_tx_id,
+            \"to\", value, data, operation, safe_tx_gas, base_gas, gas_price,
+            gas_token, refund_receiver, signatures, nonce, failed, origin,
+            trusted, created, modified
+        ) VALUES (
+            $1, $2, $3, NULL, NULL,
+            NULL, 0, NULL, 0, 0, 0, 0,
+            NULL, NULL, NULL, 98, NULL, '{}',
+            TRUE, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z'
+        )",
+    )
+    .bind(&hash_bytes_raw)
+    .bind(&safe_bytes)
+    .bind(signer_addr.to_vec())
+    .execute(&pool)
+    .await
+    .expect("insert unexecuted tx for 204 test");
+
+    // Sign the safe_tx_hash
+    let mut msg_hash = [0u8; 32];
+    msg_hash.copy_from_slice(&hash_bytes_raw);
+    let (sig, recid): (k256::ecdsa::Signature, k256::ecdsa::RecoveryId) =
+        signing_key.sign_prehash(&msg_hash).expect("signing must succeed");
+    let mut sig_bytes = Vec::with_capacity(65);
+    sig_bytes.extend_from_slice(&sig.to_bytes());
+    sig_bytes.push(recid.to_byte() + 27);
+
+    let sig_hex = format!(
+        "0x{}",
+        sig_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+
+    let app = helpers::test_app(pool).await;
+
+    let delete_body = serde_json::json!({
+        "sender": signer_hex,
+        "signature": sig_hex
+    });
+
+    let req = axum::http::Request::delete(&format!(
+        "/api/v1/multisig-transactions/{}/",
+        unexecuted_hash_hex
+    ))
+    .header("content-type", "application/json")
+    .body(axum::body::Body::from(delete_body.to_string()))
+    .unwrap();
+
+    let (status, _body) = helpers::response_json(app, req).await;
+
+    assert_eq!(
+        status, 204,
+        "proposer with valid sig must get 204 (No Content)"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Utility
 // ---------------------------------------------------------------------------

@@ -1,3 +1,4 @@
+pub mod erc20;
 pub mod events;
 pub mod proxy_factory;
 pub mod safe_events;

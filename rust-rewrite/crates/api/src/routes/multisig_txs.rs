@@ -680,4 +680,111 @@ mod tests {
         assert!(parse_hash("0xshort").is_none());
         assert!(parse_hash("tooshort").is_none());
     }
+
+    // ── BigDecimal serialization in API response (gap analysis Task B) ──
+
+    #[test]
+    fn multisig_response_value_1eth_no_scientific_notation() {
+        // BUG-QA-006: Verify that build_multisig_response uses to_plain_string()
+        // so that 1 ETH = 1000000000000000000 is not rendered as "1e+18".
+        let now = chrono::Utc::now();
+        let tx = common::models::multisig_transaction::MultisigTransaction {
+            safe_tx_hash: vec![0u8; 32],
+            safe: vec![0u8; 20],
+            proposer: None,
+            proposed_by_delegate: None,
+            ethereum_tx_id: None,
+            to: None,
+            value: BigDecimal::from_str("1000000000000000000").unwrap(),
+            data: None,
+            operation: 0,
+            safe_tx_gas: BigDecimal::from(0),
+            base_gas: BigDecimal::from(0),
+            gas_price: BigDecimal::from(0),
+            gas_token: None,
+            refund_receiver: None,
+            signatures: None,
+            nonce: BigDecimal::from(0),
+            failed: None,
+            origin: serde_json::json!({}),
+            trusted: false,
+            created: now,
+            modified: now,
+        };
+
+        let resp = build_multisig_response(&tx, vec![]);
+        assert_eq!(
+            resp.value, "1000000000000000000",
+            "value must be plain decimal, not scientific notation"
+        );
+        assert!(
+            !resp.value.contains('e') && !resp.value.contains('E'),
+            "value must not contain scientific notation"
+        );
+    }
+
+    #[test]
+    fn multisig_response_value_zero_serializes_correctly() {
+        let now = chrono::Utc::now();
+        let tx = common::models::multisig_transaction::MultisigTransaction {
+            safe_tx_hash: vec![0u8; 32],
+            safe: vec![0u8; 20],
+            proposer: None,
+            proposed_by_delegate: None,
+            ethereum_tx_id: None,
+            to: None,
+            value: BigDecimal::from(0),
+            data: None,
+            operation: 0,
+            safe_tx_gas: BigDecimal::from(0),
+            base_gas: BigDecimal::from(0),
+            gas_price: BigDecimal::from(0),
+            gas_token: None,
+            refund_receiver: None,
+            signatures: None,
+            nonce: BigDecimal::from(0),
+            failed: None,
+            origin: serde_json::json!({}),
+            trusted: false,
+            created: now,
+            modified: now,
+        };
+
+        let resp = build_multisig_response(&tx, vec![]);
+        assert_eq!(resp.value, "0", "zero value must serialize as \"0\"");
+    }
+
+    #[test]
+    fn multisig_response_gas_fields_no_scientific_notation() {
+        // Verify all BigDecimal gas fields use to_plain_string()
+        let now = chrono::Utc::now();
+        let tx = common::models::multisig_transaction::MultisigTransaction {
+            safe_tx_hash: vec![0u8; 32],
+            safe: vec![0u8; 20],
+            proposer: None,
+            proposed_by_delegate: None,
+            ethereum_tx_id: None,
+            to: None,
+            value: BigDecimal::from(0),
+            data: None,
+            operation: 0,
+            safe_tx_gas: BigDecimal::from_str("1000000000000000000").unwrap(),
+            base_gas: BigDecimal::from_str("2000000000000000000").unwrap(),
+            gas_price: BigDecimal::from_str("3000000000000000000").unwrap(),
+            gas_token: None,
+            refund_receiver: None,
+            signatures: None,
+            nonce: BigDecimal::from(0),
+            failed: None,
+            origin: serde_json::json!({}),
+            trusted: false,
+            created: now,
+            modified: now,
+        };
+
+        let resp = build_multisig_response(&tx, vec![]);
+        assert_eq!(resp.safe_tx_gas, "1000000000000000000");
+        assert_eq!(resp.base_gas, "2000000000000000000");
+        assert_eq!(resp.gas_price, "3000000000000000000");
+    }
 }

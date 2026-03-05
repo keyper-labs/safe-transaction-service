@@ -190,4 +190,62 @@ mod tests {
         let result = bigdecimal_to_u256(&bd);
         assert!(result.is_err());
     }
+
+    // ── BigDecimal serialization tests (gap analysis: scientific notation prevention) ──
+
+    #[test]
+    fn bigdecimal_1eth_to_plain_string_no_scientific_notation() {
+        // BUG-QA-006: BigDecimal::to_string() can produce "1e+18" instead of
+        // "1000000000000000000". The API must use to_plain_string().
+        let val = U256::from(1_000_000_000_000_000_000u64); // 1 ETH in wei
+        let bd = u256_to_bigdecimal(val);
+        let plain = bd.to_plain_string();
+        assert_eq!(
+            plain, "1000000000000000000",
+            "1 ETH in wei must serialize as plain decimal string, not scientific notation"
+        );
+        // Verify to_string() might differ (it may or may not produce scientific notation
+        // depending on how BigDecimal stores it, but to_plain_string is always safe)
+        assert!(
+            !plain.contains('e') && !plain.contains('E'),
+            "plain string must not contain scientific notation"
+        );
+    }
+
+    #[test]
+    fn bigdecimal_zero_to_plain_string() {
+        let bd = u256_to_bigdecimal(U256::ZERO);
+        let plain = bd.to_plain_string();
+        assert_eq!(plain, "0", "zero must serialize as \"0\"");
+    }
+
+    #[test]
+    fn bigdecimal_large_value_to_plain_string_no_scientific_notation() {
+        // Test with a very large value that would definitely use scientific notation
+        // if to_string() were used: 10^20 = 100000000000000000000
+        let val = U256::from(10u64).pow(U256::from(20u64));
+        let bd = u256_to_bigdecimal(val);
+        let plain = bd.to_plain_string();
+        assert_eq!(
+            plain, "100000000000000000000",
+            "10^20 must serialize as plain decimal"
+        );
+        assert!(
+            !plain.contains('e') && !plain.contains('E'),
+            "plain string must not contain scientific notation"
+        );
+    }
+
+    #[test]
+    fn bigdecimal_u256_max_to_plain_string_no_scientific_notation() {
+        let bd = u256_to_bigdecimal(U256::MAX);
+        let plain = bd.to_plain_string();
+        assert!(
+            !plain.contains('e') && !plain.contains('E'),
+            "U256::MAX plain string must not contain scientific notation"
+        );
+        // Verify it roundtrips
+        let recovered = bigdecimal_to_u256(&bd).unwrap();
+        assert_eq!(U256::MAX, recovered);
+    }
 }

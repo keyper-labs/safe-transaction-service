@@ -572,3 +572,173 @@ async fn test_gin_index_owner_search(pool: PgPool) {
         "EXPLAIN should return a query plan, not an error"
     );
 }
+
+// ── Cleanup job integration tests ────────────────────────────────────────────
+
+/// Insert a SafeContract row (needed for cleanup tests).
+async fn insert_safe_contract(pool: &PgPool, address: &[u8], ethereum_tx_id: &[u8]) {
+    sqlx::query(
+        "INSERT INTO history_safecontract (address, ethereum_tx_id, created, modified)
+         VALUES ($1, $2, NOW(), NOW())
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(address)
+    .bind(ethereum_tx_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// `remove_not_trusted_txs` deletes untrusted multisig txs with no confirmations
+/// that belong to a known Safe contract.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_remove_not_trusted_txs(pool: PgPool) {
+    let safe_addr = addr(0xAA);
+    let safe_tx_hash_untrusted = hash(0x01);
+    let safe_tx_hash_trusted = hash(0x02);
+    let safe_tx_hash_with_confirm = hash(0x03);
+
+    // Set up block + ethereum tx + safe contract
+    insert_block(&pool, 1).await;
+    let eth_tx = hash(0x10);
+    insert_tx(&pool, &eth_tx, 1).await;
+    insert_safe_contract(&pool, &safe_addr, &eth_tx).await;
+
+    // 1. Untrusted tx, no confirmations -> should be deleted
+    sqlx::query(
+        "INSERT INTO history_multisigtransaction
+             (safe_tx_hash, safe, value, operation, safe_tx_gas, base_gas,
+              gas_price, nonce, origin, trusted, created, modified)
+         VALUES ($1, $2, '0', 0, '0', '0', '0', '0', '{}', false, NOW(), NOW())",
+    )
+    .bind(&safe_tx_hash_untrusted)
+    .bind(&safe_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 2. Trusted tx -> should NOT be deleted
+    sqlx::query(
+        "INSERT INTO history_multisigtransaction
+             (safe_tx_hash, safe, value, operation, safe_tx_gas, base_gas,
+              gas_price, nonce, origin, trusted, created, modified)
+         VALUES ($1, $2, '0', 0, '0', '0', '0', '1', '{}', true, NOW(), NOW())",
+    )
+    .bind(&safe_tx_hash_trusted)
+    .bind(&safe_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 3. Untrusted tx WITH a confirmation -> should NOT be deleted
+    sqlx::query(
+        "INSERT INTO history_multisigtransaction
+             (safe_tx_hash, safe, value, operation, safe_tx_gas, base_gas,
+              gas_price, nonce, origin, trusted, created, modified)
+         VALUES ($1, $2, '0', 0, '0', '0', '0', '2', '{}', false, NOW(), NOW())",
+    )
+    .bind(&safe_tx_hash_with_confirm)
+    .bind(&safe_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Add confirmation for tx #3
+    sqlx::query(
+        "INSERT INTO history_multisigconfirmation
+             (multisig_transaction_id, multisig_transaction_hash, owner, signature_type, created, modified)
+         VALUES ($1, $2, $3, 0, NOW(), NOW())",
+    )
+    .bind(&safe_tx_hash_with_confirm)
+    .bind(&safe_tx_hash_with_confirm)
+    .bind(addr(0xBB))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Run the cleanup SQL
+    let result = sqlx::query(
+        "DELETE FROM history_multisigtransaction
+         WHERE trusted = false
+           AND safe IN (SELECT address FROM history_safecontract)
+           AND safe_tx_hash NOT IN (
+               SELECT multisig_transaction_id
+               FROM history_multisigconfirmation
+               WHERE multisig_transaction_id IS NOT NULL
+           )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(result.rows_affected(), 1, "should delete exactly 1 untrusted tx");
+
+    // Verify the remaining txs
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_multisigtransaction WHERE safe = $1")
+            .bind(&safe_addr)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 2, "trusted + confirmed tx should remain");
+}
+
+/// `delete_expired_delegates` removes delegates whose expiry_date has passed.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_delete_expired_delegates(pool: PgPool) {
+    // Insert an expired delegate (expiry_date in the past)
+    sqlx::query(
+        "INSERT INTO history_safecontractdelegate
+             (delegate, delegator, label, read, write, expiry_date)
+         VALUES ($1, $2, 'expired', true, true, NOW() - INTERVAL '1 hour')",
+    )
+    .bind(addr(0x01))
+    .bind(addr(0x02))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Insert a non-expired delegate (expiry_date in the future)
+    sqlx::query(
+        "INSERT INTO history_safecontractdelegate
+             (delegate, delegator, label, read, write, expiry_date)
+         VALUES ($1, $2, 'valid', true, true, NOW() + INTERVAL '1 hour')",
+    )
+    .bind(addr(0x03))
+    .bind(addr(0x04))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Insert a delegate with no expiry (should NOT be deleted)
+    sqlx::query(
+        "INSERT INTO history_safecontractdelegate
+             (delegate, delegator, label, read, write, expiry_date)
+         VALUES ($1, $2, 'forever', true, true, NULL)",
+    )
+    .bind(addr(0x05))
+    .bind(addr(0x06))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Run the cleanup SQL
+    let result = sqlx::query(
+        "DELETE FROM history_safecontractdelegate
+         WHERE expiry_date IS NOT NULL AND expiry_date < NOW()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(result.rows_affected(), 1, "should delete exactly 1 expired delegate");
+
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_safecontractdelegate")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 2, "non-expired + no-expiry delegates should remain");
+}

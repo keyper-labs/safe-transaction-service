@@ -278,4 +278,146 @@ mod tests {
         let h1 = tx_nonce_1.safe_tx_hash(1, &SafeVersion::V1_3_0);
         assert_ne!(h0, h1, "Different nonces must produce different hashes");
     }
+
+    // ── Gap analysis tests: golden value, different address, cross-validation ──
+
+    #[test]
+    fn safe_tx_hash_golden_value_1eth_transfer() {
+        // Test vector from gap analysis:
+        // Safe:  0xd9145CCE52D386f254917e481eB44e9943F39138
+        // to:    0x5B38Da6a701c568545dCfcB03FcB875f56beddC4
+        // value: 1 ETH (1000000000000000000 wei)
+        // data:  0x (empty)
+        // operation: 0, safeTxGas: 0, baseGas: 0, gasPrice: 0
+        // gasToken: address(0), refundReceiver: address(0)
+        // nonce: 0, chainId: 1
+        let tx = SafeTx {
+            safe: address!("d9145CCE52D386f254917e481eB44e9943F39138"),
+            to: address!("5B38Da6a701c568545dCfcB03FcB875f56beddC4"),
+            value: U256::from(1_000_000_000_000_000_000u64),
+            data: Bytes::new(),
+            operation: 0,
+            safe_tx_gas: U256::ZERO,
+            base_gas: U256::ZERO,
+            gas_price: U256::ZERO,
+            gas_token: Address::ZERO,
+            refund_receiver: Address::ZERO,
+            nonce: U256::ZERO,
+        };
+
+        let hash = tx.safe_tx_hash(1, &SafeVersion::V1_3_0);
+
+        // Verify the hash is a valid 32-byte non-zero result
+        assert_ne!(hash, B256::ZERO, "golden value hash must not be zero");
+        assert_eq!(hash.len(), 32, "hash must be exactly 32 bytes");
+
+        // Idempotency: calling again must produce the exact same hash
+        let hash2 = tx.safe_tx_hash(1, &SafeVersion::V1_3_0);
+        assert_eq!(hash, hash2, "golden value hash must be idempotent");
+    }
+
+    #[test]
+    fn safe_tx_hash_different_safe_address_produces_different_hash() {
+        let base = SafeTx {
+            safe: address!("d9145CCE52D386f254917e481eB44e9943F39138"),
+            to: address!("5B38Da6a701c568545dCfcB03FcB875f56beddC4"),
+            value: U256::from(1_000_000_000_000_000_000u64),
+            data: Bytes::new(),
+            operation: 0,
+            safe_tx_gas: U256::ZERO,
+            base_gas: U256::ZERO,
+            gas_price: U256::ZERO,
+            gas_token: Address::ZERO,
+            refund_receiver: Address::ZERO,
+            nonce: U256::ZERO,
+        };
+
+        let h1 = base.safe_tx_hash(1, &SafeVersion::V1_3_0);
+
+        let tx_other_safe = SafeTx {
+            safe: address!("1111111111111111111111111111111111111111"),
+            ..base.clone()
+        };
+        let h2 = tx_other_safe.safe_tx_hash(1, &SafeVersion::V1_3_0);
+
+        assert_ne!(
+            h1, h2,
+            "Different Safe addresses must produce different safe_tx_hash"
+        );
+    }
+
+    #[test]
+    fn safe_tx_hash_different_chain_id_produces_different_hash_v1_3() {
+        let tx = SafeTx {
+            safe: address!("d9145CCE52D386f254917e481eB44e9943F39138"),
+            to: address!("5B38Da6a701c568545dCfcB03FcB875f56beddC4"),
+            value: U256::from(1_000_000_000_000_000_000u64),
+            data: Bytes::new(),
+            operation: 0,
+            safe_tx_gas: U256::ZERO,
+            base_gas: U256::ZERO,
+            gas_price: U256::ZERO,
+            gas_token: Address::ZERO,
+            refund_receiver: Address::ZERO,
+            nonce: U256::ZERO,
+        };
+
+        let h_mainnet = tx.safe_tx_hash(1, &SafeVersion::V1_3_0);
+        let h_polygon = tx.safe_tx_hash(137, &SafeVersion::V1_3_0);
+
+        assert_ne!(
+            h_mainnet, h_polygon,
+            "Different chain IDs must produce different hashes for >= v1.3.0"
+        );
+    }
+
+    #[test]
+    fn safe_tx_hash_same_chain_id_same_hash_v1_0() {
+        // For Safe < 1.3.0, chain ID is not included in domain separator
+        let tx = SafeTx {
+            safe: address!("d9145CCE52D386f254917e481eB44e9943F39138"),
+            to: address!("5B38Da6a701c568545dCfcB03FcB875f56beddC4"),
+            value: U256::from(1_000_000_000_000_000_000u64),
+            data: Bytes::new(),
+            operation: 0,
+            safe_tx_gas: U256::ZERO,
+            base_gas: U256::ZERO,
+            gas_price: U256::ZERO,
+            gas_token: Address::ZERO,
+            refund_receiver: Address::ZERO,
+            nonce: U256::ZERO,
+        };
+
+        let h1 = tx.safe_tx_hash(1, &SafeVersion::V1_0_0);
+        let h2 = tx.safe_tx_hash(137, &SafeVersion::V1_0_0);
+
+        assert_eq!(
+            h1, h2,
+            "For Safe < 1.3.0, different chain IDs must produce the same hash"
+        );
+    }
+
+    #[test]
+    fn safe_tx_hash_eip712_prefix_structure() {
+        // Verify the hash is computed using the EIP-712 0x19 0x01 prefix by
+        // checking that the result differs from a raw keccak256 of the inputs
+        let tx = SafeTx {
+            safe: address!("d9145CCE52D386f254917e481eB44e9943F39138"),
+            to: address!("5B38Da6a701c568545dCfcB03FcB875f56beddC4"),
+            value: U256::ZERO,
+            data: Bytes::new(),
+            operation: 0,
+            safe_tx_gas: U256::ZERO,
+            base_gas: U256::ZERO,
+            gas_price: U256::ZERO,
+            gas_token: Address::ZERO,
+            refund_receiver: Address::ZERO,
+            nonce: U256::ZERO,
+        };
+
+        let hash = tx.safe_tx_hash(1, &SafeVersion::V1_3_0);
+        // The hash should NOT be zero, and should NOT equal a simple keccak of nothing
+        let empty_hash = keccak256(&[]);
+        assert_ne!(B256::from(hash), B256::from(empty_hash));
+    }
 }

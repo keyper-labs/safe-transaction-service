@@ -346,4 +346,173 @@ mod tests {
         // Wrong topic0 + invalid data → None
         assert!(decode_safe_setup_args(&log).is_none());
     }
+
+    // ── Gap analysis Task D: additional SafeEventsIndexer unit tests ──
+
+    #[test]
+    fn safe_setup_topic0_matches_keccak_of_solidity_signature() {
+        // Verify SafeSetup topic0 matches keccak256 of the canonical event signature.
+        use alloy_primitives::keccak256;
+        let expected = keccak256(
+            "SafeSetup(address,address[],uint256,address,address)",
+        );
+        assert_eq!(
+            SafeSetup::SIGNATURE_HASH,
+            alloy_primitives::B256::from(expected.0),
+            "SafeSetup topic0 must match keccak256 of its Solidity signature"
+        );
+    }
+
+    #[test]
+    fn safe_event_topics_list_contains_safe_setup() {
+        let topics = safe_event_topics();
+        assert!(
+            topics.contains(&SafeSetup::SIGNATURE_HASH),
+            "safe_event_topics must include SafeSetup"
+        );
+    }
+
+    #[test]
+    fn safe_event_topics_list_contains_safe_multisig_transaction() {
+        use crate::indexers::events::SafeMultiSigTransaction;
+        let topics = safe_event_topics();
+        assert!(
+            topics.contains(&SafeMultiSigTransaction::SIGNATURE_HASH),
+            "safe_event_topics must include SafeMultiSigTransaction"
+        );
+    }
+
+    #[test]
+    fn event_to_function_name_setup() {
+        let t0 = format!(
+            "0x{}",
+            SafeSetup::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(
+            SafeEventsIndexer::event_to_function_name(&t0),
+            Some("setup"),
+            "SafeSetup must map to function_name 'setup'"
+        );
+    }
+
+    #[test]
+    fn event_to_function_name_exec_transaction() {
+        use crate::indexers::events::SafeMultiSigTransaction;
+        let t0 = format!(
+            "0x{}",
+            SafeMultiSigTransaction::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(
+            SafeEventsIndexer::event_to_function_name(&t0),
+            Some("execTransaction"),
+            "SafeMultiSigTransaction must map to 'execTransaction'"
+        );
+    }
+
+    #[test]
+    fn event_to_function_name_added_owner() {
+        use crate::indexers::events::AddedOwner;
+        let t0 = format!(
+            "0x{}",
+            AddedOwner::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(
+            SafeEventsIndexer::event_to_function_name(&t0),
+            Some("addOwnerWithThreshold"),
+        );
+    }
+
+    #[test]
+    fn event_to_function_name_removed_owner() {
+        use crate::indexers::events::RemovedOwner;
+        let t0 = format!(
+            "0x{}",
+            RemovedOwner::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(
+            SafeEventsIndexer::event_to_function_name(&t0),
+            Some("removeOwner"),
+        );
+    }
+
+    #[test]
+    fn event_to_function_name_changed_threshold() {
+        use crate::indexers::events::ChangedThreshold;
+        let t0 = format!(
+            "0x{}",
+            ChangedThreshold::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(
+            SafeEventsIndexer::event_to_function_name(&t0),
+            Some("changeThreshold"),
+        );
+    }
+
+    #[test]
+    fn hex_to_bytes_valid() {
+        assert_eq!(
+            hex_to_bytes("0xdeadbeef"),
+            Some(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+    }
+
+    #[test]
+    fn hex_to_bytes_empty() {
+        assert_eq!(hex_to_bytes("0x"), Some(vec![]));
+    }
+
+    #[test]
+    fn hex_to_bytes_odd_length_returns_none() {
+        assert_eq!(hex_to_bytes("0xabc"), None);
+    }
+
+    #[test]
+    fn hex_to_b256_valid_32_bytes() {
+        let input = format!("0x{}", "ab".repeat(32));
+        let result = hex_to_b256(&input);
+        assert!(result.is_some());
+        assert_eq!(result.unwrap()[0], 0xab);
+    }
+
+    #[test]
+    fn hex_to_b256_wrong_length_returns_none() {
+        assert!(hex_to_b256("0xabcd").is_none());
+        assert!(hex_to_b256("0x").is_none());
+    }
+
+    #[test]
+    fn build_args_json_contains_all_log_fields() {
+        let log = EthLog {
+            address: "0xaaaa000000000000000000000000000000000000".to_string(),
+            topics: vec!["0xtopic0".to_string()],
+            data: "0xdata".to_string(),
+            block_number: "0x1".to_string(),
+            transaction_hash: "0xtxhash".to_string(),
+            block_hash: "0xblockhash".to_string(),
+            log_index: "0x0".to_string(),
+        };
+
+        let args = build_args_json(&log);
+        assert_eq!(args["address"], "0xaaaa000000000000000000000000000000000000");
+        assert_eq!(args["blockNumber"], "0x1");
+        assert_eq!(args["transactionHash"], "0xtxhash");
+        assert_eq!(args["logIndex"], "0x0");
+        assert_eq!(args["data"], "0xdata");
+        assert!(args["topics"].is_array());
+    }
 }
