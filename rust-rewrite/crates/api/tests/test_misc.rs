@@ -468,6 +468,234 @@ async fn test_about_returns_json() {
     assert!(body["version"].is_string());
 }
 
+// ── Ported from Python test_owners_view: invalid address returns 422 ─────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_safes_by_owner_short_invalid_returns_422() {
+    let pool = helpers::test_pool().await;
+    let app = helpers::test_app(pool).await;
+
+    // Python tests "0x2A" as invalid
+    let (status, _body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/owners/0x2A/safes/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 422);
+}
+
+// ── Ported from Python test_modules_view: invalid address returns 422 ────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_safes_by_module_invalid_returns_422() {
+    let pool = helpers::test_pool().await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, _body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/modules/0x2A/safes/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 422);
+}
+
+// ── Ported from Python test_modules_view: empty modules returns empty safes ──
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_safes_by_module_unknown_returns_empty() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/modules/{}/safes/", UNKNOWN_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let safes = body["safes"].as_array().unwrap();
+    assert!(safes.is_empty(), "unknown module should return empty safes list");
+}
+
+// ── Ported from Python test_delegates_get: delegate has expected fields ───────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_delegate_response_has_camel_case_fields() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/delegates/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+
+    // Verify JSON field names are camelCase
+    let json_str = serde_json::to_string(&results[0]).unwrap();
+    assert!(json_str.contains("\"delegate\""), "missing delegate field");
+    assert!(json_str.contains("\"delegator\""), "missing delegator field");
+    assert!(json_str.contains("\"label\""), "missing label field");
+    assert!(json_str.contains("\"expiryDate\""), "missing expiryDate (camelCase)");
+}
+
+// ── Ported from Python test_delegates_get: filter by delegator ───────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_delegates_filter_by_delegator() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // The seeded delegate has delegator=0xCCcC...
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/delegates/?delegate={}", DELEGATE_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(!results.is_empty(), "should find delegate 0x7777...");
+
+    // Verify delegator contains "cccc"
+    let delegator = results[0]["delegator"].as_str().unwrap().to_lowercase();
+    assert!(
+        delegator.contains("cccc"),
+        "delegator must contain cccc, got: {delegator}"
+    );
+}
+
+// ── Ported from Python test_singletons_view: response shape ──────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_singletons_response_has_all_fields() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/about/singletons/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let singletons = body.as_array().unwrap();
+    assert!(!singletons.is_empty());
+
+    // Verify all expected fields per Python SingletonResponseSerializer
+    let s = &singletons[0];
+    assert!(s.get("address").is_some(), "missing address");
+    assert!(s.get("version").is_some(), "missing version");
+    assert!(s.get("deployer").is_some(), "missing deployer");
+    assert!(s.get("deployedBlockNumber").is_some(), "missing deployedBlockNumber");
+    assert!(s.get("l2").is_some(), "missing l2");
+}
+
+// ── Ported from Python test_singletons_view: l2 field is boolean ─────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_singletons_l2_is_boolean() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/about/singletons/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let singletons = body.as_array().unwrap();
+    for s in singletons {
+        assert!(s["l2"].is_boolean(), "l2 must be boolean, got: {}", s["l2"]);
+    }
+}
+
+// ── Ported from Python test_about_view: response shape ───────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_about_has_settings_fields() {
+    let pool = helpers::test_pool().await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/about/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    // Python returns: name, version, apiVersion, secure, settings
+    assert!(body.get("name").is_some(), "missing name");
+    assert!(body.get("version").is_some(), "missing version");
+    assert!(body.get("apiVersion").is_some(), "missing apiVersion");
+    assert!(body.get("settings").is_some(), "missing settings");
+    let settings = &body["settings"];
+    assert!(settings["ethL2Network"].is_boolean(), "missing ethL2Network");
+    assert!(settings["ethReorgBlocks"].is_number(), "missing ethReorgBlocks");
+}
+
+// ── Ported from Python test_indexing_view: response shape ────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_indexing_status_has_synced_field() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/about/indexing/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert!(body["synced"].is_boolean(), "synced must be boolean");
+}
+
 // ── Safe 2 delegates ─────────────────────────────────────────────────────────
 
 #[tokio::test]

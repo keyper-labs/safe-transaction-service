@@ -528,4 +528,240 @@ mod tests {
             SafeProcessor::apply(&s1, SafeFunction::SetGuard { guard: None }).unwrap();
         assert_eq!(s2.guard, None);
     }
+
+    // ── Ported from Python test_tx_processor_with_factory ────────────────
+    // This test mirrors the full lifecycle test in Python, exercising each
+    // SafeFunction variant in sequence just as the Python test does.
+
+    #[test]
+    fn full_lifecycle_mirroring_python_factory_test() {
+        let owner = address!("1111111111111111111111111111111111111111");
+        let safe_address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let fallback_handler = address!("cccccccccccccccccccccccccccccccccccccccc");
+        let master_copy = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+        // 1. setup
+        let state = SafeState {
+            address: safe_address,
+            owners: vec![],
+            threshold: 0,
+            nonce: 0,
+            master_copy: Address::ZERO,
+            fallback_handler: Address::ZERO,
+            guard: None,
+            enabled_modules: vec![],
+        };
+        let state = SafeProcessor::apply(
+            &state,
+            SafeFunction::Setup {
+                owners: vec![owner],
+                threshold: 1,
+                fallback_handler,
+                master_copy,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.enabled_modules, Vec::<Address>::new());
+        assert_eq!(state.fallback_handler, fallback_handler);
+        assert_eq!(state.master_copy, master_copy);
+        assert_eq!(state.owners, vec![owner]);
+        assert_eq!(state.threshold, 1);
+        assert_eq!(state.nonce, 0);
+
+        // 2. execTransaction + addOwnerWithThreshold
+        let new_owner = address!("2222222222222222222222222222222222222222");
+        let state =
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 0 }).unwrap();
+        let state = SafeProcessor::apply(
+            &state,
+            SafeFunction::AddOwnerWithThreshold {
+                owner: new_owner,
+                threshold: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.owners, vec![new_owner, owner]);
+        assert_eq!(state.nonce, 1);
+        assert_eq!(state.threshold, 2);
+
+        // 3. execTransaction + swapOwner
+        let another_owner = address!("3333333333333333333333333333333333333333");
+        let state =
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 1 }).unwrap();
+        let state = SafeProcessor::apply(
+            &state,
+            SafeFunction::SwapOwner {
+                prev_owner: Address::ZERO,
+                old_owner: owner,
+                new_owner: another_owner,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.owners, vec![new_owner, another_owner]);
+        assert_eq!(state.nonce, 2);
+        assert_eq!(state.threshold, 2);
+
+        // 4. execTransaction + removeOwner
+        let state =
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 2 }).unwrap();
+        let state = SafeProcessor::apply(
+            &state,
+            SafeFunction::RemoveOwner {
+                prev_owner: Address::ZERO,
+                owner: another_owner,
+                threshold: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.owners, vec![new_owner]);
+        assert_eq!(state.nonce, 3);
+        assert_eq!(state.threshold, 1);
+
+        // 5. execTransaction + setFallbackHandler
+        let new_fh = address!("dddddddddddddddddddddddddddddddddddddddd");
+        let state =
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 3 }).unwrap();
+        let state =
+            SafeProcessor::apply(&state, SafeFunction::SetFallbackHandler { handler: new_fh })
+                .unwrap();
+        assert_eq!(state.fallback_handler, new_fh);
+        assert_eq!(state.nonce, 4);
+
+        // 6. execTransaction + changeMasterCopy
+        let new_mc = address!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        let state =
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 4 }).unwrap();
+        let state = SafeProcessor::apply(
+            &state,
+            SafeFunction::ChangeMasterCopy {
+                master_copy: new_mc,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.master_copy, new_mc);
+        assert_eq!(state.nonce, 5);
+        assert!(state.enabled_modules.is_empty());
+
+        // 7. execTransaction + enableModule
+        let module = address!("7777777777777777777777777777777777777777");
+        let state =
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 5 }).unwrap();
+        let state =
+            SafeProcessor::apply(&state, SafeFunction::EnableModule { module }).unwrap();
+        assert_eq!(state.enabled_modules, vec![module]);
+        assert_eq!(state.nonce, 6);
+
+        // 8. execTransaction + disableModule
+        let state =
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 6 }).unwrap();
+        let state = SafeProcessor::apply(
+            &state,
+            SafeFunction::DisableModule {
+                prev_module: Address::ZERO,
+                module,
+            },
+        )
+        .unwrap();
+        assert!(state.enabled_modules.is_empty());
+        assert_eq!(state.nonce, 7);
+
+        // 9. approveHash - no state change
+        let state = SafeProcessor::apply(
+            &state,
+            SafeFunction::ApproveHash {
+                hash: B256::ZERO,
+                owner: new_owner,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.nonce, 7); // nonce not incrementing for approveHash
+    }
+
+    // ── Ported from Python test_process_disable_module_tx ────────────────
+
+    #[test]
+    fn disable_module_without_enable_errors() {
+        // Python: disabling a module that was never enabled raises ModuleCannotBeDisabled
+        let state = test_state();
+        let module = address!("7777777777777777777777777777777777777777");
+        let result = SafeProcessor::apply(
+            &state,
+            SafeFunction::DisableModule {
+                prev_module: Address::ZERO,
+                module,
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(SafeProtocolError::ModuleCannotBeDisabled(_))
+        ));
+
+        // Enable then disable should succeed
+        let state =
+            SafeProcessor::apply(&state, SafeFunction::EnableModule { module }).unwrap();
+        assert_eq!(state.enabled_modules, vec![module]);
+
+        let state = SafeProcessor::apply(
+            &state,
+            SafeFunction::DisableModule {
+                prev_module: Address::ZERO,
+                module,
+            },
+        )
+        .unwrap();
+        assert!(state.enabled_modules.is_empty());
+    }
+
+    // ── Ported from Python test_store_new_safe_status (state-level) ─────
+
+    #[test]
+    fn nonce_update_preserves_other_fields() {
+        // Mirrors Python's test_store_new_safe_status: changing nonce via
+        // ExecTransaction should preserve owners, threshold, etc.
+        let state = test_state();
+        let state =
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 0 }).unwrap();
+        assert_eq!(state.nonce, 1);
+        assert_eq!(state.owners.len(), 2); // unchanged
+        assert_eq!(state.threshold, 1); // unchanged
+        assert_eq!(
+            state.master_copy,
+            address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(
+            state.fallback_handler,
+            address!("cccccccccccccccccccccccccccccccccccccccc")
+        );
+    }
+
+    // ── Additional parity: remove owner then re-add ─────────────────────
+
+    #[test]
+    fn remove_then_readd_owner() {
+        let state = test_state();
+        let owner = address!("1111111111111111111111111111111111111111");
+
+        let state = SafeProcessor::apply(
+            &state,
+            SafeFunction::RemoveOwner {
+                prev_owner: Address::ZERO,
+                owner,
+                threshold: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.owners.len(), 1);
+        assert!(!state.owners.contains(&owner));
+
+        let state = SafeProcessor::apply(
+            &state,
+            SafeFunction::AddOwnerWithThreshold {
+                owner,
+                threshold: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.owners.len(), 2);
+        assert_eq!(state.owners[0], owner); // re-added at front
+    }
 }

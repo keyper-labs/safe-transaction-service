@@ -58,7 +58,7 @@ pub struct MultisigTxResponse {
     pub eth_gas_price: Option<String>,
     pub gas_used: Option<u64>,
     pub fee: Option<String>,
-    pub origin: serde_json::Value,
+    pub origin: String,
     pub data_decoded: Option<serde_json::Value>,
     pub confirmations_required: Option<u64>,
     pub trusted: bool,
@@ -169,7 +169,11 @@ fn build_multisig_response(
         eth_gas_price: None,
         gas_used: None,
         fee: None,
-        origin: tx.origin.clone(),
+        origin: if tx.origin.is_string() {
+            tx.origin.as_str().unwrap_or("{}").to_string()
+        } else {
+            serde_json::to_string(&tx.origin).unwrap_or_else(|_| "{}".to_string())
+        },
         data_decoded: None,
         confirmations_required: None,
         trusted: tx.trusted,
@@ -632,7 +636,7 @@ mod tests {
             eth_gas_price: None,
             gas_used: None,
             fee: None,
-            origin: serde_json::Value::Null,
+            origin: "null".to_string(),
             data_decoded: None,
             confirmations_required: None,
             trusted: false,

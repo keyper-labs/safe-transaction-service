@@ -567,4 +567,139 @@ mod tests {
         // Integration test placeholder: requires running services.
         // Would test find_transfer_logs + process_logs end-to-end.
     }
+
+    // ── Tests ported from Python test_erc20_events_indexer.py ───────────────
+
+    /// Port of Python test_erc20_events_indexer — Transfer topic0 matches the Python mock.
+    /// The Python mock hardcodes 0xddf252ad... as the Transfer topic.
+    #[test]
+    fn transfer_topic0_matches_python_mock() {
+        let python_mock_topic0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+        assert_eq!(
+            TRANSFER_TOPIC, python_mock_topic0,
+            "TRANSFER_TOPIC must match the Python mock value"
+        );
+    }
+
+    /// Port: parse the Transfer event from the Python mock (log_receipt_mock[0]).
+    /// Validates address extraction and value parsing from the exact mock data.
+    #[test]
+    fn parse_transfer_from_python_mock() {
+        // From Python mocks_erc20_events_indexer.py, log_receipt_mock[0]:
+        let from_topic = "0x00000000000000000000000022d491bde2303f2f43325b2108d26f1eaba1e32b";
+        let to_topic = "0x0000000000000000000000006e5b7093ac36ea61da02fd1cceecf56fd6626d48";
+        let data = "0x000000000000000000000000000000000000000000000000000000000000000a";
+
+        // Extract addresses
+        let from_bytes = address_from_topic(from_topic);
+        let to_bytes = address_from_topic(to_topic);
+
+        // Verify 'from' address = 0x22d491bde2303f2f43325b2108d26f1eaba1e32b
+        let from_hex: String = from_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            from_hex, "22d491bde2303f2f43325b2108d26f1eaba1e32b",
+            "from address must match Python mock"
+        );
+
+        // Verify 'to' address = 0x6e5b7093ac36ea61da02fd1cceecf56fd6626d48
+        let to_hex: String = to_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            to_hex, "6e5b7093ac36ea61da02fd1cceecf56fd6626d48",
+            "to address must match Python mock"
+        );
+
+        // Verify value = 10 (0x0a)
+        let value = parse_uint256_from_data(data);
+        assert_eq!(value, BigDecimal::from(10u64), "value must be 10");
+    }
+
+    /// Port: verify Transfer event can be decoded by alloy sol! macro.
+    #[test]
+    fn transfer_event_decode_from_mock_log() {
+        use alloy_primitives::B256;
+
+        let topic0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+        let from_topic = "0x00000000000000000000000022d491bde2303f2f43325b2108d26f1eaba1e32b";
+        let to_topic = "0x0000000000000000000000006e5b7093ac36ea61da02fd1cceecf56fd6626d48";
+        let data = "0x000000000000000000000000000000000000000000000000000000000000000a";
+
+        let topics: Vec<B256> = [topic0, from_topic, to_topic]
+            .iter()
+            .map(|t| {
+                let s = t.strip_prefix("0x").unwrap();
+                let mut bytes = [0u8; 32];
+                for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+                    bytes[i] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
+                }
+                B256::from(bytes)
+            })
+            .collect();
+
+        let data_bytes: Vec<u8> = {
+            let s = data.strip_prefix("0x").unwrap();
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+
+        let decoded = Transfer::decode_raw_log(&topics, &data_bytes, true)
+            .expect("Transfer event from Python mock must decode via alloy");
+        assert_eq!(
+            decoded.value,
+            alloy_primitives::U256::from(10u64),
+            "decoded value must be 10"
+        );
+    }
+
+    /// Port: test_get_almost_updated_addresses — the address cache pattern.
+    /// Since the Rust impl uses DB queries, we test the address_from_topic helper
+    /// which is the core logic that decides which Safes are involved in a transfer.
+    #[test]
+    fn address_from_topic_various_addresses() {
+        // Test several addresses to verify the helper works broadly.
+        let test_cases = vec![
+            (
+                "0x000000000000000000000000d84dbd5138d2297959ae56602bd5b2a035bb3f59",
+                "d84dbd5138d2297959ae56602bd5b2a035bb3f59",
+            ),
+            (
+                "0x000000000000000000000000ffffffffffffffffffffffffffffffffffffffff",
+                "ffffffffffffffffffffffffffffffffffffffff",
+            ),
+            (
+                "0x0000000000000000000000000000000000000000000000000000000000000001",
+                "0000000000000000000000000000000001",
+            ),
+        ];
+        for (topic, expected_suffix) in test_cases {
+            let bytes = address_from_topic(topic);
+            assert_eq!(bytes.len(), 20);
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            assert!(
+                hex.ends_with(expected_suffix),
+                "address_from_topic({topic}) = {hex}, expected to end with {expected_suffix}"
+            );
+        }
+    }
+
+    /// Port: uint256 parsing for typical ERC20 values.
+    #[test]
+    fn parse_uint256_typical_erc20_amounts() {
+        // 100 tokens with 18 decimals = 100e18 = 100_000_000_000_000_000_000
+        let val = 100_000_000_000_000_000_000u128;
+        let hex_str = format!("{val:x}");
+        let data = format!("0x{:0>64}", hex_str);
+        let result = parse_uint256_from_data(&data);
+        assert_eq!(result, BigDecimal::from(val));
+    }
+
+    /// Port: verify TRANSFER_TOPIC constant is lowercase hex with 0x prefix.
+    #[test]
+    fn transfer_topic_format() {
+        assert!(TRANSFER_TOPIC.starts_with("0x"), "must start with 0x");
+        assert_eq!(TRANSFER_TOPIC.len(), 66, "must be 66 chars (0x + 64 hex)");
+        // Must be lowercase
+        assert_eq!(TRANSFER_TOPIC, TRANSFER_TOPIC.to_lowercase());
+    }
 }

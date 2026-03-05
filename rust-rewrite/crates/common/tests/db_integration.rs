@@ -550,6 +550,260 @@ async fn test_bulk_insert_deduplicates(pool: PgPool) {
     assert_eq!(inserted2, 0, "second insert must insert 0 rows");
 }
 
+// ── Ported from Python TestLastSafeStatus.test_insert ─────────────────────
+
+/// Inserting a SafeLastStatus row and verifying all fields survive.
+/// Mirrors Python's TestLastSafeStatus.test_insert.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_safe_last_status_insert_fields(pool: PgPool) {
+    insert_block(&pool, 1).await;
+    let tx_hash = hash(0x01);
+    insert_tx(&pool, &tx_hash, 1).await;
+    let itx_id = insert_internal_tx(&pool, &tx_hash, &addr(0x01), 1, "").await;
+
+    let safe_addr = addr(0xAA);
+    let owner1 = addr(0x10);
+    let owner2 = addr(0x20);
+    let mc = addr(0xBB);
+    let fh = addr(0xCC);
+    let guard = addr(0xDD);
+    let module = addr(0x77);
+
+    let status = SafeLastStatus {
+        address: safe_addr.clone(),
+        internal_tx_id: itx_id,
+        owners: vec![owner1.clone(), owner2.clone()],
+        threshold: bd(2),
+        nonce: bd(0),
+        master_copy: mc.clone(),
+        fallback_handler: fh.clone(),
+        guard: Some(guard.clone()),
+        enabled_modules: vec![module.clone()],
+    };
+
+    let repo = SafeLastStatusRepo { pool: &pool };
+    repo.upsert(&status).await.unwrap();
+
+    let loaded = repo.find_by_address(&safe_addr).await.unwrap().unwrap();
+    assert_eq!(loaded.address, safe_addr);
+    assert_eq!(loaded.owners.len(), 2);
+    assert_eq!(loaded.owners[0], owner1);
+    assert_eq!(loaded.owners[1], owner2);
+    assert_eq!(loaded.threshold, bd(2));
+    assert_eq!(loaded.nonce, bd(0));
+    assert_eq!(loaded.master_copy, mc);
+    assert_eq!(loaded.fallback_handler, fh);
+    assert_eq!(loaded.guard, Some(guard));
+    assert_eq!(loaded.enabled_modules.len(), 1);
+    assert_eq!(loaded.enabled_modules[0], module);
+}
+
+// ── Ported from Python TestLastSafeStatus.test_update_or_create_from_safe_status ──
+
+/// Updating SafeLastStatus nonce preserves other fields.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_safe_last_status_nonce_update_preserves_fields(pool: PgPool) {
+    insert_block(&pool, 1).await;
+    let tx_hash = hash(0x01);
+    insert_tx(&pool, &tx_hash, 1).await;
+    let itx_id = insert_internal_tx(&pool, &tx_hash, &addr(0x01), 1, "").await;
+
+    let safe_addr = addr(0xBB);
+    let owner = addr(0x10);
+
+    let status = SafeLastStatus {
+        address: safe_addr.clone(),
+        internal_tx_id: itx_id,
+        owners: vec![owner.clone()],
+        threshold: bd(1),
+        nonce: bd(0),
+        master_copy: addr(0xCC),
+        fallback_handler: addr(0xDD),
+        guard: None,
+        enabled_modules: vec![],
+    };
+
+    let repo = SafeLastStatusRepo { pool: &pool };
+    repo.upsert(&status).await.unwrap();
+
+    // Update nonce from 0 to 5
+    let tx_hash2 = hash(0x02);
+    insert_tx(&pool, &tx_hash2, 1).await;
+    let itx_id2 = insert_internal_tx(&pool, &tx_hash2, &addr(0x01), 1, "0").await;
+
+    let updated = SafeLastStatus {
+        address: safe_addr.clone(),
+        internal_tx_id: itx_id2,
+        nonce: bd(5),
+        ..status.clone()
+    };
+    repo.upsert(&updated).await.unwrap();
+
+    let loaded = repo.find_by_address(&safe_addr).await.unwrap().unwrap();
+    assert_eq!(loaded.nonce, bd(5));
+    assert_eq!(loaded.owners, vec![owner]); // preserved
+    assert_eq!(loaded.threshold, bd(1)); // preserved
+    assert!(loaded.guard.is_none()); // preserved
+}
+
+// ── Ported from Python TestSafeContract.test_get_minimum_creation_block_number ──
+
+/// SafeContract insertion and basic query.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_safe_contract_insert(pool: PgPool) {
+    insert_block(&pool, 10).await;
+    let tx_hash = hash(0x01);
+    insert_tx(&pool, &tx_hash, 10).await;
+
+    let safe_addr = addr(0xAA);
+    insert_safe_contract(&pool, &safe_addr, &tx_hash).await;
+
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_safecontract WHERE address = $1")
+            .bind(&safe_addr)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1, "safe_contract row should exist");
+
+    // Inserting again with ON CONFLICT DO NOTHING should not fail
+    insert_safe_contract(&pool, &safe_addr, &tx_hash).await;
+    let count2: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_safecontract WHERE address = $1")
+            .bind(&safe_addr)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count2, 1, "idempotent insert must not create duplicates");
+}
+
+// ── Ported from Python TestMultisigTransaction.test_queued ────────────────
+
+/// Queued multisig transactions: only unexecuted txs with nonce > max executed
+/// nonce should appear. Mirrors Python's test_queued behavior.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_queued_lifecycle(pool: PgPool) {
+    insert_block(&pool, 1).await;
+    let safe_addr = addr(0xCC);
+
+    // Helper to insert a multisig tx
+    async fn insert_multisig(
+        pool: &PgPool,
+        safe: &[u8],
+        nonce: i64,
+        executed: bool,
+        id_byte: u8,
+    ) {
+        if executed {
+            let eth_hash = vec![id_byte; 32];
+            insert_tx(pool, &eth_hash, 1).await;
+            sqlx::query(
+                "INSERT INTO history_multisigtransaction
+                     (safe_tx_hash, safe, value, operation, safe_tx_gas, base_gas,
+                      gas_price, nonce, origin, trusted, ethereum_tx_id, created, modified)
+                 VALUES ($1, $2, '0', 0, '0', '0', '0', $3, '{}', true, $4, NOW(), NOW())",
+            )
+            .bind(vec![id_byte; 32])
+            .bind(safe)
+            .bind(BigDecimal::from(nonce))
+            .bind(&vec![id_byte; 32])
+            .execute(pool)
+            .await
+            .unwrap();
+        } else {
+            sqlx::query(
+                "INSERT INTO history_multisigtransaction
+                     (safe_tx_hash, safe, value, operation, safe_tx_gas, base_gas,
+                      gas_price, nonce, origin, trusted, created, modified)
+                 VALUES ($1, $2, '0', 0, '0', '0', '0', $3, '{}', false, NOW(), NOW())",
+            )
+            .bind(vec![id_byte; 32])
+            .bind(safe)
+            .bind(BigDecimal::from(nonce))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    // No txs -> nothing queued
+    let repo = MultisigTransactionRepo { pool: &pool };
+    let last_nonce = repo.last_nonce(&safe_addr).await.unwrap();
+    assert!(last_nonce.is_none());
+
+    // Execute nonce 0
+    insert_multisig(&pool, &safe_addr, 0, true, 0x01).await;
+    let last_nonce = repo.last_nonce(&safe_addr).await.unwrap();
+    assert_eq!(last_nonce, Some(BigDecimal::from(0)));
+
+    // Add unexecuted nonce 1 -> should be queued
+    insert_multisig(&pool, &safe_addr, 1, false, 0x02).await;
+    let queued = repo
+        .queued(&safe_addr, &BigDecimal::from(0))
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 1);
+
+    // Execute nonce 10 -> nonce 1 no longer queued (1 <= 10)
+    insert_multisig(&pool, &safe_addr, 10, true, 0x03).await;
+    let queued = repo
+        .queued(&safe_addr, &BigDecimal::from(10))
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 0, "nonce 1 should no longer be queued after nonce 10 executed");
+
+    // Add unexecuted nonce 22 -> should be queued
+    insert_multisig(&pool, &safe_addr, 22, false, 0x04).await;
+    let queued = repo
+        .queued(&safe_addr, &BigDecimal::from(10))
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 1, "nonce 22 should be queued");
+}
+
+// ── Ported from Python TestSafeStatus owner list ──────────────────────────
+
+/// SafeLastStatus owners array ordering is preserved (BYTEA[]).
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_safe_last_status_owners_ordering(pool: PgPool) {
+    insert_block(&pool, 1).await;
+    let tx_hash = hash(0x01);
+    insert_tx(&pool, &tx_hash, 1).await;
+    let itx_id = insert_internal_tx(&pool, &tx_hash, &addr(0x01), 1, "").await;
+
+    let safe_addr = addr(0xEE);
+    // Insert owners in a specific order
+    let owner_a = vec![0xAAu8; 20];
+    let owner_b = vec![0xBBu8; 20];
+    let owner_c = vec![0xCCu8; 20];
+
+    let status = SafeLastStatus {
+        address: safe_addr.clone(),
+        internal_tx_id: itx_id,
+        owners: vec![owner_b.clone(), owner_c.clone(), owner_a.clone()],
+        threshold: bd(2),
+        nonce: bd(0),
+        master_copy: addr(0x01),
+        fallback_handler: addr(0x02),
+        guard: None,
+        enabled_modules: vec![],
+    };
+
+    let repo = SafeLastStatusRepo { pool: &pool };
+    repo.upsert(&status).await.unwrap();
+
+    let loaded = repo.find_by_address(&safe_addr).await.unwrap().unwrap();
+    // Order must be preserved
+    assert_eq!(loaded.owners[0], owner_b);
+    assert_eq!(loaded.owners[1], owner_c);
+    assert_eq!(loaded.owners[2], owner_a);
+}
+
 /// GIN index on SafeLastStatus.owners is used for containment queries.
 /// Verified by checking EXPLAIN output for "Bitmap Index Scan" or "Index Scan".
 #[ignore = "requires PostgreSQL — run with docker-compose up -d"]

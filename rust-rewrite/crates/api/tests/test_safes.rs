@@ -259,6 +259,120 @@ async fn safe_creation_returns_422_for_invalid_address() {
     assert_eq!(json["code"], 1);
 }
 
+// ==========================================================================
+// Ported from Python test_safe_info_view: nonce field is a string (Python: int)
+// In Rust it's a string; Python returns it as an int. Verify nonce is "0".
+// ==========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn safe_info_nonce_is_string_zero_for_seeded_safe() {
+    let pool = test_pool().await;
+    clean_db(&pool).await;
+    seed_db(&pool).await;
+    let app = test_app(pool).await;
+
+    let (status, json) =
+        response_json(app, get("/api/v1/safes/0xAaAA000000000000000000000000000000000000/")).await;
+
+    assert_eq!(status, StatusCode::OK, "body: {json}");
+    // Python returns nonce as int; Rust returns as string "0"
+    assert_eq!(json["nonce"].as_str().unwrap(), "0");
+}
+
+// ==========================================================================
+// Ported from Python test_safe_info_view: guard field defaults to NULL_ADDRESS
+// ==========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn safe_info_guard_defaults_to_null_address() {
+    let pool = test_pool().await;
+    clean_db(&pool).await;
+    seed_db(&pool).await;
+    let app = test_app(pool).await;
+
+    let (status, json) =
+        response_json(app, get("/api/v1/safes/0xAaAA000000000000000000000000000000000000/")).await;
+
+    assert_eq!(status, StatusCode::OK);
+    // Guard is NULL in seed -> should be 0x0000...0000
+    let guard = json["guard"].as_str().unwrap();
+    assert_eq!(
+        guard, "0x0000000000000000000000000000000000000000",
+        "guard must default to null address when not set"
+    );
+}
+
+// ==========================================================================
+// Ported from Python test_safe_info_view: modules field is empty array for Safe 1
+// ==========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn safe_info_modules_empty_for_seeded_safe() {
+    let pool = test_pool().await;
+    clean_db(&pool).await;
+    seed_db(&pool).await;
+    let app = test_app(pool).await;
+
+    let (status, json) =
+        response_json(app, get("/api/v1/safes/0xAaAA000000000000000000000000000000000000/")).await;
+
+    assert_eq!(status, StatusCode::OK);
+    let modules = json["modules"].as_array().expect("modules must be array");
+    assert!(modules.is_empty(), "Safe 1 has no modules, got: {modules:?}");
+}
+
+// ==========================================================================
+// Ported from Python test_safe_info_view: address is checksummed in response
+// ==========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn safe_info_address_is_checksummed() {
+    let pool = test_pool().await;
+    clean_db(&pool).await;
+    seed_db(&pool).await;
+    let app = test_app(pool).await;
+
+    // Request with lowercase
+    let (status, json) =
+        response_json(app, get("/api/v1/safes/0xaaaa000000000000000000000000000000000000/")).await;
+
+    assert_eq!(status, StatusCode::OK);
+    let addr = json["address"].as_str().unwrap();
+    // Must be a valid 42-char hex address starting with 0x
+    assert!(addr.starts_with("0x"), "address must start with 0x");
+    assert_eq!(addr.len(), 42, "address must be 42 chars");
+    // Must contain "aaaa" pattern (case-insensitive)
+    assert!(
+        addr.to_lowercase().contains("aaaa"),
+        "address should contain aaaa, got: {addr}"
+    );
+}
+
+// ==========================================================================
+// Ported from Python test_safe_creation_view: invalid address returns 422
+// ==========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn safe_creation_short_invalid_address_returns_422() {
+    let pool = test_pool().await;
+    let app = test_app(pool).await;
+
+    // Python tests "0x2A" as invalid
+    let (status, json) = response_json(app, get("/api/v1/safes/0x2A/creation/")).await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(json["code"], 1);
+}
+
+// ==========================================================================
+// Ported from Python test_safe_creation_view: response has camelCase fields
+// ==========================================================================
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn safe_creation_response_has_expected_fields() {

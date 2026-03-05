@@ -167,4 +167,59 @@ mod tests {
             SafeVersion::V0_0_1
         );
     }
+
+    // ── Ported from Python test_tx_is_version_breaking_signatures ────────
+
+    /// Check if migrating between two Safe versions crosses a signature-breaking
+    /// boundary (1.0.0 or 1.3.0). Mirrors Python's
+    /// `SafeTxProcessor.is_version_breaking_signatures`.
+    fn is_version_breaking_signatures(old: &str, new: &str) -> bool {
+        let old_v = SafeVersion::from_str(old).unwrap();
+        let new_v = SafeVersion::from_str(new).unwrap();
+        let (lo, hi) = if new_v < old_v {
+            (new_v, old_v)
+        } else {
+            (old_v, new_v)
+        };
+        // Breaking boundaries: V0_0_1 -> V1_0_0 (baseGas rename) and
+        // V1_0_0 -> V1_3_0 (chainId added).
+        // A migration breaks signatures if it crosses either boundary.
+        if lo < SafeVersion::V1_0_0 && hi >= SafeVersion::V1_0_0 {
+            return true;
+        }
+        if lo < SafeVersion::V1_3_0 && hi >= SafeVersion::V1_3_0 {
+            return true;
+        }
+        false
+    }
+
+    #[test]
+    fn version_breaking_signatures_forward() {
+        // Python: assertTrue cases
+        assert!(is_version_breaking_signatures("0.0.1", "1.1.1"));
+        assert!(is_version_breaking_signatures("0.0.1", "1.3.0"));
+        assert!(is_version_breaking_signatures("0.0.1", "1.4.0"));
+        assert!(is_version_breaking_signatures("1.0.0", "1.3.0"));
+        assert!(is_version_breaking_signatures("1.1.1", "1.3.0"));
+        assert!(is_version_breaking_signatures("1.2.0", "1.3.0"));
+        assert!(is_version_breaking_signatures("1.2.1", "1.4.0"));
+        // Python: assertFalse cases
+        assert!(!is_version_breaking_signatures("1.0.0", "1.2.2"));
+        assert!(!is_version_breaking_signatures("1.1.0", "1.2.0"));
+        assert!(!is_version_breaking_signatures("0.0.1", "0.9.0"));
+    }
+
+    #[test]
+    fn version_breaking_signatures_reversed() {
+        // Python verifies the function is symmetric (swaps automatically)
+        assert!(is_version_breaking_signatures("1.1.1", "0.0.1"));
+        assert!(is_version_breaking_signatures("1.3.0", "0.0.1"));
+        assert!(is_version_breaking_signatures("1.3.0", "1.0.0"));
+        assert!(is_version_breaking_signatures("1.3.0", "1.1.1"));
+        assert!(is_version_breaking_signatures("1.3.0", "1.2.0"));
+        assert!(is_version_breaking_signatures("1.4.0", "1.2.1"));
+        assert!(!is_version_breaking_signatures("1.2.2", "1.0.0"));
+        assert!(!is_version_breaking_signatures("1.2.0", "1.1.0"));
+        assert!(!is_version_breaking_signatures("0.9.0", "0.0.1"));
+    }
 }

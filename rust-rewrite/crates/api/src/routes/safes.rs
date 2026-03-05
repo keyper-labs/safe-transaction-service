@@ -19,7 +19,7 @@ use common::repositories::{
 #[serde(rename_all = "camelCase")]
 pub struct SafeInfoResponse {
     pub address: String,
-    pub nonce: String,
+    pub nonce: u64,
     pub threshold: u64,
     pub owners: Vec<String>,
     pub master_copy: String,
@@ -63,7 +63,7 @@ pub async fn safe_info(
         let threshold: u64 = s.threshold.to_string().parse().unwrap_or(0);
         SafeInfoResponse {
             address: to_checksum_hex(&s.address),
-            nonce: nonce.to_string(),
+            nonce,
             threshold,
             owners: s.owners.iter().map(|o| to_checksum_hex(o)).collect(),
             master_copy: to_checksum_hex(&s.master_copy),
@@ -84,7 +84,7 @@ pub async fn safe_info(
         // Safe exists in SafeContract but not yet indexed in SafeLastStatus
         SafeInfoResponse {
             address: to_checksum_hex(&addr_bytes),
-            nonce: "0".to_string(),
+            nonce: 0,
             threshold: 0,
             owners: vec![],
             master_copy: to_checksum_hex(&[0u8; 20]),
@@ -164,7 +164,7 @@ mod tests {
     fn safe_info_response_serializes_camel_case() {
         let resp = SafeInfoResponse {
             address: "0x0000000000000000000000000000000000000000".to_string(),
-            nonce: "0".to_string(),
+            nonce: 0,
             threshold: 1,
             owners: vec!["0x0000000000000000000000000000000000000001".to_string()],
             master_copy: "0x0000000000000000000000000000000000000000".to_string(),

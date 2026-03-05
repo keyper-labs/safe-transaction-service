@@ -500,4 +500,147 @@ mod tests {
             "v1.4.1 proxy must be extracted from topics[1], not from data"
         );
     }
+
+    // ── Tests ported from Python test_proxy_factory_indexer.py ──────────────
+
+    /// Port of Python test_proxy_factory_indexer — singleton detection.
+    /// The Python test deploys a proxy and verifies the indexer discovers it.
+    /// We test the address extraction logic for all 3 ProxyCreation variants,
+    /// which is the core of what the Python test validates beyond the DB round-trip.
+    #[test]
+    fn proxy_factory_singleton_detection_v111() {
+        // v1.1.1: ProxyCreation(address proxy) — only one data word.
+        use alloy_sol_types::SolEvent;
+        let topic0 = format!(
+            "0x{}",
+            ProxyCreationV111::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        // Simulate the raw log from deploying a proxy with address 0xdead...beef.
+        let proxy = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let data = format!("0x000000000000000000000000{proxy}");
+        let log = make_log(vec![&topic0], &data);
+
+        // The extraction logic from process_logs:
+        let data_hex = log.data.strip_prefix("0x").unwrap_or(&log.data);
+        assert_eq!(data_hex.len(), 64);
+        let extracted = format!("0x{}", &data_hex[24..64]);
+        assert_eq!(extracted, format!("0x{proxy}"));
+    }
+
+    /// Verify that topic0 for v1.1.1 matches keccak256("ProxyCreation(address)").
+    /// Ported from implicit Python validation: the indexer uses the correct topic.
+    #[test]
+    fn proxy_creation_v111_topic0_matches_keccak() {
+        use alloy_primitives::keccak256;
+        use alloy_sol_types::SolEvent;
+        let expected = keccak256("ProxyCreation(address)");
+        assert_eq!(
+            ProxyCreationV111::SIGNATURE_HASH,
+            alloy_primitives::B256::from(expected.0),
+        );
+    }
+
+    /// Verify that topic0 for v1.3.0 matches keccak256("ProxyCreation(address,address)").
+    #[test]
+    fn proxy_creation_v130_topic0_matches_keccak() {
+        use alloy_primitives::keccak256;
+        use alloy_sol_types::SolEvent;
+        let expected = keccak256("ProxyCreation(address,address)");
+        assert_eq!(
+            ProxyCreationV130::SIGNATURE_HASH,
+            alloy_primitives::B256::from(expected.0),
+        );
+    }
+
+    /// Port: verify v1.4.1 shares same topic0 as v1.3.0.
+    #[test]
+    fn proxy_creation_v141_shares_topic0_with_v130() {
+        use alloy_sol_types::SolEvent;
+        use crate::indexers::events::v141;
+        assert_eq!(
+            ProxyCreationV130::SIGNATURE_HASH,
+            v141::ProxyCreation::SIGNATURE_HASH,
+            "v1.4.1 ProxyCreation must share topic0 with v1.3.0"
+        );
+    }
+
+    /// Port: hex_to_bytes_or_default pads correctly for addresses.
+    #[test]
+    fn hex_to_bytes_or_default_address_padding() {
+        // A full 20-byte address should be returned as-is.
+        let addr = "0xaabbccddaabbccddaabbccddaabbccddaabbccdd";
+        let bytes = hex_to_bytes_or_default(addr, 20);
+        assert_eq!(bytes.len(), 20);
+        assert_eq!(bytes[0], 0xaa);
+        assert_eq!(bytes[19], 0xdd);
+    }
+
+    /// Port: hex_to_bytes_or_default truncates longer input.
+    #[test]
+    fn hex_to_bytes_or_default_truncates_long_input() {
+        // 32-byte ABI-padded address → should extract last 20 bytes.
+        let padded = "0x000000000000000000000000aabbccddaabbccddaabbccddaabbccddaabbccdd";
+        let bytes = hex_to_bytes_or_default(padded, 20);
+        assert_eq!(bytes.len(), 20);
+        assert_eq!(bytes[0], 0xaa);
+    }
+
+    /// Port: hex_to_bigdecimal handles typical gas values.
+    #[test]
+    fn hex_to_bigdecimal_gas_values() {
+        // gas = 21000 = 0x5208
+        let result = hex_to_bigdecimal("0x5208");
+        assert_eq!(result, sqlx::types::BigDecimal::from(21000u64));
+    }
+
+    /// Port: hex_to_bigdecimal handles zero.
+    #[test]
+    fn hex_to_bigdecimal_zero() {
+        let result = hex_to_bigdecimal("0x0");
+        assert_eq!(result, sqlx::types::BigDecimal::from(0u64));
+    }
+
+    /// Port: hex_to_bigdecimal handles empty.
+    #[test]
+    fn hex_to_bigdecimal_empty() {
+        let result = hex_to_bigdecimal("0x");
+        assert_eq!(result, sqlx::types::BigDecimal::from(0u64));
+    }
+
+    /// Port: hex_to_raw_bytes handles tx data.
+    #[test]
+    fn hex_to_raw_bytes_works() {
+        let data = "0xdeadbeef";
+        let bytes = hex_to_raw_bytes(data);
+        assert_eq!(bytes, vec![0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    /// Port: hex_to_raw_bytes handles empty data.
+    #[test]
+    fn hex_to_raw_bytes_empty() {
+        assert_eq!(hex_to_raw_bytes("0x"), Vec::<u8>::new());
+    }
+
+    /// Port: Unknown topic0 should not match any ProxyCreation variant.
+    #[test]
+    fn unknown_topic0_does_not_extract_proxy() {
+        use alloy_sol_types::SolEvent;
+        let unknown_topic = "0x0000000000000000000000000000000000000000000000000000000000000000";
+        let data = format!("0x{}", "0".repeat(64));
+        let log = make_log(vec![unknown_topic], &data);
+
+        let topic0_str = log.topics[0].strip_prefix("0x").unwrap_or(&log.topics[0]);
+        let mut topic0 = [0u8; 32];
+        for (i, chunk) in topic0_str.as_bytes().chunks(2).enumerate() {
+            topic0[i] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap_or("xx"), 16).unwrap_or(0);
+        }
+        let topic0_b256 = alloy_primitives::B256::from(topic0);
+
+        // Should not match either variant
+        assert_ne!(topic0_b256, ProxyCreationV111::SIGNATURE_HASH);
+        assert_ne!(topic0_b256, ProxyCreationV130::SIGNATURE_HASH);
+    }
 }

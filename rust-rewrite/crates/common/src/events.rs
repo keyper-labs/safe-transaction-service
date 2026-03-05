@@ -450,6 +450,177 @@ mod tests {
         assert!(!result, "disabled publisher should return false");
     }
 
+    // ── Ported from Python test_queue_service.py: event type serialization ──
+
+    /// Verify DELETED_MULTISIG_TRANSACTION serializes correctly.
+    /// Ported from Python QueueService event shape.
+    #[test]
+    fn test_deleted_multisig_serializes_correctly() {
+        let event = SafeEvent::DeletedMultisigTransaction {
+            address: "0xsafe".to_string(),
+            safe_tx_hash: "0xhash".to_string(),
+            chain_id: "1".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "DELETED_MULTISIG_TRANSACTION");
+        assert_eq!(json["address"], "0xsafe");
+        assert_eq!(json["safeTxHash"], "0xhash");
+        assert_eq!(json["chainId"], "1");
+    }
+
+    /// Verify NEW_CONFIRMATION serializes correctly.
+    #[test]
+    fn test_new_confirmation_serializes_correctly() {
+        let event = SafeEvent::NewConfirmation {
+            address: "0xsafe".to_string(),
+            owner: "0xowner".to_string(),
+            safe_tx_hash: "0xhash".to_string(),
+            chain_id: "1".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "NEW_CONFIRMATION");
+        assert_eq!(json["owner"], "0xowner");
+        assert_eq!(json["safeTxHash"], "0xhash");
+    }
+
+    /// Verify OUTGOING_ETHER serializes correctly.
+    #[test]
+    fn test_outgoing_ether_serializes_correctly() {
+        let event = SafeEvent::OutgoingEther {
+            address: "0xsender".to_string(),
+            tx_hash: "0xtxhash".to_string(),
+            value: "500000000000000000".to_string(),
+            chain_id: "1".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "OUTGOING_ETHER");
+        assert_eq!(json["value"], "500000000000000000");
+        assert_eq!(json["txHash"], "0xtxhash");
+    }
+
+    /// Verify OUTGOING_TOKEN (ERC20) serializes with value, without tokenId.
+    #[test]
+    fn test_outgoing_token_erc20_serializes_correctly() {
+        let event = SafeEvent::OutgoingToken {
+            address: "0xsender".to_string(),
+            token_address: "0xtoken".to_string(),
+            tx_hash: "0xtxhash".to_string(),
+            value: Some("1000".to_string()),
+            token_id: None,
+            chain_id: "1".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "OUTGOING_TOKEN");
+        assert_eq!(json["tokenAddress"], "0xtoken");
+        assert_eq!(json["value"], "1000");
+        assert!(json.get("tokenId").is_none(), "tokenId should be absent for ERC20");
+    }
+
+    /// Verify OUTGOING_TOKEN (ERC721) serializes with tokenId, without value.
+    #[test]
+    fn test_outgoing_token_erc721_serializes_correctly() {
+        let event = SafeEvent::OutgoingToken {
+            address: "0xsender".to_string(),
+            token_address: "0xnft".to_string(),
+            tx_hash: "0xtxhash".to_string(),
+            value: None,
+            token_id: Some("99".to_string()),
+            chain_id: "1".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "OUTGOING_TOKEN");
+        assert!(json.get("value").is_none(), "value should be absent for ERC721");
+        assert_eq!(json["tokenId"], "99");
+    }
+
+    /// Verify MESSAGE_CREATED serializes correctly.
+    #[test]
+    fn test_message_created_serializes_correctly() {
+        let event = SafeEvent::MessageCreated {
+            address: "0xsafe".to_string(),
+            message_hash: "0xmsghash".to_string(),
+            chain_id: "1".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "MESSAGE_CREATED");
+        assert_eq!(json["messageHash"], "0xmsghash");
+    }
+
+    /// Verify MESSAGE_CONFIRMATION serializes correctly.
+    #[test]
+    fn test_message_confirmation_serializes_correctly() {
+        let event = SafeEvent::MessageConfirmation {
+            address: "0xsafe".to_string(),
+            message_hash: "0xmsghash".to_string(),
+            chain_id: "1".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "MESSAGE_CONFIRMATION");
+        assert_eq!(json["messageHash"], "0xmsghash");
+    }
+
+    /// Verify all event types can round-trip through serde.
+    #[test]
+    fn test_all_event_types_round_trip() {
+        let events: Vec<SafeEvent> = vec![
+            SafeEvent::SafeCreated {
+                address: "0xa".into(), tx_hash: "0xb".into(),
+                block_number: 1, chain_id: "1".into(),
+            },
+            SafeEvent::ExecutedMultisigTransaction {
+                address: "0xa".into(), safe_tx_hash: "0xb".into(),
+                tx_hash: "0xc".into(), failed: "false".into(), chain_id: "1".into(),
+            },
+            SafeEvent::PendingMultisigTransaction {
+                address: "0xa".into(), safe_tx_hash: "0xb".into(), chain_id: "1".into(),
+            },
+            SafeEvent::DeletedMultisigTransaction {
+                address: "0xa".into(), safe_tx_hash: "0xb".into(), chain_id: "1".into(),
+            },
+            SafeEvent::NewConfirmation {
+                address: "0xa".into(), owner: "0xo".into(),
+                safe_tx_hash: "0xb".into(), chain_id: "1".into(),
+            },
+            SafeEvent::IncomingEther {
+                address: "0xa".into(), tx_hash: "0xb".into(),
+                value: "1".into(), chain_id: "1".into(),
+            },
+            SafeEvent::OutgoingEther {
+                address: "0xa".into(), tx_hash: "0xb".into(),
+                value: "1".into(), chain_id: "1".into(),
+            },
+            SafeEvent::IncomingToken {
+                address: "0xa".into(), token_address: "0xt".into(),
+                tx_hash: "0xb".into(), value: Some("1".into()),
+                token_id: None, chain_id: "1".into(),
+            },
+            SafeEvent::OutgoingToken {
+                address: "0xa".into(), token_address: "0xt".into(),
+                tx_hash: "0xb".into(), value: None,
+                token_id: Some("1".into()), chain_id: "1".into(),
+            },
+            SafeEvent::ModuleTransaction {
+                address: "0xa".into(), module: "0xm".into(),
+                tx_hash: "0xb".into(), chain_id: "1".into(),
+            },
+            SafeEvent::MessageCreated {
+                address: "0xa".into(), message_hash: "0xb".into(), chain_id: "1".into(),
+            },
+            SafeEvent::MessageConfirmation {
+                address: "0xa".into(), message_hash: "0xb".into(), chain_id: "1".into(),
+            },
+            SafeEvent::ReorgDetected {
+                block_number: 100, chain_id: "1".into(),
+            },
+        ];
+
+        for event in &events {
+            let json_str = serde_json::to_string(event).unwrap();
+            let round_tripped: SafeEvent = serde_json::from_str(&json_str).unwrap();
+            assert_eq!(event, &round_tripped, "round-trip failed for: {json_str}");
+        }
+    }
+
     #[ignore = "requires RabbitMQ"]
     #[tokio::test]
     async fn test_publish_to_rabbitmq() {

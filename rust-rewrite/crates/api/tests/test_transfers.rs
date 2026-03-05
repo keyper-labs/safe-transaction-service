@@ -540,6 +540,321 @@ async fn test_module_txs_returns_one_seeded_module_tx() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Ported from Python test_incoming_transfers_view: count=0 for empty safe
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_incoming_transfers_empty_for_unknown_safe() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{UNKNOWN_ADDR}/incoming-transfers/"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert_eq!(body["count"].as_i64().unwrap(), 0);
+    let results = body["results"].as_array().unwrap();
+    assert!(results.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_incoming_transfers_view: 422 for invalid address
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_incoming_transfers_invalid_address_returns_422() {
+    let pool = helpers::test_pool().await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/safes/0xinvalid/incoming-transfers/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 422);
+    assert_eq!(body["code"].as_u64().unwrap(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_transfers_view: response has camelCase fields
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_response_has_camel_case_fields() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/safes/{SAFE_ADDR}/transfers/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(!results.is_empty(), "should have transfers");
+
+    // Verify all camelCase field names from Python TransferResponseSerializer
+    let transfer = &results[0];
+    let json_str = serde_json::to_string(transfer).unwrap();
+    assert!(json_str.contains("executionDate"), "missing executionDate in JSON");
+    assert!(json_str.contains("blockNumber"), "missing blockNumber in JSON");
+    assert!(json_str.contains("transactionHash"), "missing transactionHash in JSON");
+    assert!(json_str.contains("transferId"), "missing transferId in JSON");
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_transfers_view: value is a string not number
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_value_is_string() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/safes/{SAFE_ADDR}/transfers/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+
+    for transfer in results {
+        // value can be null for ERC721 but if present must be string
+        if let Some(val) = transfer.get("value") {
+            if !val.is_null() {
+                assert!(
+                    val.is_string(),
+                    "transfer value must be a string, got: {val}"
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_all_transactions_executed: unexecuted multisig txs
+// should not appear in all-transactions (no ethereum_tx_id)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_all_transactions_does_not_include_unexecuted() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/all-transactions/"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    // The pending multisig tx (0x1111) has no ethereum_tx_id so it should NOT be
+    // in all-transactions. Only entries from history_saferelevanttransaction.
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 3, "only 3 relevant txs (not the pending one)");
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_all_transactions_view: each item has transfers array
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_all_transactions_each_item_has_transfers_array() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/all-transactions/"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+
+    for item in results {
+        assert!(
+            item["transfers"].is_array(),
+            "each all-transactions item must have a transfers array"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_all_transactions_view: pagination with limit + offset
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_all_transactions_pagination_limit_and_offset() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // limit=2, offset=0 — should return 2 results, count=3
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/all-transactions/?limit=2&offset=0"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "limit=2 must return exactly 2 results");
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        3,
+        "total count should be 3"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_get_module_transactions: response shape validation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_response_has_expected_fields() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/module-transactions/"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(!results.is_empty(), "should have at least 1 module tx");
+
+    let tx = &results[0];
+    // Verify camelCase fields from Python ModuleTransactionResponseSerializer
+    assert!(tx.get("safe").is_some(), "missing safe");
+    assert!(tx.get("module").is_some(), "missing module");
+    assert!(tx.get("to").is_some(), "missing to");
+    assert!(tx.get("value").is_some(), "missing value");
+    assert!(tx.get("operation").is_some(), "missing operation");
+    assert!(tx.get("isSuccessful").is_some(), "missing isSuccessful");
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_get_module_transactions: isSuccessful = !failed
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_is_successful_true_when_not_failed() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/module-transactions/"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+
+    // Seeded module tx has failed=FALSE, so isSuccessful must be true
+    assert_eq!(
+        results[0]["isSuccessful"].as_bool().unwrap(),
+        true,
+        "seeded module tx has failed=FALSE, isSuccessful must be true"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Ported from Python test_get_module_transactions: Safe 2 has no module txs
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_empty_for_safe2() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE2_ADDR}/module-transactions/"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["count"].as_i64().unwrap(),
+        0,
+        "Safe 2 should have no module transactions"
+    );
+}
+
 /// GET /api/v1/safes/0x2222.../transfers/ — Safe 2 has no transfers.
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
