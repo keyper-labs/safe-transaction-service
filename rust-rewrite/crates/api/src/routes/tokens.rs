@@ -17,16 +17,19 @@ use common::repositories::token::TokenRepo;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenResponse {
+    #[serde(rename = "type")]
+    pub token_type: String,
     pub address: String,
     pub name: String,
     pub symbol: String,
-    pub decimals: i32,
+    pub decimals: Option<i32>,
     pub logo_uri: Option<String>,
     pub trusted: bool,
 }
 
 fn token_to_response(t: &common::models::token::Token) -> TokenResponse {
     TokenResponse {
+        token_type: t.token_type().to_string(),
         address: to_checksum_hex(&t.address),
         name: t.name.clone(),
         symbol: t.symbol.clone(),
@@ -76,7 +79,7 @@ pub async fn get_token(
         Err(_) => {
             return code_error(
                 1,
-                "Checksum address validation failed",
+                "Invalid ethereum address",
                 vec![serde_json::Value::String(address)],
             )
             .into_response()
@@ -98,10 +101,11 @@ mod tests {
     #[test]
     fn token_response_serializes_camel_case() {
         let resp = TokenResponse {
+            token_type: "ERC20".to_string(),
             address: "0x0000000000000000000000000000000000000000".to_string(),
             name: "Test Token".to_string(),
             symbol: "TT".to_string(),
-            decimals: 18,
+            decimals: Some(18),
             logo_uri: Some("https://example.com/logo.png".to_string()),
             trusted: true,
         };
@@ -109,5 +113,22 @@ mod tests {
         assert!(json.contains("\"logoUri\""));
         assert!(json.contains("\"decimals\""));
         assert!(json.contains("\"trusted\""));
+        assert!(json.contains("\"type\":\"ERC20\""));
+    }
+
+    #[test]
+    fn token_response_erc721_has_null_decimals() {
+        let resp = TokenResponse {
+            token_type: "ERC721".to_string(),
+            address: "0x0000000000000000000000000000000000000000".to_string(),
+            name: "CryptoKitties".to_string(),
+            symbol: "CK".to_string(),
+            decimals: None,
+            logo_uri: None,
+            trusted: false,
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"type\":\"ERC721\""));
+        assert!(json.contains("\"decimals\":null"));
     }
 }

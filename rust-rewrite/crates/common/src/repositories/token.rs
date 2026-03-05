@@ -32,7 +32,7 @@ impl<'a> TokenRepo<'a> {
         address: &[u8],
         name: &str,
         symbol: &str,
-        decimals: i32,
+        decimals: Option<i32>,
         logo_uri: Option<&str>,
     ) -> Result<Token, AppError> {
         let token = sqlx::query_as::<_, Token>(
