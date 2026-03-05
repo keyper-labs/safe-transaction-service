@@ -2,10 +2,12 @@ pub mod about;
 pub mod health;
 pub mod multisig_txs;
 pub mod owners;
+pub mod safe_messages;
 pub mod safes;
+pub mod tokens;
 pub mod transactions;
 
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use axum::Router;
 
 use crate::state::AppState;
@@ -71,6 +73,33 @@ pub fn v1_router() -> Router<AppState> {
         .route(
             "/safes/{address}/module-transactions/",
             get(transactions::list_module_txs),
+        )
+        // Safe messages
+        .route(
+            "/safes/{address}/messages/",
+            get(safe_messages::list_messages).post(safe_messages::create_message),
+        )
+        .route(
+            "/messages/{message_hash}/",
+            get(safe_messages::get_message),
+        )
+        .route(
+            "/messages/{message_hash}/signatures/",
+            post(safe_messages::add_signature),
+        )
+        // Tokens
+        .route(
+            "/tokens/",
+            get(tokens::list_tokens),
+        )
+        .route(
+            "/tokens/{address}/",
+            get(tokens::get_token),
+        )
+        // Balances
+        .route(
+            "/safes/{address}/balances/",
+            get(safes::safe_balances),
         )
 }
 

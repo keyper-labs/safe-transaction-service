@@ -35,10 +35,14 @@ async fn main() -> anyhow::Result<()> {
         "worker starting"
     );
 
+    let redis = redis::Client::open(config.redis_url.as_str())
+        .context("failed to create Redis client")?;
+
     let state = WorkerState {
         pool,
         config: Arc::new(config),
         rpc,
+        redis,
     };
     let monitor = build_monitor(state)?;
 

@@ -1,10 +1,12 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use apalis::prelude::Data;
 
 use common::config::AppConfig;
+use common::lock::DistributedLock;
 use indexer::block_range::BlockRangeConfig;
 use indexer::indexers::erc20::Erc20EventsIndexer;
 use indexer::indexers::safe_events::SafeEventsIndexer;
@@ -18,6 +20,8 @@ pub struct WorkerState {
     pub config: Arc<AppConfig>,
     /// RPC client for blockchain queries. `None` when `ETHEREUM_NODE_URL` is not set.
     pub rpc: Option<Arc<RpcClient>>,
+    /// Redis client for distributed locking.
+    pub redis: redis::Client,
 }
 
 impl std::fmt::Debug for WorkerState {
@@ -49,213 +53,269 @@ pub async fn index_safe_events(
     _job: IndexSafeEventsJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
-    if !state.config.eth_l2_network {
-        tracing::debug!("index_safe_events: skipped (not in L2 mode)");
-        return Ok(());
-    }
+    let lock = DistributedLock::new(
+        state.redis.clone(),
+        "index_safe_events",
+        Duration::from_secs(300),
+    );
+    let result = lock.run_exclusive(|| async {
+        if !state.config.eth_l2_network {
+            tracing::debug!("index_safe_events: skipped (not in L2 mode)");
+            return Ok(());
+        }
 
-    let Some(ref rpc) = state.rpc else {
-        tracing::warn!("index_safe_events: no RPC client configured (ETHEREUM_NODE_URL not set)");
-        return Ok(());
-    };
+        let Some(ref rpc) = state.rpc else {
+            tracing::warn!("index_safe_events: no RPC client configured (ETHEREUM_NODE_URL not set)");
+            return Ok(());
+        };
 
-    // Query known Safe addresses from the database.
-    let addresses: Vec<String> = sqlx::query_scalar(
-        "SELECT encode(address, 'hex') FROM history_safecontract LIMIT 1000",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|e| format!("failed to fetch Safe addresses: {e}"))?
-    .into_iter()
-    .map(|hex: String| format!("0x{hex}"))
-    .collect();
-
-    if addresses.is_empty() {
-        tracing::debug!("index_safe_events: no Safe contracts to index");
-        return Ok(());
-    }
-
-    let indexer = SafeEventsIndexer {
-        client: Arc::clone(rpc),
-        pool: state.pool.clone(),
-        config: BlockRangeConfig {
-            confirmations: state.config.eth_reorg_blocks,
-            ..Default::default()
-        },
-    };
-
-    // Determine the block range to scan.
-    let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
-
-    // Fetch the last scanned block from the database (0 if never scanned).
-    // block_number is INTEGER (INT4), so decode as i32 then widen to u64.
-    let last_scanned: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(block_number), 0) FROM history_internaltx",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .map_err(|e| format!("failed to query last scanned block: {e}"))?;
-    let last_scanned = last_scanned as u64;
-
-    let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
-        tracing::debug!("index_safe_events: already up to date");
-        return Ok(());
-    };
-
-    let logs = indexer
-        .find_safe_logs(&addresses, from, to)
+        // Query known Safe addresses from the database.
+        let addresses: Vec<String> = sqlx::query_scalar(
+            "SELECT encode(address, 'hex') FROM history_safecontract LIMIT 1000",
+        )
+        .fetch_all(&state.pool)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("failed to fetch Safe addresses: {e}"))?
+        .into_iter()
+        .map(|hex: String| format!("0x{hex}"))
+        .collect();
 
-    let mut processed = 0usize;
-    for log in &logs {
-        indexer
-            .process_log(log, &state.pool)
+        if addresses.is_empty() {
+            tracing::debug!("index_safe_events: no Safe contracts to index");
+            return Ok(());
+        }
+
+        let indexer = SafeEventsIndexer {
+            client: Arc::clone(rpc),
+            pool: state.pool.clone(),
+            config: BlockRangeConfig {
+                confirmations: state.config.eth_reorg_blocks,
+                ..Default::default()
+            },
+        };
+
+        // Determine the block range to scan.
+        let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
+
+        // Fetch the last scanned block from the database (0 if never scanned).
+        // block_number is INTEGER (INT4), so decode as i32 then widen to u64.
+        let last_scanned: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(block_number), 0) FROM history_internaltx",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|e| format!("failed to query last scanned block: {e}"))?;
+        let last_scanned = last_scanned as u64;
+
+        let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
+            tracing::debug!("index_safe_events: already up to date");
+            return Ok(());
+        };
+
+        let logs = indexer
+            .find_safe_logs(&addresses, from, to)
             .await
             .map_err(|e| e.to_string())?;
-        processed += 1;
-    }
 
-    tracing::info!(from, to, logs = logs.len(), processed, "index_safe_events: completed scan");
-    Ok(())
+        let mut processed = 0usize;
+        for log in &logs {
+            indexer
+                .process_log(log, &state.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            processed += 1;
+        }
+
+        tracing::info!(from, to, logs = logs.len(), processed, "index_safe_events: completed scan");
+        Ok(())
+    }).await;
+    match result {
+        Some(inner) => inner,
+        None => {
+            tracing::debug!("index_safe_events: skipped (lock held by another instance)");
+            Ok(())
+        }
+    }
 }
 
 pub async fn index_erc20_events(
     _job: IndexErc20EventsJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
-    let Some(ref rpc) = state.rpc else {
-        tracing::warn!("index_erc20_events: no RPC client configured (ETHEREUM_NODE_URL not set)");
-        return Ok(());
-    };
+    let lock = DistributedLock::new(
+        state.redis.clone(),
+        "index_erc20_events",
+        Duration::from_secs(300),
+    );
+    let result = lock.run_exclusive(|| async {
+        let Some(ref rpc) = state.rpc else {
+            tracing::warn!("index_erc20_events: no RPC client configured (ETHEREUM_NODE_URL not set)");
+            return Ok(());
+        };
 
-    let indexer = Erc20EventsIndexer {
-        client: Arc::clone(rpc),
-        pool: state.pool.clone(),
-        config: BlockRangeConfig {
-            confirmations: state.config.eth_reorg_blocks,
-            ..Default::default()
-        },
-    };
+        let indexer = Erc20EventsIndexer {
+            client: Arc::clone(rpc),
+            pool: state.pool.clone(),
+            config: BlockRangeConfig {
+                confirmations: state.config.eth_reorg_blocks,
+                ..Default::default()
+            },
+        };
 
-    let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
-    let last_scanned = indexer
-        .get_last_scanned_block()
-        .await
-        .map_err(|e| e.to_string())?;
+        let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
+        let last_scanned = indexer
+            .get_last_scanned_block()
+            .await
+            .map_err(|e| e.to_string())?;
 
-    let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
-        tracing::debug!("index_erc20_events: already up to date");
-        return Ok(());
-    };
+        let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
+            tracing::debug!("index_erc20_events: already up to date");
+            return Ok(());
+        };
 
-    let logs = indexer
-        .find_transfer_logs(from, to)
-        .await
-        .map_err(|e| e.to_string())?;
+        let logs = indexer
+            .find_transfer_logs(from, to)
+            .await
+            .map_err(|e| e.to_string())?;
 
-    let inserted = indexer
-        .process_logs(logs)
-        .await
-        .map_err(|e| e.to_string())?;
+        let inserted = indexer
+            .process_logs(logs)
+            .await
+            .map_err(|e| e.to_string())?;
 
-    // Update the indexing status so the next run picks up where we left off.
-    indexer
-        .update_last_scanned_block(to)
-        .await
-        .map_err(|e| e.to_string())?;
+        // Update the indexing status so the next run picks up where we left off.
+        indexer
+            .update_last_scanned_block(to)
+            .await
+            .map_err(|e| e.to_string())?;
 
-    tracing::info!(from, to, inserted, "index_erc20_events: completed scan");
-    Ok(())
+        tracing::info!(from, to, inserted, "index_erc20_events: completed scan");
+        Ok(())
+    }).await;
+    match result {
+        Some(inner) => inner,
+        None => {
+            tracing::debug!("index_erc20_events: skipped (lock held by another instance)");
+            Ok(())
+        }
+    }
 }
 
 pub async fn index_new_proxies(
     _job: IndexNewProxiesJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
-    let Some(ref rpc) = state.rpc else {
-        tracing::warn!("index_new_proxies: no RPC client configured (ETHEREUM_NODE_URL not set)");
-        return Ok(());
-    };
+    let lock = DistributedLock::new(
+        state.redis.clone(),
+        "index_new_proxies",
+        Duration::from_secs(300),
+    );
+    let result = lock.run_exclusive(|| async {
+        let Some(ref rpc) = state.rpc else {
+            tracing::warn!("index_new_proxies: no RPC client configured (ETHEREUM_NODE_URL not set)");
+            return Ok(());
+        };
 
-    // Fetch ProxyFactory addresses from the database.
-    let factory_addresses: Vec<String> = sqlx::query_scalar(
-        "SELECT encode(address, 'hex') FROM history_proxyfactory WHERE tx_block_number IS NOT NULL LIMIT 100",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|e| format!("failed to fetch ProxyFactory addresses: {e}"))?
-    .into_iter()
-    .map(|hex: String| format!("0x{hex}"))
-    .collect();
+        // Fetch ProxyFactory addresses from the database.
+        let factory_addresses: Vec<String> = sqlx::query_scalar(
+            "SELECT encode(address, 'hex') FROM history_proxyfactory WHERE tx_block_number IS NOT NULL LIMIT 100",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| format!("failed to fetch ProxyFactory addresses: {e}"))?
+        .into_iter()
+        .map(|hex: String| format!("0x{hex}"))
+        .collect();
 
-    if factory_addresses.is_empty() {
-        tracing::debug!("index_new_proxies: no ProxyFactory contracts to monitor");
-        return Ok(());
+        if factory_addresses.is_empty() {
+            tracing::debug!("index_new_proxies: no ProxyFactory contracts to monitor");
+            return Ok(());
+        }
+
+        let indexer = ProxyFactoryIndexer {
+            client: Arc::clone(rpc),
+            pool: state.pool.clone(),
+            addresses: factory_addresses,
+            config: BlockRangeConfig {
+                confirmations: state.config.eth_reorg_blocks,
+                ..Default::default()
+            },
+        };
+
+        let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
+
+        // Fetch last scanned block for proxy factory indexing.
+        // tx_block_number is INTEGER (INT4), so decode as i32 then widen to u64.
+        let last_scanned: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MIN(tx_block_number), 0) FROM history_proxyfactory WHERE tx_block_number IS NOT NULL",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|e| format!("failed to query proxy factory last block: {e}"))?;
+        let last_scanned = last_scanned as u64;
+
+        let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
+            tracing::debug!("index_new_proxies: already up to date");
+            return Ok(());
+        };
+
+        let logs = indexer.find_logs(from, to).await.map_err(|e| e.to_string())?;
+        let processed = indexer.process_logs(logs).await.map_err(|e| e.to_string())?;
+
+        tracing::info!(from, to, processed, "index_new_proxies: completed scan");
+        Ok(())
+    }).await;
+    match result {
+        Some(inner) => inner,
+        None => {
+            tracing::debug!("index_new_proxies: skipped (lock held by another instance)");
+            Ok(())
+        }
     }
-
-    let indexer = ProxyFactoryIndexer {
-        client: Arc::clone(rpc),
-        pool: state.pool.clone(),
-        addresses: factory_addresses,
-        config: BlockRangeConfig {
-            confirmations: state.config.eth_reorg_blocks,
-            ..Default::default()
-        },
-    };
-
-    let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
-
-    // Fetch last scanned block for proxy factory indexing.
-    // tx_block_number is INTEGER (INT4), so decode as i32 then widen to u64.
-    let last_scanned: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MIN(tx_block_number), 0) FROM history_proxyfactory WHERE tx_block_number IS NOT NULL",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .map_err(|e| format!("failed to query proxy factory last block: {e}"))?;
-    let last_scanned = last_scanned as u64;
-
-    let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
-        tracing::debug!("index_new_proxies: already up to date");
-        return Ok(());
-    };
-
-    let logs = indexer.find_logs(from, to).await.map_err(|e| e.to_string())?;
-    let processed = indexer.process_logs(logs).await.map_err(|e| e.to_string())?;
-
-    tracing::info!(from, to, processed, "index_new_proxies: completed scan");
-    Ok(())
 }
 
 pub async fn check_reorgs(
     _job: CheckReorgsJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
-    let Some(ref rpc) = state.rpc else {
-        tracing::warn!("check_reorgs: no RPC client configured (ETHEREUM_NODE_URL not set)");
-        return Ok(());
-    };
+    let lock = DistributedLock::new(
+        state.redis.clone(),
+        "check_reorgs",
+        Duration::from_secs(600),
+    );
+    let result = lock.run_exclusive(|| async {
+        let Some(ref rpc) = state.rpc else {
+            tracing::warn!("check_reorgs: no RPC client configured (ETHEREUM_NODE_URL not set)");
+            return Ok(());
+        };
 
-    let service = indexer::reorg::ReorgService {
-        client: Arc::clone(rpc),
-        pool: state.pool.clone(),
-        eth_reorg_blocks: state.config.eth_reorg_blocks,
-        eth_reorg_rewind_blocks: 10,
-    };
+        let service = indexer::reorg::ReorgService {
+            client: Arc::clone(rpc),
+            pool: state.pool.clone(),
+            eth_reorg_blocks: state.config.eth_reorg_blocks,
+            eth_reorg_rewind_blocks: 10,
+        };
 
-    match service.run().await {
-        Ok(Some(block)) => {
-            tracing::info!(reorg_block = block, "check_reorgs: reorg detected and recovered");
-            Ok(())
+        match service.run().await {
+            Ok(Some(block)) => {
+                tracing::info!(reorg_block = block, "check_reorgs: reorg detected and recovered");
+                Ok(())
+            }
+            Ok(None) => {
+                tracing::debug!("check_reorgs: no reorg detected");
+                Ok(())
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "check_reorgs: failed");
+                Err(e.to_string())
+            }
         }
-        Ok(None) => {
-            tracing::debug!("check_reorgs: no reorg detected");
+    }).await;
+    match result {
+        Some(inner) => inner,
+        None => {
+            tracing::debug!("check_reorgs: skipped (lock held by another instance)");
             Ok(())
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "check_reorgs: failed");
-            Err(e.to_string())
         }
     }
 }

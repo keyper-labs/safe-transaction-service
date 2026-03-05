@@ -6,5 +6,7 @@ pub mod multisig_confirmation;
 pub mod multisig_transaction;
 pub mod safe_contract;
 pub mod safe_last_status;
+pub mod safe_message;
 pub mod safe_relevant_transaction;
+pub mod token;
 pub mod transfer;

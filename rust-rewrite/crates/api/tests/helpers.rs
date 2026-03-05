@@ -23,6 +23,13 @@ pub async fn test_pool() -> PgPool {
 
 /// Truncate all seeded tables so each test starts clean.
 pub async fn clean_db(pool: &PgPool) {
+    // Truncate safe messages tables if they exist (ignore errors)
+    let _ = sqlx::query(
+        "TRUNCATE history_safemessageconfirmation, history_safemessage CASCADE",
+    )
+    .execute(pool)
+    .await;
+
     sqlx::query(
         "TRUNCATE
             history_multisigconfirmation,
@@ -34,7 +41,8 @@ pub async fn clean_db(pool: &PgPool) {
             history_safecontract,
             history_internaltx,
             history_ethereumtx,
-            history_ethereumblock
+            history_ethereumblock,
+            tokens_token
          CASCADE",
     )
     .execute(pool)

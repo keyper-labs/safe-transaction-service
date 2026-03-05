@@ -6,6 +6,8 @@ use axum::{
 };
 use serde::Serialize;
 
+use std::collections::HashMap;
+
 use crate::{
     address::{parse_address, to_checksum_hex},
     errors::{code_error, ApiError},
@@ -13,6 +15,7 @@ use crate::{
 };
 use common::repositories::{
     safe_contract::SafeContractRepo, safe_last_status::SafeLastStatusRepo,
+    token::TokenRepo,
 };
 
 #[derive(Serialize)]
@@ -156,6 +159,124 @@ pub async fn safe_creation(
     (StatusCode::OK, Json(response)).into_response()
 }
 
+// ── Balance types and handler ────────────────────────────────────────────────
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BalanceTokenInfo {
+    pub name: String,
+    pub symbol: String,
+    pub decimals: i32,
+    pub logo_uri: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BalanceResponse {
+    pub token_address: Option<String>,
+    pub token: Option<BalanceTokenInfo>,
+    pub balance: String,
+}
+
+/// GET /api/v1/safes/{address}/balances/ — ERC-20 balances for a Safe
+pub async fn safe_balances(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+) -> impl IntoResponse {
+    let addr_bytes = match parse_address(&address) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Checksum address validation failed",
+                vec![serde_json::Value::String(address)],
+            )
+            .into_response()
+        }
+    };
+
+    // Verify Safe exists
+    let sc_repo = SafeContractRepo { pool: &state.db };
+    match sc_repo.find_by_address(&addr_bytes).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    }
+
+    // Get unique token addresses from ERC20 transfers for this Safe
+    let token_addresses: Vec<Vec<u8>> = match sqlx::query_as::<_, (Vec<u8>,)>(
+        r#"
+        SELECT DISTINCT address
+        FROM history_erc20transfer
+        WHERE _from = $1 OR "to" = $1
+        "#,
+    )
+    .bind(addr_bytes.as_slice())
+    .fetch_all(state.db.as_ref())
+    .await
+    {
+        Ok(rows) => rows.into_iter().map(|(a,)| a).collect(),
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    // Load token metadata for known tokens
+    let token_repo = TokenRepo { pool: &state.db };
+    let tokens = match token_repo.find_by_addresses(&token_addresses).await {
+        Ok(t) => t,
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+    let token_map: HashMap<Vec<u8>, _> = tokens.into_iter().map(|t| (t.address.clone(), t)).collect();
+
+    // Build response: ETH balance first, then ERC20 balances
+    let mut results = Vec::with_capacity(token_addresses.len() + 1);
+
+    // Native ETH balance — TODO: wire eth_getBalance via RPC when node URL is configured
+    results.push(BalanceResponse {
+        token_address: None,
+        token: None,
+        balance: "0".to_string(),
+    });
+
+    // ERC20 token balances
+    for addr in &token_addresses {
+        // Compute net balance from transfers: sum(incoming) - sum(outgoing)
+        let balance_str = match sqlx::query_as::<_, (sqlx::types::BigDecimal,)>(
+            r#"
+            SELECT COALESCE(
+                (SELECT COALESCE(SUM(value), 0) FROM history_erc20transfer
+                 WHERE "to" = $1 AND address = $2)
+                -
+                (SELECT COALESCE(SUM(value), 0) FROM history_erc20transfer
+                 WHERE _from = $1 AND address = $2)
+            , 0)
+            "#,
+        )
+        .bind(addr_bytes.as_slice())
+        .bind(addr.as_slice())
+        .fetch_one(state.db.as_ref())
+        .await
+        {
+            Ok((val,)) => val.to_plain_string(),
+            Err(_) => "0".to_string(),
+        };
+
+        let token_info = token_map.get(addr).map(|t| BalanceTokenInfo {
+            name: t.name.clone(),
+            symbol: t.symbol.clone(),
+            decimals: t.decimals,
+            logo_uri: t.logo_uri.clone(),
+        });
+
+        results.push(BalanceResponse {
+            token_address: Some(to_checksum_hex(addr)),
+            token: token_info,
+            balance: balance_str,
+        });
+    }
+
+    (StatusCode::OK, Json(results)).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +317,35 @@ mod tests {
         assert!(json.contains("\"transactionHash\""));
         assert!(json.contains("\"factoryAddress\""));
         assert!(json.contains("\"saltNonce\""));
+    }
+
+    #[test]
+    fn balance_response_serializes_camel_case() {
+        let resp = BalanceResponse {
+            token_address: Some("0x0000000000000000000000000000000000000001".to_string()),
+            token: Some(BalanceTokenInfo {
+                name: "Test Token".to_string(),
+                symbol: "TT".to_string(),
+                decimals: 18,
+                logo_uri: None,
+            }),
+            balance: "1000000000000000000".to_string(),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"tokenAddress\""));
+        assert!(json.contains("\"logoUri\""));
+        assert!(json.contains("\"balance\""));
+    }
+
+    #[test]
+    fn balance_response_eth_has_null_token() {
+        let resp = BalanceResponse {
+            token_address: None,
+            token: None,
+            balance: "0".to_string(),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"tokenAddress\":null"));
+        assert!(json.contains("\"token\":null"));
     }
 }

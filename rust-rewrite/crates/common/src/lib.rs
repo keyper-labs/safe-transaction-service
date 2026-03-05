@@ -2,6 +2,7 @@ pub mod config;
 pub mod db;
 pub mod errors;
 pub mod events;
+pub mod lock;
 pub mod logging;
 pub mod models;
 pub mod redis_client;

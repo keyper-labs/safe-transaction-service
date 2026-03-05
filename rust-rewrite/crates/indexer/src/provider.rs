@@ -91,7 +91,7 @@ impl RpcClient {
     }
 
     /// Send a JSON-RPC request and return the `result` field.
-    async fn call(
+    pub async fn call_raw(
         &self,
         method: &str,
         params: serde_json::Value,
@@ -121,7 +121,7 @@ impl RpcClient {
 
     /// Returns the current head block number via `eth_blockNumber`.
     pub async fn block_number(&self) -> Result<u64, IndexerError> {
-        let result = self.call("eth_blockNumber", serde_json::json!([])).await?;
+        let result = self.call_raw("eth_blockNumber", serde_json::json!([])).await?;
         let hex = result
             .as_str()
             .ok_or_else(|| IndexerError::Decode("eth_blockNumber: expected string".into()))?;
@@ -131,7 +131,7 @@ impl RpcClient {
     /// Fetches matching logs via `eth_getLogs`.
     pub async fn get_logs(&self, filter: &LogFilter) -> Result<Vec<EthLog>, IndexerError> {
         let result = self
-            .call("eth_getLogs", serde_json::json!([filter]))
+            .call_raw("eth_getLogs", serde_json::json!([filter]))
             .await?;
         let logs: Vec<EthLog> = serde_json::from_value(result)?;
         Ok(logs)
@@ -140,7 +140,7 @@ impl RpcClient {
     /// Fetches a block by number via `eth_getBlockByNumber` (header only, no txs).
     pub async fn get_block_by_number(&self, block_number: u64) -> Result<EthBlock, IndexerError> {
         let result = self
-            .call(
+            .call_raw(
                 "eth_getBlockByNumber",
                 serde_json::json!([block_to_hex(block_number), false]),
             )
@@ -159,7 +159,7 @@ impl RpcClient {
         tx_hash: &str,
     ) -> Result<EthTransaction, IndexerError> {
         let result = self
-            .call(
+            .call_raw(
                 "eth_getTransactionByHash",
                 serde_json::json!([tx_hash]),
             )

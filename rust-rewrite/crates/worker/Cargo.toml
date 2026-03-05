@@ -23,6 +23,7 @@ tracing-subscriber = { workspace = true }
 anyhow      = { workspace = true }
 sqlx        = { workspace = true }
 chrono      = { workspace = true }
+redis       = { workspace = true }
 common      = { workspace = true }
 indexer     = { workspace = true }
 tower       = { workspace = true }

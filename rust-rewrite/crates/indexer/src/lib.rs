@@ -2,6 +2,7 @@
 
 pub mod block_range;
 pub mod errors;
+pub mod eth_call;
 pub mod indexers;
 pub mod provider;
 pub mod reorg;

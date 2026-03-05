@@ -12,5 +12,7 @@ pub mod safe_contract;
 pub mod safe_contract_delegate;
 pub mod safe_last_status;
 pub mod safe_master_copy;
+pub mod safe_message;
 pub mod safe_relevant_transaction;
 pub mod safe_status;
+pub mod token;

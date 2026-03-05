@@ -56,10 +56,13 @@ fn test_rpc() -> RpcClient {
 }
 
 fn make_state(pool: sqlx::PgPool, l2: bool, rpc: Option<Arc<RpcClient>>) -> WorkerState {
+    let config = test_config(l2);
+    let redis = redis::Client::open(config.redis_url.as_str()).expect("valid redis URL");
     WorkerState {
         pool,
-        config: Arc::new(test_config(l2)),
+        config: Arc::new(config),
         rpc,
+        redis,
     }
 }
 
