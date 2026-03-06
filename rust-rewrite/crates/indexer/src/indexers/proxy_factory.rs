@@ -400,6 +400,7 @@ mod tests {
             transaction_hash: format!("0x{}", "0".repeat(64)),
             block_hash: format!("0x{}", "0".repeat(64)),
             log_index: "0x0".to_string(),
+            transaction_index: "0x0".to_string(),
         }
     }
 
