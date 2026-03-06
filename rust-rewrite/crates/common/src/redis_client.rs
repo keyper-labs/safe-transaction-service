@@ -36,6 +36,7 @@ mod tests {
             debug: false,
             tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
             chain_id: "1".to_string(),
+            enable_analytics: false,
         };
         let result = create_redis(&config).await;
         assert!(result.is_ok());

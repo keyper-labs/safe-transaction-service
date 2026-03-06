@@ -27,6 +27,7 @@ redis       = { workspace = true }
 common      = { workspace = true }
 indexer     = { workspace = true }
 tower       = { workspace = true }
+reqwest     = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

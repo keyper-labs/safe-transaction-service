@@ -1,5 +1,6 @@
 pub mod erc20;
 pub mod events;
+pub mod internal_tx;
 pub mod proxy_factory;
 pub mod safe_events;
 

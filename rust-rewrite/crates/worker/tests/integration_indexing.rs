@@ -57,6 +57,7 @@ fn test_config(l2: bool) -> AppConfig {
         debug: true,
         tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
         chain_id: "1".to_string(),
+        enable_analytics: false,
     }
 }
 

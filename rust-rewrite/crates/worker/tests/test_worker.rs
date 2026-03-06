@@ -2,7 +2,9 @@
 
 use worker::jobs::cleanup::{DeleteExpiredDelegatesJob, RemoveNotTrustedTxsJob};
 use worker::jobs::indexing::{
-    CheckReorgsJob, IndexErc20EventsJob, IndexNewProxiesJob, IndexSafeEventsJob, WorkerState,
+    CheckReorgsJob, CheckSyncStatusJob, IndexErc20EventsJob, IndexInternalTxsJob,
+    IndexNewProxiesJob, IndexSafeEventsJob, ReindexErc20EventsJob, ReindexErc20LastHoursJob,
+    ReindexMasterCopiesJob, ReindexMastercopiesLastHoursJob, WorkerState,
 };
 use worker::jobs::processing::ProcessDecodedTxsJob;
 
@@ -57,6 +59,52 @@ fn delete_expired_delegates_job_serializes() {
     let job = DeleteExpiredDelegatesJob::default();
     let json = serde_json::to_string(&job).expect("serialize");
     let _: DeleteExpiredDelegatesJob = serde_json::from_str(&json).expect("deserialize");
+}
+
+#[test]
+fn index_internal_txs_job_serializes() {
+    let job = IndexInternalTxsJob::default();
+    let json = serde_json::to_string(&job).expect("serialize");
+    let _: IndexInternalTxsJob = serde_json::from_str(&json).expect("deserialize");
+}
+
+#[test]
+fn check_sync_status_job_serializes() {
+    let job = CheckSyncStatusJob::default();
+    let json = serde_json::to_string(&job).expect("serialize");
+    let _: CheckSyncStatusJob = serde_json::from_str(&json).expect("deserialize");
+}
+
+#[test]
+fn reindex_mastercopies_last_hours_job_serializes() {
+    let job = ReindexMastercopiesLastHoursJob::default();
+    let json = serde_json::to_string(&job).expect("serialize");
+    let _: ReindexMastercopiesLastHoursJob = serde_json::from_str(&json).expect("deserialize");
+}
+
+#[test]
+fn reindex_erc20_last_hours_job_serializes() {
+    let job = ReindexErc20LastHoursJob::default();
+    let json = serde_json::to_string(&job).expect("serialize");
+    let _: ReindexErc20LastHoursJob = serde_json::from_str(&json).expect("deserialize");
+}
+
+#[test]
+fn reindex_master_copies_job_serializes_with_data() {
+    let job = ReindexMasterCopiesJob { from_block: 42000 };
+    let json = serde_json::to_string(&job).expect("serialize");
+    assert!(json.contains("42000"));
+    let deserialized: ReindexMasterCopiesJob = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(deserialized.from_block, 42000);
+}
+
+#[test]
+fn reindex_erc20_events_job_serializes_with_data() {
+    let job = ReindexErc20EventsJob { from_block: 99000 };
+    let json = serde_json::to_string(&job).expect("serialize");
+    assert!(json.contains("99000"));
+    let deserialized: ReindexErc20EventsJob = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(deserialized.from_block, 99000);
 }
 
 // -- Queue routing tests ------------------------------------------------------
@@ -117,6 +165,10 @@ fn cron_expressions_all_parse() {
         ("0 * * * * *", "proxies / reorgs -- every 60s"),
         ("0/10 * * * * *", "process_decoded -- every 10s"),
         ("0 0 * * * *", "cleanup -- hourly"),
+        ("0 0/10 * * * *", "check-sync-status -- every 10 min"),
+        ("0 0 0/2 * * *", "reindex-mastercopies -- every 2h min 0"),
+        ("0 30 0/2 * * *", "reindex-erc20 -- every 2h min 30"),
+        ("0 0 0 * * SUN", "analytics -- weekly Sunday"),
     ];
     for (expr, label) in &exprs {
         let result = cron::Schedule::from_str(expr);
@@ -239,6 +291,12 @@ fn job_types_are_clone() {
     let _ = ProcessDecodedTxsJob::default().clone();
     let _ = RemoveNotTrustedTxsJob::default().clone();
     let _ = DeleteExpiredDelegatesJob::default().clone();
+    let _ = IndexInternalTxsJob::default().clone();
+    let _ = CheckSyncStatusJob::default().clone();
+    let _ = ReindexMastercopiesLastHoursJob::default().clone();
+    let _ = ReindexErc20LastHoursJob::default().clone();
+    let _ = ReindexMasterCopiesJob::default().clone();
+    let _ = ReindexErc20EventsJob::default().clone();
 }
 
 #[test]
@@ -250,6 +308,12 @@ fn job_types_have_debug() {
     let _ = format!("{:?}", ProcessDecodedTxsJob::default());
     let _ = format!("{:?}", RemoveNotTrustedTxsJob::default());
     let _ = format!("{:?}", DeleteExpiredDelegatesJob::default());
+    let _ = format!("{:?}", IndexInternalTxsJob::default());
+    let _ = format!("{:?}", CheckSyncStatusJob::default());
+    let _ = format!("{:?}", ReindexMastercopiesLastHoursJob::default());
+    let _ = format!("{:?}", ReindexErc20LastHoursJob::default());
+    let _ = format!("{:?}", ReindexMasterCopiesJob::default());
+    let _ = format!("{:?}", ReindexErc20EventsJob::default());
 }
 
 #[test]
@@ -284,4 +348,8 @@ fn all_jobs_deserialize_from_null() {
     let _: ProcessDecodedTxsJob = serde_json::from_str("null").unwrap();
     let _: RemoveNotTrustedTxsJob = serde_json::from_str("null").unwrap();
     let _: DeleteExpiredDelegatesJob = serde_json::from_str("null").unwrap();
+    let _: IndexInternalTxsJob = serde_json::from_str("null").unwrap();
+    let _: CheckSyncStatusJob = serde_json::from_str("null").unwrap();
+    let _: ReindexMastercopiesLastHoursJob = serde_json::from_str("null").unwrap();
+    let _: ReindexErc20LastHoursJob = serde_json::from_str("null").unwrap();
 }

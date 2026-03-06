@@ -26,6 +26,7 @@ pub fn test_state() -> AppState {
         debug: false,
         tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
         chain_id: "1".to_string(),
+        enable_analytics: false,
     };
 
     // Lazy pool: will not connect until first query

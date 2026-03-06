@@ -1,13 +1,55 @@
 use std::sync::Arc;
 
 use anyhow::Context;
+use apalis::prelude::Data;
 use common::config::AppConfig;
 use common::db::create_pool;
 use indexer::provider::RpcClient;
 use tracing_subscriber::EnvFilter;
 
-use worker::jobs::indexing::WorkerState;
+use worker::jobs::indexing::{
+    reindex_erc20_events, reindex_master_copies, ReindexErc20EventsJob, ReindexMasterCopiesJob,
+    WorkerState,
+};
 use worker::worker::build_monitor;
+
+/// Simple CLI argument parser for reindex subcommands.
+enum CliCommand {
+    /// Normal worker mode (no special arguments).
+    Worker,
+    /// `--reindex-master-copies --from-block <N>`
+    ReindexMasterCopies { from_block: u64 },
+    /// `--reindex-erc20 --from-block <N>`
+    ReindexErc20 { from_block: u64 },
+}
+
+fn parse_args() -> anyhow::Result<CliCommand> {
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.contains(&"--reindex-master-copies".to_string()) {
+        let from_block = parse_from_block(&args)?;
+        return Ok(CliCommand::ReindexMasterCopies { from_block });
+    }
+
+    if args.contains(&"--reindex-erc20".to_string()) {
+        let from_block = parse_from_block(&args)?;
+        return Ok(CliCommand::ReindexErc20 { from_block });
+    }
+
+    Ok(CliCommand::Worker)
+}
+
+fn parse_from_block(args: &[String]) -> anyhow::Result<u64> {
+    let idx = args
+        .iter()
+        .position(|a| a == "--from-block")
+        .ok_or_else(|| anyhow::anyhow!("--from-block <N> is required"))?;
+    let val = args
+        .get(idx + 1)
+        .ok_or_else(|| anyhow::anyhow!("--from-block requires a value"))?;
+    val.parse::<u64>()
+        .map_err(|e| anyhow::anyhow!("invalid --from-block value: {e}"))
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -17,6 +59,8 @@ async fn main() -> anyhow::Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    let command = parse_args()?;
 
     // Config + DB pool
     let config = AppConfig::from_env().context("failed to load config")?;
@@ -28,13 +72,6 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(RpcClient::new(url.clone()))
     });
 
-    tracing::info!(
-        l2_mode = config.eth_l2_network,
-        reorg_blocks = config.eth_reorg_blocks,
-        has_rpc = rpc.is_some(),
-        "worker starting"
-    );
-
     let redis = redis::Client::open(config.redis_url.as_str())
         .context("failed to create Redis client")?;
 
@@ -44,17 +81,44 @@ async fn main() -> anyhow::Result<()> {
         rpc,
         redis,
     };
-    let monitor = build_monitor(state)?;
 
-    // Run until ctrl-c or SIGTERM
-    monitor
-        .run_with_signal(async {
-            tokio::signal::ctrl_c()
+    match command {
+        CliCommand::Worker => {
+            tracing::info!(
+                l2_mode = state.config.eth_l2_network,
+                reorg_blocks = state.config.eth_reorg_blocks,
+                has_rpc = state.rpc.is_some(),
+                "worker starting"
+            );
+
+            let monitor = build_monitor(state)?;
+
+            // Run until ctrl-c or SIGTERM
+            monitor
+                .run_with_signal(async {
+                    tokio::signal::ctrl_c()
+                        .await
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+                })
+                .await?;
+
+            tracing::info!("worker shut down");
+        }
+        CliCommand::ReindexMasterCopies { from_block } => {
+            tracing::info!(from_block, "running reindex-master-copies");
+            let job = ReindexMasterCopiesJob { from_block };
+            reindex_master_copies(job, Data::new(state))
                 .await
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-        })
-        .await?;
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        CliCommand::ReindexErc20 { from_block } => {
+            tracing::info!(from_block, "running reindex-erc20");
+            let job = ReindexErc20EventsJob { from_block };
+            reindex_erc20_events(job, Data::new(state))
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
+    }
 
-    tracing::info!("worker shut down");
     Ok(())
 }

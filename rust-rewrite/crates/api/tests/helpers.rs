@@ -76,6 +76,7 @@ pub async fn test_app(pool: PgPool) -> Router {
         debug: false,
         tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
         chain_id: "1".to_string(),
+        enable_analytics: false,
     };
     let state = api::state::AppState::new(pool, config, EventPublisher::disabled());
     api::routes::router().with_state(state)

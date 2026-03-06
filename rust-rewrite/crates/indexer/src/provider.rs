@@ -76,6 +76,41 @@ pub struct EthTransaction {
     pub transaction_index: String,
 }
 
+/// Filter parameters for `trace_filter` RPC method.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TraceFilter {
+    #[serde(rename = "fromBlock")]
+    pub from_block: String,
+    #[serde(rename = "toBlock")]
+    pub to_block: String,
+    #[serde(rename = "toAddress", skip_serializing_if = "Vec::is_empty")]
+    pub to_address: Vec<String>,
+}
+
+/// A single trace from `trace_filter` or `trace_transaction` response.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct FilterTrace {
+    /// The action object containing from/to/value/gas/input/callType etc.
+    pub action: serde_json::Value,
+    /// The result object (gasUsed, output, address, code).
+    pub result: Option<serde_json::Value>,
+    #[serde(rename = "blockNumber")]
+    pub block_number: Option<u64>,
+    #[serde(rename = "blockHash")]
+    pub block_hash: Option<String>,
+    #[serde(rename = "transactionHash")]
+    pub transaction_hash: Option<String>,
+    #[serde(rename = "transactionPosition")]
+    pub transaction_position: Option<u64>,
+    #[serde(rename = "traceAddress")]
+    pub trace_address: Vec<u64>,
+    #[serde(rename = "type")]
+    pub trace_type: String,
+    pub error: Option<String>,
+    #[serde(rename = "subtraces", default)]
+    pub subtraces: u64,
+}
+
 /// Raw JSON-RPC client backed by reqwest.
 pub struct RpcClient {
     http: reqwest::Client,
@@ -174,6 +209,44 @@ impl RpcClient {
         serde_json::from_value(result).map_err(|e| IndexerError::Decode(e.to_string()))
     }
 
+    /// Fetches traces matching a filter via `trace_filter`.
+    /// Used for L1/tracing mode to find internal transactions to monitored addresses.
+    pub async fn trace_filter(
+        &self,
+        from_block: u64,
+        to_block: u64,
+        to_address: &[String],
+    ) -> Result<Vec<FilterTrace>, IndexerError> {
+        let filter = TraceFilter {
+            from_block: block_to_hex(from_block),
+            to_block: block_to_hex(to_block),
+            to_address: to_address.to_vec(),
+        };
+        let result = self
+            .call_raw("trace_filter", serde_json::json!([filter]))
+            .await?;
+        if result.is_null() {
+            return Ok(vec![]);
+        }
+        let traces: Vec<FilterTrace> = serde_json::from_value(result)?;
+        Ok(traces)
+    }
+
+    /// Fetches all traces for a single transaction via `trace_transaction`.
+    pub async fn trace_transaction(
+        &self,
+        tx_hash: &str,
+    ) -> Result<Vec<FilterTrace>, IndexerError> {
+        let result = self
+            .call_raw("trace_transaction", serde_json::json!([tx_hash]))
+            .await?;
+        if result.is_null() {
+            return Ok(vec![]);
+        }
+        let traces: Vec<FilterTrace> = serde_json::from_value(result)?;
+        Ok(traces)
+    }
+
     /// Read a storage slot from a contract.
     /// Returns the 32-byte hex value, e.g. "0x0000...0000abcdef...".
     pub async fn get_storage_at(
@@ -245,5 +318,84 @@ mod tests {
         };
         let s = serde_json::to_string(&f).unwrap();
         assert!(s.contains("\"address\""));
+    }
+
+    #[test]
+    fn trace_filter_serializes_correctly() {
+        let f = TraceFilter {
+            from_block: "0x100".into(),
+            to_block: "0x200".into(),
+            to_address: vec!["0xabc".into(), "0xdef".into()],
+        };
+        let s = serde_json::to_string(&f).unwrap();
+        assert!(s.contains("\"fromBlock\""));
+        assert!(s.contains("\"toBlock\""));
+        assert!(s.contains("\"toAddress\""));
+    }
+
+    #[test]
+    fn trace_filter_omits_empty_to_address() {
+        let f = TraceFilter {
+            from_block: "0x0".into(),
+            to_block: "0xff".into(),
+            to_address: vec![],
+        };
+        let s = serde_json::to_string(&f).unwrap();
+        assert!(!s.contains("\"toAddress\""));
+    }
+
+    #[test]
+    fn filter_trace_deserializes() {
+        let json = serde_json::json!({
+            "action": {
+                "callType": "call",
+                "from": "0x1111111111111111111111111111111111111111",
+                "to": "0x2222222222222222222222222222222222222222",
+                "gas": "0x5208",
+                "input": "0x6a761202",
+                "value": "0x0"
+            },
+            "result": {
+                "gasUsed": "0x1000",
+                "output": "0x"
+            },
+            "blockNumber": 12345,
+            "blockHash": "0xaaaa",
+            "transactionHash": "0xbbbb",
+            "transactionPosition": 3,
+            "traceAddress": [0, 1],
+            "type": "call",
+            "subtraces": 2
+        });
+        let trace: FilterTrace = serde_json::from_value(json).unwrap();
+        assert_eq!(trace.block_number, Some(12345));
+        assert_eq!(trace.trace_type, "call");
+        assert_eq!(trace.trace_address, vec![0, 1]);
+        assert!(trace.error.is_none());
+        assert_eq!(trace.subtraces, 2);
+    }
+
+    #[test]
+    fn filter_trace_deserializes_with_error() {
+        let json = serde_json::json!({
+            "action": {
+                "callType": "call",
+                "from": "0x1111111111111111111111111111111111111111",
+                "to": "0x2222222222222222222222222222222222222222",
+                "gas": "0x5208",
+                "input": "0x",
+                "value": "0x0"
+            },
+            "result": null,
+            "blockNumber": 100,
+            "transactionHash": "0xcccc",
+            "traceAddress": [],
+            "type": "call",
+            "error": "Reverted",
+            "subtraces": 0
+        });
+        let trace: FilterTrace = serde_json::from_value(json).unwrap();
+        assert_eq!(trace.error, Some("Reverted".to_string()));
+        assert!(trace.result.is_none());
     }
 }

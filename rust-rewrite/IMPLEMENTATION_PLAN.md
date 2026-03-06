@@ -19,7 +19,7 @@
 | **5** | Background Worker System | ✅ Complete | 25 unit + 39 integration ignored (worker crate) |
 | **6** | Secondary Apps | ✅ Complete | See 6.x breakdown |
 | **7** | Event Bus & Real-Time Publishing | ✅ Complete | 17 event types, 24 tests, wired into indexer + API |
-| **8** | Missing Worker Tasks (Celery Parity) | ⬜ Not started | — |
+| **8** | Missing Worker Tasks (Celery Parity) | ✅ Complete | 11 new jobs, ~42 new tests |
 | **9** | Production Hardening | ⬜ Not started | — |
 
 ### Phase 6 Sub-phase Breakdown
@@ -31,7 +31,7 @@
 | **6.3** | Token Registry & Metadata | ✅ Complete | Model + repo + endpoints + search/filter/ordering + logo 3-tier fallback |
 | **6.4** | Safe Messages (EIP-712) | ✅ Complete | Models, repo, 3 endpoints |
 
-**Current total**: 524 unit tests (offline, skipping 1 pre-existing flaky config test) + ~260 integration/ignored tests (with docker-compose)
+**Current total**: 566 unit tests (offline, skipping 1 pre-existing flaky config test) + ~260 integration/ignored tests (with docker-compose)
 
 ### Open API Parity Bugs (7 remaining)
 
@@ -146,12 +146,12 @@ All 10 tests are in `crates/common/tests/db_integration.rs`. They use `#[sqlx::t
 | **5** | Background Worker System | ✅ Complete | Phase 3 + 4 |
 | **6** | Secondary Apps | ✅ Complete | Phase 4 |
 | **7** | Event Bus & Real-Time Publishing | ✅ Complete | Phase 4 |
-| **8** | Missing Worker Tasks (Celery Parity) | ⬜ Next | Phase 5 |
+| **8** | Missing Worker Tasks (Celery Parity) | ✅ Complete | Phase 5 |
 | **9** | Production Hardening & Shadow Comparison | ⬜ | Phase 3–8 |
 
 ### What's Left
 
-1. **Phase 8** — 11 missing worker tasks to reach Celery parity
+1. ~~**Phase 8**~~ — ✅ All worker tasks implemented (Celery parity reached)
 2. **Phase 9.0** — Fix 7 API parity bugs (highest priority)
 3. **Phase 9.1–9.2** — Dockerfile + CI (needed for deployment)
 4. **Phase 9.3–9.9** — Middleware, metrics, swagger, shadow mode
@@ -1530,14 +1530,14 @@ async fn worker_indexes_10_blocks_correctly() {
 
 ---
 
-## Phase 8 — Missing Worker Tasks (Celery Parity) — ⬜ NOT STARTED
+## Phase 8 — Missing Worker Tasks (Celery Parity) — ✅ COMPLETE
 
 **Goal**: Implement the 11 remaining Django Celery tasks that have no Rust equivalent yet, achieving full background-job parity with the Python service.
 
 **Crate**: `worker` (`crates/worker/src/jobs/`)
 **Django source**: `safe_transaction_service/history/tasks.py`, `safe_transaction_service/tokens/tasks.py`, `safe_transaction_service/analytics/tasks.py`
 
-### Already implemented (Phase 5)
+### All implemented jobs
 
 | Rust Job | Django Task | Schedule (Rust) | File |
 |----------|-------------|-----------------|------|
@@ -1548,6 +1548,16 @@ async fn worker_indexes_10_blocks_correctly() {
 | `ProcessDecodedTxsJob` | `process_decoded_internal_txs_task` + `_for_safe_task` | every 10s | `jobs/processing.rs` |
 | `RemoveNotTrustedTxsJob` | `remove_not_trusted_multisig_txs_task` | hourly | `jobs/cleanup.rs` |
 | `DeleteExpiredDelegatesJob` | `delete_expired_delegates_task` | hourly | `jobs/cleanup.rs` |
+| `IndexInternalTxsJob` | `index_internal_txs_task` | every 15s (L1 only) | `jobs/indexing.rs` |
+| `CheckSyncStatusJob` | `check_sync_status_task` | every 10 min | `jobs/indexing.rs` |
+| `ReindexMastercopiesLastHoursJob` | `reindex_mastercopies_last_hours_task` | every 2h (min 0) | `jobs/indexing.rs` |
+| `ReindexErc20LastHoursJob` | `reindex_erc20_erc721_last_hours_task` | every 2h (min 30) | `jobs/indexing.rs` |
+| `ReindexMasterCopiesJob` | `reindex_master_copies_task` | CLI trigger | `jobs/indexing.rs` |
+| `ReindexErc20EventsJob` | `reindex_erc20_events_task` | CLI trigger | `jobs/indexing.rs` |
+| `UpdateTokenInfoFromListJob` | `update_token_info_from_token_list_task` | daily 00:00 | `jobs/tokens.rs` |
+| `FixPoolTokensJob` | `fix_pool_tokens_task` | hourly | `jobs/tokens.rs` |
+| `RetryGetMetadataJob` | `retry_get_metadata_task` | hourly | `jobs/tokens.rs` |
+| `TransactionsPerSafeAppJob` | `get_transactions_per_safe_app_task` | weekly (Sun 00:00) | `jobs/analytics.rs` |
 
 ### 8.1 Indexing Tasks
 
@@ -1861,4 +1871,4 @@ api ─────────────────────────�
 
 ---
 
-*Plan authored: 2026-03-03. Last updated: 2026-03-06 — reflects actual Phase 6/7 completion, new Phase 8 (Celery task parity), and Phase 9 (production hardening).*
+*Plan authored: 2026-03-03. Last updated: 2026-03-06 — reflects Phase 6/7/8 completion (851 tests pass), Phase 9 (production hardening) next.*

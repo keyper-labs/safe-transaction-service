@@ -22,6 +22,8 @@ pub struct AppConfig {
     pub tokens_logo_base_uri: String,
     /// Chain ID for event publishing (e.g. "1" for mainnet).
     pub chain_id: String,
+    /// Enable analytics endpoints and background jobs (from `ENABLE_ANALYTICS`).
+    pub enable_analytics: bool,
 }
 
 fn parse_bool(val: &str) -> bool {
@@ -81,6 +83,10 @@ impl AppConfig {
         let chain_id = env::var("CHAIN_ID")
             .unwrap_or_else(|_| "1".to_string());
 
+        let enable_analytics = env::var("ENABLE_ANALYTICS")
+            .map(|v| parse_bool(&v))
+            .unwrap_or(false);
+
         Ok(Self {
             database_url,
             ethereum_node_url,
@@ -97,6 +103,7 @@ impl AppConfig {
             debug,
             tokens_logo_base_uri,
             chain_id,
+            enable_analytics,
         })
     }
 }

@@ -10,6 +10,7 @@ use common::config::AppConfig;
 use common::lock::DistributedLock;
 use indexer::block_range::BlockRangeConfig;
 use indexer::indexers::erc20::Erc20EventsIndexer;
+use indexer::indexers::internal_tx::InternalTxIndexer;
 use indexer::indexers::safe_events::SafeEventsIndexer;
 use indexer::indexers::proxy_factory::ProxyFactoryIndexer;
 use indexer::provider::{RpcClient, parse_hex_u64};
@@ -47,6 +48,42 @@ pub struct IndexNewProxiesJob;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckReorgsJob;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IndexInternalTxsJob;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CheckSyncStatusJob;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReindexMastercopiesLastHoursJob;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReindexErc20LastHoursJob;
+
+/// Manual reindex job — triggered via CLI, not cron.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReindexMasterCopiesJob {
+    pub from_block: u64,
+}
+
+impl Default for ReindexMasterCopiesJob {
+    fn default() -> Self {
+        Self { from_block: 0 }
+    }
+}
+
+/// Manual reindex job — triggered via CLI, not cron.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReindexErc20EventsJob {
+    pub from_block: u64,
+}
+
+impl Default for ReindexErc20EventsJob {
+    fn default() -> Self {
+        Self { from_block: 0 }
+    }
+}
 
 // ── Handlers ────────────────────────────────────────────────────────────────
 
@@ -359,5 +396,377 @@ pub async fn check_reorgs(
             tracing::debug!("check_reorgs: skipped (lock held by another instance)");
             Ok(())
         }
+    }
+}
+
+/// Index internal transactions using `trace_filter` + `trace_transaction`.
+/// Only runs when NOT in L2 mode (requires tracing node).
+pub async fn index_internal_txs(
+    _job: IndexInternalTxsJob,
+    state: Data<WorkerState>,
+) -> Result<(), String> {
+    let lock = DistributedLock::new(
+        state.redis.clone(),
+        "index_internal_txs",
+        Duration::from_secs(300),
+    );
+    let result = lock.run_exclusive(|| async {
+        if state.config.eth_l2_network {
+            tracing::debug!("index_internal_txs: skipped (L2 mode — no tracing)");
+            return Ok(());
+        }
+
+        let Some(ref rpc) = state.rpc else {
+            tracing::warn!("index_internal_txs: no RPC client configured");
+            return Ok(());
+        };
+
+        let indexer = InternalTxIndexer {
+            client: Arc::clone(rpc),
+            pool: state.pool.clone(),
+            config: BlockRangeConfig {
+                block_process_limit: 10_000,
+                confirmations: state.config.eth_reorg_blocks,
+                ..Default::default()
+            },
+        };
+
+        let addresses = indexer
+            .get_master_copy_addresses()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if addresses.is_empty() {
+            tracing::debug!("index_internal_txs: no master copies to monitor");
+            return Ok(());
+        }
+
+        let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
+        let last_scanned = indexer
+            .get_last_scanned_block()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
+            tracing::debug!("index_internal_txs: already up to date");
+            return Ok(());
+        };
+
+        let tx_hashes = indexer
+            .find_relevant_tx_hashes(&addresses, from, to)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let inserted = indexer
+            .process_tx_hashes(&tx_hashes)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        indexer
+            .update_scan_progress(to)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        tracing::info!(from, to, tx_hashes = tx_hashes.len(), inserted, "index_internal_txs: completed scan");
+        Ok(())
+    }).await;
+    match result {
+        Some(inner) => inner,
+        None => {
+            tracing::debug!("index_internal_txs: skipped (lock held by another instance)");
+            Ok(())
+        }
+    }
+}
+
+/// Check sync status of all indexers. Logs warnings if any indexer is behind.
+pub async fn check_sync_status(
+    _job: CheckSyncStatusJob,
+    state: Data<WorkerState>,
+) -> Result<(), String> {
+    let Some(ref rpc) = state.rpc else {
+        tracing::warn!("check_sync_status: no RPC client configured");
+        return Ok(());
+    };
+
+    let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
+    let threshold = state.config.eth_reorg_blocks * 2;
+    let reference_block = current_block.saturating_sub(threshold);
+    let mut synced = true;
+
+    // Check master copy scan progress
+    let mc_block: Option<i32> = sqlx::query_scalar(
+        "SELECT MIN(tx_block_number) FROM history_safemastercopy WHERE tx_block_number IS NOT NULL",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| format!("check_sync_status: failed to query master copies: {e}"))?
+    .flatten();
+
+    if let Some(mc) = mc_block {
+        if (mc as u64) < reference_block {
+            tracing::warn!(
+                master_copy_block = mc,
+                current_block,
+                reference_block,
+                "check_sync_status: master copies are out of sync"
+            );
+            synced = false;
+        }
+    }
+
+    // Check ERC20/721 indexing status (indexing_type = 0)
+    let erc20_block: Option<i32> = sqlx::query_scalar(
+        "SELECT block_number FROM history_indexingstatus WHERE indexing_type = 0",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| format!("check_sync_status: failed to query erc20 status: {e}"))?;
+
+    if let Some(erc) = erc20_block {
+        if (erc as u64) < reference_block {
+            tracing::warn!(
+                erc20_block = erc,
+                current_block,
+                reference_block,
+                "check_sync_status: ERC20/721 indexer is out of sync"
+            );
+            synced = false;
+        }
+    }
+
+    // Check Safe events indexing status (indexing_type = 1)
+    let safe_events_block: Option<i32> = sqlx::query_scalar(
+        "SELECT block_number FROM history_indexingstatus WHERE indexing_type = 1",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| format!("check_sync_status: failed to query safe events status: {e}"))?;
+
+    if let Some(seb) = safe_events_block {
+        if (seb as u64) < reference_block {
+            tracing::warn!(
+                safe_events_block = seb,
+                current_block,
+                reference_block,
+                "check_sync_status: Safe events indexer is out of sync"
+            );
+            synced = false;
+        }
+    }
+
+    if synced {
+        tracing::info!(current_block, "check_sync_status: service is synced");
+    } else {
+        tracing::error!(current_block, "check_sync_status: service is out of sync");
+    }
+
+    Ok(())
+}
+
+/// Periodically reindex master copies for the last ~2 hours to catch any
+/// missed blocks or short reorgs.
+pub async fn reindex_mastercopies_last_hours(
+    _job: ReindexMastercopiesLastHoursJob,
+    state: Data<WorkerState>,
+) -> Result<(), String> {
+    let lock = DistributedLock::new(
+        state.redis.clone(),
+        "reindex_mastercopies_last_hours",
+        Duration::from_secs(3600),
+    );
+    let result = lock.run_exclusive(|| async {
+        let Some(ref rpc) = state.rpc else {
+            tracing::warn!("reindex_mastercopies_last_hours: no RPC client configured");
+            return Ok(());
+        };
+
+        let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
+        // ~2 hours of blocks (assuming ~12s block time = 300 blocks/hour)
+        let reindex_block = current_block.saturating_sub(2 * 300);
+
+        // Reset proxy factory scan progress
+        let pf_result = sqlx::query(
+            "UPDATE history_proxyfactory SET tx_block_number = $1 WHERE tx_block_number > $1",
+        )
+        .bind(reindex_block as i32)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| format!("failed to reset proxy factory: {e}"))?;
+
+        // Reset master copy scan progress
+        let mc_result = sqlx::query(
+            "UPDATE history_safemastercopy SET tx_block_number = $1 WHERE tx_block_number > $1",
+        )
+        .bind(reindex_block as i32)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| format!("failed to reset master copies: {e}"))?;
+
+        tracing::info!(
+            reindex_block,
+            current_block,
+            proxy_factories_reset = pf_result.rows_affected(),
+            master_copies_reset = mc_result.rows_affected(),
+            "reindex_mastercopies_last_hours: completed"
+        );
+        Ok(())
+    }).await;
+    match result {
+        Some(inner) => inner,
+        None => {
+            tracing::debug!("reindex_mastercopies_last_hours: skipped (lock held)");
+            Ok(())
+        }
+    }
+}
+
+/// Periodically reindex ERC20/721 events for the last ~2 hours.
+pub async fn reindex_erc20_last_hours(
+    _job: ReindexErc20LastHoursJob,
+    state: Data<WorkerState>,
+) -> Result<(), String> {
+    let lock = DistributedLock::new(
+        state.redis.clone(),
+        "reindex_erc20_last_hours",
+        Duration::from_secs(3600),
+    );
+    let result = lock.run_exclusive(|| async {
+        let Some(ref rpc) = state.rpc else {
+            tracing::warn!("reindex_erc20_last_hours: no RPC client configured");
+            return Ok(());
+        };
+
+        let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
+        let reindex_block = current_block.saturating_sub(2 * 300);
+
+        // Reset ERC20/721 indexing status (indexing_type = 0)
+        let result = sqlx::query(
+            "UPDATE history_indexingstatus SET block_number = $1 WHERE indexing_type = 0 AND block_number > $1",
+        )
+        .bind(reindex_block as i32)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| format!("failed to reset erc20 indexing status: {e}"))?;
+
+        tracing::info!(
+            reindex_block,
+            current_block,
+            rows_reset = result.rows_affected(),
+            "reindex_erc20_last_hours: completed"
+        );
+        Ok(())
+    }).await;
+    match result {
+        Some(inner) => inner,
+        None => {
+            tracing::debug!("reindex_erc20_last_hours: skipped (lock held)");
+            Ok(())
+        }
+    }
+}
+
+/// Manual reindex of master copies from a specific block number.
+/// Triggered via CLI, not cron.
+pub async fn reindex_master_copies(
+    job: ReindexMasterCopiesJob,
+    state: Data<WorkerState>,
+) -> Result<(), String> {
+    tracing::info!(from_block = job.from_block, "reindex_master_copies: starting");
+
+    // Reset proxy factory scan progress
+    sqlx::query(
+        "UPDATE history_proxyfactory SET tx_block_number = $1 WHERE tx_block_number > $1",
+    )
+    .bind(job.from_block as i32)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| format!("failed to reset proxy factory: {e}"))?;
+
+    // Reset master copy scan progress
+    sqlx::query(
+        "UPDATE history_safemastercopy SET tx_block_number = $1 WHERE tx_block_number > $1",
+    )
+    .bind(job.from_block as i32)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| format!("failed to reset master copies: {e}"))?;
+
+    tracing::info!(from_block = job.from_block, "reindex_master_copies: scan progress reset");
+    Ok(())
+}
+
+/// Manual reindex of ERC20/721 events from a specific block number.
+/// Triggered via CLI, not cron.
+pub async fn reindex_erc20_events(
+    job: ReindexErc20EventsJob,
+    state: Data<WorkerState>,
+) -> Result<(), String> {
+    tracing::info!(from_block = job.from_block, "reindex_erc20_events: starting");
+
+    // Reset ERC20/721 indexing status
+    sqlx::query(
+        "UPDATE history_indexingstatus SET block_number = $1 WHERE indexing_type = 0 AND block_number > $1",
+    )
+    .bind(job.from_block as i32)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| format!("failed to reset erc20 indexing status: {e}"))?;
+
+    tracing::info!(from_block = job.from_block, "reindex_erc20_events: indexing status reset");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_types_are_default_constructible() {
+        let _ = IndexSafeEventsJob::default();
+        let _ = IndexErc20EventsJob::default();
+        let _ = IndexNewProxiesJob::default();
+        let _ = CheckReorgsJob::default();
+        let _ = IndexInternalTxsJob::default();
+        let _ = CheckSyncStatusJob::default();
+        let _ = ReindexMastercopiesLastHoursJob::default();
+        let _ = ReindexErc20LastHoursJob::default();
+        let _ = ReindexMasterCopiesJob::default();
+        let _ = ReindexErc20EventsJob::default();
+    }
+
+    #[test]
+    fn job_types_are_serializable() {
+        let json = serde_json::to_string(&IndexSafeEventsJob).unwrap();
+        assert_eq!(json, "null");
+        let json = serde_json::to_string(&IndexErc20EventsJob).unwrap();
+        assert_eq!(json, "null");
+        let json = serde_json::to_string(&IndexNewProxiesJob).unwrap();
+        assert_eq!(json, "null");
+        let json = serde_json::to_string(&CheckReorgsJob).unwrap();
+        assert_eq!(json, "null");
+        let json = serde_json::to_string(&IndexInternalTxsJob).unwrap();
+        assert_eq!(json, "null");
+        let json = serde_json::to_string(&CheckSyncStatusJob).unwrap();
+        assert_eq!(json, "null");
+        let json = serde_json::to_string(&ReindexMastercopiesLastHoursJob).unwrap();
+        assert_eq!(json, "null");
+        let json = serde_json::to_string(&ReindexErc20LastHoursJob).unwrap();
+        assert_eq!(json, "null");
+    }
+
+    #[test]
+    fn reindex_jobs_are_serializable_with_data() {
+        let job = ReindexMasterCopiesJob { from_block: 12345 };
+        let json = serde_json::to_string(&job).unwrap();
+        assert!(json.contains("12345"));
+        let deserialized: ReindexMasterCopiesJob = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.from_block, 12345);
+
+        let job = ReindexErc20EventsJob { from_block: 67890 };
+        let json = serde_json::to_string(&job).unwrap();
+        assert!(json.contains("67890"));
+        let deserialized: ReindexErc20EventsJob = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.from_block, 67890);
     }
 }
