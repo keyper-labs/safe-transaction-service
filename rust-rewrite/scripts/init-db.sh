@@ -9,10 +9,7 @@ for f in /migrations/*.sql; do
   psql "$DATABASE_URL" -v ON_ERROR_STOP=0 -f "$f" --quiet 2>&1 | grep -v "already exists" || true
 done
 
-echo "=== Seeding Creator Testnet contracts ==="
-psql "$DATABASE_URL" -f /seed/seed_creator_testnet.sql --quiet
-
-echo "=== Seeding multisig transaction data ==="
-psql "$DATABASE_URL" -f /seed/seed_multisig_data.sql --quiet
+echo "=== Seeding Sonic Mainnet contracts ==="
+psql "$DATABASE_URL" -f /seed/seed_sonic_mainnet.sql --quiet
 
 echo "=== Database ready ==="

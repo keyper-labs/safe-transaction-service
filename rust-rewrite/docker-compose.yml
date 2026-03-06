@@ -1,4 +1,4 @@
-# Docker Compose for Rust rewrite — full stack with live Creator Testnet indexing
+# Docker Compose for Rust rewrite — full stack with live Sonic Mainnet indexing
 #
 # Usage:
 #   docker compose up -d               # start all services (migrate → api + worker)
@@ -61,9 +61,9 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
       REDIS_URL: redis://redis:6379
-      ETHEREUM_NODE_URL: https://zksync-os-testnet-creator.zksync.dev/
+      ETHEREUM_NODE_URL: https://rpc.soniclabs.com
       ETH_L2_NETWORK: "true"
-      ETH_REORG_BLOCKS: "5"
+      ETH_REORG_BLOCKS: "200"
       PORT: "8000"
     depends_on:
       migrate:
@@ -77,9 +77,9 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
       REDIS_URL: redis://redis:6379
-      ETHEREUM_NODE_URL: https://zksync-os-testnet-creator.zksync.dev/
+      ETHEREUM_NODE_URL: https://rpc.soniclabs.com
       ETH_L2_NETWORK: "true"
-      ETH_REORG_BLOCKS: "5"
+      ETH_REORG_BLOCKS: "200"
       RUST_LOG: "info,indexer::tx_processor=debug,worker::jobs::processing=debug,common::repositories::internal_tx_decoded=debug"
     depends_on:
       migrate:

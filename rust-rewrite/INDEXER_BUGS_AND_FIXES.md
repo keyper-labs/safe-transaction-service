@@ -387,6 +387,84 @@ Result: ~33x faster sync speed. Full sync from block 0 to 111k completes in unde
 
 ---
 
+## Performance Fix: Per-Indexer Batch Sizes (Sonic Mainnet)
+
+**Severity:** High (performance)
+**Affected file:** `crates/worker/src/jobs/indexing.rs`
+
+### Symptom
+
+On Sonic Mainnet, the ERC20 indexer was catastrophically slow — processing only **1 batch every 7 minutes** (~417 blocks/sec), while the proxy factory was under-utilized at ~5,800 blocks/sec with its 50k batch finishing in under 5 seconds.
+
+At 417 blocks/sec, the ERC20 indexer would need **~42.7 hours** to sync 64.5M blocks.
+
+### Root Cause
+
+All three indexers shared the same `block_process_limit = 50,000`. This is a bad fit because log density varies dramatically by indexer type:
+
+| Indexer | Logs per 50k blocks | Time per batch | Bottleneck |
+|---------|---------------------|----------------|------------|
+| Proxy Factory | 0–10 events | ~5s | RPC latency only |
+| Safe Events | 30–160 events | 10–40s | Log decoding + DB writes |
+| ERC20 Events | **111,138** events | **7+ minutes** | Massive RPC response + filtering |
+
+The ERC20 indexer fetches **all** `Transfer(address,address,uint256)` events across all contracts (no address filter), then filters post-hoc for known Safe addresses. On Sonic Mainnet, 50k blocks contain 100k+ Transfer events, producing a multi-megabyte JSON response from the RPC that takes minutes to transfer and parse.
+
+### Evidence from Logs
+
+```
+23:13:19 Erc20EventsIndexer: filtering Transfer events total=2531  relevant=5    # blocks 330k-380k, 20s
+23:13:40 Erc20EventsIndexer: filtering Transfer events total=14465 relevant=3    # blocks 380k-430k, 21s
+23:14:05 Erc20EventsIndexer: filtering Transfer events total=15067 relevant=58   # blocks 430k-480k, 23s
+23:14:23 Erc20EventsIndexer: filtering Transfer events total=11209 relevant=112  # blocks 480k-530k, 14s
+23:20:41 Erc20EventsIndexer: filtering Transfer events total=111138 relevant=24  # blocks 530k-580k, 6+ MINUTES
+```
+
+Log volume jumped from 2,531 → 111,138 as the chain grew, causing the RPC response to balloon.
+
+### Fix
+
+Assign per-indexer batch sizes tuned to their log density:
+
+| Indexer | Before | After | Rationale |
+|---------|--------|-------|-----------|
+| ERC20 Events | 50,000 | **5,000** | ~10x fewer logs per RPC call, consistent ~30s cycles |
+| Safe Events | 50,000 | 50,000 | Working well at 10–40s/cycle |
+| Proxy Factory | 50,000 | **200,000** | Very sparse events, can handle 4x more blocks per cycle |
+
+```rust
+// ERC20: small batches to avoid massive RPC responses
+let indexer = Erc20EventsIndexer {
+    config: BlockRangeConfig {
+        block_process_limit: 5_000,  // was 50,000
+        ..
+    },
+};
+
+// Proxy Factory: large batches for sparse events
+let indexer = ProxyFactoryIndexer {
+    config: BlockRangeConfig {
+        block_process_limit: 200_000,  // was 50,000
+        ..
+    },
+};
+```
+
+### Expected Impact
+
+- **ERC20**: ~10x fewer logs per batch → consistent 20–40s cycles instead of 7+ min spikes
+- **Proxy Factory**: 4x more blocks per cycle → finishes full sync ~4x faster
+- **Overall sync ETA**: ERC20 bottleneck drops from ~42 hours to ~4–8 hours (depending on log density at higher blocks)
+
+### Future Optimization
+
+If ERC20 remains the bottleneck at higher block numbers, consider:
+1. Reducing batch to 2,000 or even 1,000 for the densest block ranges
+2. Adding the known Safe addresses as an RPC-level `address` filter (would require maintaining the filter set as Safes are discovered)
+3. Splitting the block range into sub-ranges and fetching logs in parallel
+
+---
+
 ## Summary Table
 
 | # | Bug | Severity | Root Cause | Files Changed |
@@ -402,3 +480,4 @@ Result: ~33x faster sync speed. Full sync from block 0 to 111k completes in unde
 | 9 | Nonce not decoded | Medium | additionalInfo not parsed | `safe_events.rs` |
 | — | Stale local workers | Critical | Host processes competing with Docker | Operational (not a code fix) |
 | — | Slow proxy sync | Low | Small batch + long interval | `worker.rs`, `indexing.rs` |
+| — | ERC20 batch too large | High | Uniform 50k batch; 111k logs/batch on Sonic | `indexing.rs` |

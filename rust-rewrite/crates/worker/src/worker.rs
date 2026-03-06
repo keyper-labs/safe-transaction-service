@@ -44,8 +44,8 @@ pub fn build_monitor(state: WorkerState) -> anyhow::Result<Monitor> {
 
     // ── Indexing queue ──────────────────────────────────────────────────
     if queue_enabled(&queues, "indexing") {
-        // Every 15 seconds
-        let every_15s = Schedule::from_str("0/15 * * * * *")?;
+        // Every 5 seconds
+        let every_15s = Schedule::from_str("0/5 * * * * *")?;
         // Every 60 seconds
         let every_60s = Schedule::from_str("0 * * * * *")?;
 

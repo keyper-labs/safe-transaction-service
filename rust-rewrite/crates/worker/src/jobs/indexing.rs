@@ -127,7 +127,7 @@ pub async fn index_safe_events(
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             config: BlockRangeConfig {
-                block_process_limit: 10_000,
+                block_process_limit: 50_000,
                 confirmations: state.config.eth_reorg_blocks,
                 ..Default::default()
             },
@@ -225,7 +225,7 @@ pub async fn index_erc20_events(
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             config: BlockRangeConfig {
-                block_process_limit: 10_000,
+                block_process_limit: 5_000, // Small batches: Transfer events are very dense on Sonic (~111k logs per 50k blocks)
                 confirmations: state.config.eth_reorg_blocks,
                 ..Default::default()
             },
@@ -306,7 +306,7 @@ pub async fn index_new_proxies(
             pool: state.pool.clone(),
             addresses: factory_addresses,
             config: BlockRangeConfig {
-                block_process_limit: 10_000,
+                block_process_limit: 200_000, // Large batches: ProxyCreated events are sparse, RPC finishes in <1s
                 confirmations: state.config.eth_reorg_blocks,
                 ..Default::default()
             },
@@ -425,7 +425,7 @@ pub async fn index_internal_txs(
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             config: BlockRangeConfig {
-                block_process_limit: 10_000,
+                block_process_limit: 50_000,
                 confirmations: state.config.eth_reorg_blocks,
                 ..Default::default()
             },
