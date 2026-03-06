@@ -12,9 +12,12 @@ pub struct SafeContractRepo<'a> {
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SafeCreationInfo {
     pub created: DateTime<Utc>,
-    pub creator: Option<Vec<u8>>,   // 20 bytes (_from of ethereum_tx), nullable
-    pub transaction_hash: Vec<u8>,  // 32 bytes (ethereum_tx_id)
-    pub factory_address: Option<Vec<u8>>, // 20 bytes, None if not available
+    pub creator: Option<Vec<u8>>,        // 20 bytes (_from of ethereum_tx), nullable
+    pub transaction_hash: Vec<u8>,       // 32 bytes (ethereum_tx_id)
+    pub factory_address: Option<Vec<u8>>, // 20 bytes
+    pub master_copy: Option<Vec<u8>>,    // 20 bytes (singleton from ProxyCreation event)
+    pub setup_data: Option<Vec<u8>>,     // raw initializer bytes from deployment tx
+    pub salt_nonce: Option<sqlx::types::BigDecimal>, // saltNonce from createProxyWithNonce
 }
 
 impl<'a> SafeContractRepo<'a> {
@@ -48,12 +51,16 @@ impl<'a> SafeContractRepo<'a> {
         let info = sqlx::query_as::<_, SafeCreationInfo>(
             r#"
             SELECT
-                sc.created,
+                COALESCE(eb.timestamp, sc.created) AS created,
                 et._from AS creator,
                 sc.ethereum_tx_id AS transaction_hash,
-                NULL::bytea AS factory_address
+                sc.factory_address,
+                sc.master_copy,
+                sc.setup_data,
+                sc.salt_nonce
             FROM history_safecontract sc
             LEFT JOIN history_ethereumtx et ON et.tx_hash = sc.ethereum_tx_id
+            LEFT JOIN history_ethereumblock eb ON eb.number = et.block_id
             WHERE sc.address = $1
             "#,
         )
@@ -79,6 +86,9 @@ mod tests {
             creator: Some(vec![0u8; 20]),
             transaction_hash: vec![1u8; 32],
             factory_address: None,
+            master_copy: None,
+            setup_data: None,
+            salt_nonce: None,
         };
         assert_eq!(info.transaction_hash.len(), 32);
         assert!(info.factory_address.is_none());

@@ -25,6 +25,7 @@ common           = { workspace = true }
 alloy-primitives = { workspace = true }
 k256             = { workspace = true }
 chrono           = { workspace = true }
+indexer          = { path = "../indexer" }
 
 [dev-dependencies]
 tower       = { workspace = true }

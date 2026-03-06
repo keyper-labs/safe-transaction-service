@@ -68,7 +68,7 @@ impl<'a> SafeRelevantTransactionRepo<'a> {
             SELECT *
             FROM history_saferelevanttransaction
             WHERE safe = $1
-            ORDER BY timestamp DESC
+            ORDER BY timestamp DESC, ethereum_tx_id ASC
             LIMIT $2 OFFSET $3
             "#,
         )

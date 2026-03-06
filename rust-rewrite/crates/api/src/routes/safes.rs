@@ -127,6 +127,104 @@ pub struct SafeCreationResponse {
     pub user_operation: Option<serde_json::Value>,
 }
 
+/// Decode `setup(address[],uint256,address,bytes,address,address,uint256,address)` calldata.
+///
+/// Returns a `dataDecoded` JSON object in Python's format:
+/// `{"method": "setup", "parameters": [{name, type, value}, ...]}`
+///
+/// Selector: `0xb63e800d`
+fn decode_setup_data(data: &[u8]) -> Option<serde_json::Value> {
+    if data.len() < 4 { return None; }
+    // Verify selector matches setup()
+    if &data[0..4] != [0xb6, 0x3e, 0x80, 0x0d] { return None; }
+    let args = &data[4..];
+    // ABI layout (each slot is 32 bytes, from start of args):
+    //   slot 0 [0..32]:   offset to _owners (address[])
+    //   slot 1 [32..64]:  _threshold (uint256)
+    //   slot 2 [64..96]:  to (address)
+    //   slot 3 [96..128]: offset to data (bytes)
+    //   slot 4 [128..160]: fallbackHandler (address)
+    //   slot 5 [160..192]: paymentToken (address)
+    //   slot 6 [192..224]: payment (uint256)
+    //   slot 7 [224..256]: paymentReceiver (address)
+    if args.len() < 256 { return None; }
+
+    let owners_offset = usize_from_slot(&args[0..32]);
+    let threshold = u256_to_string(&args[32..64]);
+    let to_addr = addr_from_slot(&args[64..96]);
+    let data_offset = usize_from_slot(&args[96..128]);
+    let fallback = addr_from_slot(&args[128..160]);
+    let payment_token = addr_from_slot(&args[160..192]);
+    let payment = u256_to_string(&args[192..224]);
+    let payment_receiver = addr_from_slot(&args[224..256]);
+
+    // Decode _owners array at owners_offset
+    let owners: Vec<serde_json::Value> = decode_address_array(args, owners_offset)
+        .into_iter()
+        .map(|a| serde_json::Value::String(a))
+        .collect();
+
+    // Decode data bytes at data_offset
+    let call_data_hex = decode_bytes_value(args, data_offset);
+
+    Some(serde_json::json!({
+        "method": "setup",
+        "parameters": [
+            {"name": "_owners",          "type": "address[]", "value": owners},
+            {"name": "_threshold",       "type": "uint256",   "value": threshold},
+            {"name": "to",               "type": "address",   "value": to_addr},
+            {"name": "data",             "type": "bytes",     "value": call_data_hex},
+            {"name": "fallbackHandler",  "type": "address",   "value": fallback},
+            {"name": "paymentToken",     "type": "address",   "value": payment_token},
+            {"name": "payment",          "type": "uint256",   "value": payment},
+            {"name": "paymentReceiver",  "type": "address",   "value": payment_receiver},
+        ]
+    }))
+}
+
+fn usize_from_slot(slot: &[u8]) -> usize {
+    if slot.len() < 32 { return 0; }
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(&slot[24..32]);
+    u64::from_be_bytes(arr) as usize
+}
+
+fn u256_to_string(slot: &[u8]) -> String {
+    if slot.len() < 32 { return "0".to_string(); }
+    // Convert big-endian bytes to decimal string
+    let mut val: u128 = 0;
+    for b in slot {
+        val = val.wrapping_mul(256).wrapping_add(*b as u128);
+    }
+    val.to_string()
+}
+
+fn addr_from_slot(slot: &[u8]) -> String {
+    if slot.len() < 32 { return "0x0000000000000000000000000000000000000000".to_string(); }
+    to_checksum_hex(&slot[12..32])
+}
+
+fn decode_address_array(args: &[u8], offset: usize) -> Vec<String> {
+    if offset + 32 > args.len() { return vec![]; }
+    let length = usize_from_slot(&args[offset..offset + 32]);
+    let mut result = Vec::with_capacity(length);
+    for i in 0..length {
+        let elem_start = offset + 32 + i * 32;
+        if elem_start + 32 > args.len() { break; }
+        result.push(addr_from_slot(&args[elem_start..elem_start + 32]));
+    }
+    result
+}
+
+fn decode_bytes_value(args: &[u8], offset: usize) -> String {
+    if offset + 32 > args.len() { return "0x".to_string(); }
+    let length = usize_from_slot(&args[offset..offset + 32]);
+    if length == 0 { return "0x".to_string(); }
+    if offset + 32 + length > args.len() { return "0x".to_string(); }
+    let bytes = &args[offset + 32..offset + 32 + length];
+    format!("0x{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
 pub async fn safe_creation(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -150,8 +248,19 @@ pub async fn safe_creation(
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
 
+    let setup_data_hex = info.setup_data.as_ref().map(|d| {
+        format!("0x{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    });
+    let data_decoded = info.setup_data.as_deref().and_then(decode_setup_data);
+    let salt_nonce_str = info.salt_nonce.as_ref().map(|n| {
+        // BigDecimal → integer string (strip trailing ".0" if present)
+        let s = n.to_plain_string();
+        // BigDecimal sometimes returns "0" with scale; normalize
+        if let Ok(v) = s.parse::<u64>() { v.to_string() } else { s }
+    });
+
     let response = SafeCreationResponse {
-        created: Some(info.created.to_rfc3339()),
+        created: Some(info.created.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
         creator: info.creator.as_ref().map(|c| to_checksum_hex(c)),
         transaction_hash: Some(format!(
             "0x{}",
@@ -161,10 +270,10 @@ pub async fn safe_creation(
                 .collect::<String>()
         )),
         factory_address: info.factory_address.as_ref().map(|f| to_checksum_hex(f)),
-        master_copy: None,
-        setup_data: None,
-        salt_nonce: None,
-        data_decoded: None,
+        master_copy: info.master_copy.as_ref().map(|m| to_checksum_hex(m)),
+        setup_data: setup_data_hex,
+        salt_nonce: salt_nonce_str,
+        data_decoded,
         user_operation: None,
     };
 
@@ -242,11 +351,23 @@ pub async fn safe_balances(
     // Build response: ETH balance first, then ERC20 balances
     let mut results = Vec::with_capacity(token_addresses.len() + 1);
 
-    // Native ETH balance — TODO: wire eth_getBalance via RPC when node URL is configured
+    // Native ETH balance via eth_getBalance RPC call
+    let eth_balance = if let Some(ref url) = state.config.ethereum_node_url {
+        let rpc = std::sync::Arc::new(indexer::provider::RpcClient::new(url.clone()));
+        let client = indexer::eth_call::EthCallClient::new(rpc);
+        let checksum_addr = to_checksum_hex(&addr_bytes);
+        client
+            .eth_balance(&checksum_addr)
+            .await
+            .map(|b| b.to_plain_string())
+            .unwrap_or_else(|| "0".to_string())
+    } else {
+        "0".to_string()
+    };
     results.push(BalanceResponse {
         token_address: None,
         token: None,
-        balance: "0".to_string(),
+        balance: eth_balance,
     });
 
     // ERC20 token balances

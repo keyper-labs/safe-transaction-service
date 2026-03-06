@@ -127,6 +127,32 @@ impl<'a> MultisigTransactionRepo<'a> {
         Ok((count, rows))
     }
 
+    /// Returns all multisig transactions matching any of the given ethereum_tx_ids.
+    /// Used by the all-transactions endpoint to identify which tx ids are multisig txs.
+    pub async fn find_by_ethereum_tx_ids(
+        &self,
+        safe: &[u8],
+        tx_ids: &[Vec<u8>],
+    ) -> Result<Vec<MultisigTransaction>, AppError> {
+        if tx_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let rows = sqlx::query_as::<_, MultisigTransaction>(
+            r#"
+            SELECT *
+            FROM history_multisigtransaction
+            WHERE safe = $1
+              AND ethereum_tx_id = ANY($2::bytea[])
+            ORDER BY nonce DESC, created DESC
+            "#,
+        )
+        .bind(safe)
+        .bind(tx_ids)
+        .fetch_all(self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     /// Inserts a new off-chain multisig transaction proposal.
     ///
     /// Uses INSERT ... ON CONFLICT DO NOTHING to be idempotent.

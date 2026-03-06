@@ -10,16 +10,20 @@ use crate::{
     address::{parse_address, to_checksum_hex},
     errors::{code_error, ApiError},
     pagination::{LimitOffset, Page},
+    routes::multisig_txs::{build_multisig_response, load_confirmations_required, load_exec_info, MultisigTxResponse},
     state::AppState,
 };
 use common::repositories::{
-    module_transaction::ModuleTransactionRepo, safe_relevant_transaction::SafeRelevantTransactionRepo,
+    module_transaction::ModuleTransactionRepo,
+    multisig_confirmation::MultisigConfirmationRepo,
+    multisig_transaction::MultisigTransactionRepo,
+    safe_relevant_transaction::SafeRelevantTransactionRepo,
     transfer::TransferRepo,
 };
 
 // ── Transfer response ────────────────────────────────────────────────────────
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferResponse {
     #[serde(rename = "type")]
@@ -63,7 +67,7 @@ fn transfer_row_to_response(
     );
     TransferResponse {
         transfer_type: row.transfer_type.clone(),
-        execution_date: row.timestamp.to_rfc3339(),
+        execution_date: row.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         block_number: row.block_number,
         transaction_hash: format!("0x{tx_hash_hex}"),
         to: row.to_addr.as_ref().map(|b| to_checksum_hex(b)),
@@ -195,9 +199,9 @@ pub async fn list_module_txs(
                 data: data_hex,
                 operation: tx.operation,
                 is_successful: !tx.failed,
-                execution_date: tx.created.to_rfc3339(),
-                created: tx.created.to_rfc3339(),
-                modified: tx.modified.to_rfc3339(),
+                execution_date: tx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                created: tx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                modified: tx.modified.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             }
         })
         .collect();
@@ -209,21 +213,60 @@ pub async fn list_module_txs(
 
 // ── All transactions ──────────────────────────────────────────────────────────
 
+/// Multisig transaction response with transfers and txType for all-transactions endpoint.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AllTxItem {
-    pub tx_type: String,
-    pub execution_date: Option<String>,
-    pub transaction_hash: Option<String>,
-    pub block_number: Option<i32>,
+pub struct MultisigTxWithTransfersResponse {
+    #[serde(flatten)]
+    pub inner: MultisigTxResponse,
     pub transfers: Vec<TransferResponse>,
-    pub safe: Option<String>,
-    pub nonce: Option<u64>,
-    pub is_executed: Option<bool>,
-    pub module: Option<String>,
+    pub tx_type: String,
+}
+
+/// Module transaction response with transfers and txType for all-transactions endpoint.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleTxWithTransfersResponse {
+    pub created: String,
+    pub execution_date: String,
+    pub block_number: Option<i32>,
+    pub is_successful: bool,
+    pub transaction_hash: Option<String>,
+    pub safe: String,
+    pub module: String,
+    pub to: String,
+    pub value: String,
+    pub data: Option<String>,
+    pub operation: i16,
+    pub data_decoded: Option<serde_json::Value>,
+    pub module_transaction_id: String,
+    pub transfers: Vec<TransferResponse>,
+    pub tx_type: String,
+}
+
+/// Plain Ethereum transaction with transfers for all-transactions endpoint.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EthereumTxWithTransfersResponse {
+    pub execution_date: String,
     #[serde(rename = "from")]
     pub from_addr: Option<String>,
     pub to: Option<String>,
+    pub data: Option<String>,
+    pub tx_hash: Option<String>,
+    pub block_number: Option<i32>,
+    pub transfers: Vec<TransferResponse>,
+    pub tx_type: String,
+}
+
+/// Polymorphic response for the all-transactions endpoint.
+/// Uses untagged serde so each variant serializes with its own field set.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum AllTxItem {
+    Multisig(MultisigTxWithTransfersResponse),
+    Module(ModuleTxWithTransfersResponse),
+    Ethereum(EthereumTxWithTransfersResponse),
 }
 
 pub async fn all_transactions(
@@ -253,9 +296,55 @@ pub async fn all_transactions(
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
 
-    // Batch-load all transfers for the tx ids on this page (single query)
-    let transfer_repo = TransferRepo { pool: &state.db };
     let tx_ids: Vec<Vec<u8>> = page_items.iter().map(|item| item.ethereum_tx_id.clone()).collect();
+
+    // Batch-load multisig transactions for these tx ids
+    let multisig_repo = MultisigTransactionRepo { pool: &state.db };
+    let multisig_txs = multisig_repo
+        .find_by_ethereum_tx_ids(&addr_bytes, &tx_ids)
+        .await
+        .unwrap_or_default();
+
+    // Index multisig txs by ethereum_tx_id
+    let mut multisig_by_tx: std::collections::HashMap<Vec<u8>, Vec<common::models::multisig_transaction::MultisigTransaction>> =
+        std::collections::HashMap::new();
+    for mtx in multisig_txs {
+        if let Some(ref etx_id) = mtx.ethereum_tx_id {
+            multisig_by_tx
+                .entry(etx_id.clone())
+                .or_default()
+                .push(mtx);
+        }
+    }
+
+    // Batch-load module transactions for these tx ids
+    let module_repo = ModuleTransactionRepo { pool: &state.db };
+    let module_txs = module_repo
+        .find_by_ethereum_tx_ids(&addr_bytes, &tx_ids)
+        .await
+        .unwrap_or_default();
+
+    // Get internal_tx_id -> ethereum_tx_id mapping for module txs
+    let internal_tx_ids: Vec<i64> = module_txs.iter().map(|mt| mt.internal_tx_id).collect();
+    let itx_to_etx = module_repo
+        .get_ethereum_tx_ids_for_internal_txs(&internal_tx_ids)
+        .await
+        .unwrap_or_default();
+
+    // Index module txs by ethereum_tx_id
+    let mut module_by_tx: std::collections::HashMap<Vec<u8>, Vec<common::models::module_transaction::ModuleTransaction>> =
+        std::collections::HashMap::new();
+    for mtx in module_txs {
+        if let Some(etx_id) = itx_to_etx.get(&mtx.internal_tx_id) {
+            module_by_tx
+                .entry(etx_id.clone())
+                .or_default()
+                .push(mtx);
+        }
+    }
+
+    // Batch-load all transfers for the tx ids on this page
+    let transfer_repo = TransferRepo { pool: &state.db };
     let all_transfers = transfer_repo
         .list_by_tx_ids(&tx_ids)
         .await
@@ -271,31 +360,85 @@ pub async fn all_transactions(
             .push(transfer_row_to_response(row));
     }
 
-    let mut results = Vec::new();
+    // Batch-load confirmations for all multisig txs on this page
+    let conf_repo = MultisigConfirmationRepo { pool: &state.db };
+
+    let mut results: Vec<AllTxItem> = Vec::new();
     for item in &page_items {
+        let item_transfers = transfers_by_tx
+            .remove(&item.ethereum_tx_id)
+            .unwrap_or_default();
+
+        // Check if this ethereum_tx_id corresponds to a multisig tx
+        if let Some(mut mtxs) = multisig_by_tx.remove(&item.ethereum_tx_id) {
+            let exec_info = load_exec_info(&state.db, &item.ethereum_tx_id).await;
+            for mtx in mtxs.drain(..) {
+                let confs = conf_repo
+                    .list_by_tx_hash(&mtx.safe_tx_hash)
+                    .await
+                    .unwrap_or_default();
+                let conf_required = load_confirmations_required(&state.db, &mtx.safe, &mtx.nonce).await;
+                let inner = build_multisig_response(&mtx, confs, exec_info.as_ref(), conf_required);
+                results.push(AllTxItem::Multisig(MultisigTxWithTransfersResponse {
+                    inner,
+                    transfers: item_transfers.clone(),
+                    tx_type: "MULTISIG_TRANSACTION".to_string(),
+                }));
+            }
+            continue;
+        }
+
+        // Check if this ethereum_tx_id corresponds to a module tx
+        if let Some(mut mtxs) = module_by_tx.remove(&item.ethereum_tx_id) {
+            let tx_hash_hex: String = item
+                .ethereum_tx_id
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            for mtx in mtxs.drain(..) {
+                let data_hex = mtx.data.as_ref().map(|d| {
+                    format!(
+                        "0x{}",
+                        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    )
+                });
+                results.push(AllTxItem::Module(ModuleTxWithTransfersResponse {
+                    created: mtx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    execution_date: mtx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    block_number: None,
+                    is_successful: !mtx.failed,
+                    transaction_hash: Some(format!("0x{tx_hash_hex}")),
+                    safe: to_checksum_hex(&mtx.safe),
+                    module: to_checksum_hex(&mtx.module),
+                    to: to_checksum_hex(&mtx.to),
+                    value: mtx.value.to_plain_string(),
+                    data: data_hex,
+                    operation: mtx.operation,
+                    data_decoded: None,
+                    module_transaction_id: format!("i{tx_hash_hex}"),
+                    transfers: item_transfers.clone(),
+                    tx_type: "MODULE_TRANSACTION".to_string(),
+                }));
+            }
+            continue;
+        }
+
+        // Fallback: plain Ethereum transaction
         let tx_hash_hex: String = item
             .ethereum_tx_id
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-
-        let item_transfers = transfers_by_tx
-            .remove(&item.ethereum_tx_id)
-            .unwrap_or_default();
-
-        results.push(AllTxItem {
-            tx_type: "ETHEREUM_TRANSACTION".to_string(),
-            execution_date: Some(item.timestamp.to_rfc3339()),
-            transaction_hash: Some(format!("0x{tx_hash_hex}")),
-            block_number: None,
-            transfers: item_transfers,
-            safe: Some(to_checksum_hex(&item.safe)),
-            nonce: None,
-            is_executed: None,
-            module: None,
+        results.push(AllTxItem::Ethereum(EthereumTxWithTransfersResponse {
+            execution_date: item.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             from_addr: None,
             to: None,
-        });
+            data: None,
+            tx_hash: Some(format!("0x{tx_hash_hex}")),
+            block_number: None,
+            transfers: item_transfers,
+            tx_type: "ETHEREUM_TRANSACTION".to_string(),
+        }));
     }
 
     let base_url = format!("/api/v1/safes/{address}/all-transactions/");

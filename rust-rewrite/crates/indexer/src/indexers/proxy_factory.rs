@@ -101,6 +101,8 @@ impl ProxyFactoryIndexer {
         // ── Step 2: upsert EthereumBlock + EthereumTx for each unique block/tx ───
         let mut seen_blocks: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut seen_txs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Also capture raw tx.input per tx_hash for setup_data / salt_nonce decoding.
+        let mut tx_input_by_hash: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
 
         for log in &logs {
             let block_num = crate::provider::parse_hex_u64(&log.block_number)
@@ -187,6 +189,9 @@ impl ProxyFactoryIndexer {
                         ).ok();
                         let now = chrono::Utc::now();
 
+                        // Store raw input for later decoding.
+                        tx_input_by_hash.insert(tx_hash_str.clone(), data_bytes.clone());
+
                         if let Err(e) = sqlx::query(
                             r#"
                             INSERT INTO history_ethereumtx
@@ -253,10 +258,11 @@ impl ProxyFactoryIndexer {
             }
             let topic0_b256 = alloy_primitives::B256::from(topic0);
 
-            // Decode the proxy address from the log.
+            // Decode the proxy address and singleton from the log.
+            let mut singleton_bytes: Option<Vec<u8>> = None;
             let proxy_hex: Option<String> =
                 if topic0_b256 == ProxyCreationV111::SIGNATURE_HASH {
-                    // v1.1.1: proxy is the only data word.
+                    // v1.1.1: proxy is the only data word; no singleton in event.
                     let data_hex = log.data.strip_prefix("0x").unwrap_or(&log.data);
                     if data_hex.len() >= 64 {
                         Some(format!("0x{}", &data_hex[24..64]))
@@ -267,14 +273,15 @@ impl ProxyFactoryIndexer {
                     // v1.3.0 OR v1.4.1 (same topic0; `indexed` doesn't change the hash).
                     let data_hex = log.data.strip_prefix("0x").unwrap_or(&log.data);
                     if data_hex.len() >= 128 {
-                        // v1.3.0: both proxy and singleton are non-indexed → proxy in data[0].
+                        // v1.3.0: both proxy and singleton non-indexed → proxy in data[0], singleton in data[1].
+                        singleton_bytes = Some(hex_to_bytes_or_default(
+                            &format!("0x{}", &data_hex[88..128]), 20,
+                        ));
                         Some(format!("0x{}", &data_hex[24..64]))
                     } else if data_hex.len() >= 64 && log.topics.len() >= 2 {
                         // 32-byte data + indexed param → could be:
                         //   standard v1.4.1: proxy indexed in topics[1], singleton in data
                         //   zkSync variant:  singleton indexed in topics[1], proxy in data
-                        //
-                        // Disambiguate by checking if topics[1] is a known singleton.
                         let topic1 = &log.topics[1];
                         let t1 = topic1.strip_prefix("0x").unwrap_or(topic1);
                         let t1_addr_bytes = if t1.len() == 64 {
@@ -286,9 +293,13 @@ impl ProxyFactoryIndexer {
                         if known_singletons.contains(&t1_addr_bytes) {
                             // topics[1] is a known singleton → zkSync variant: proxy is in data.
                             debug!("detected zkSync ProxyCreation variant: singleton in topics[1], proxy in data");
+                            singleton_bytes = Some(t1_addr_bytes);
                             Some(format!("0x{}", &data_hex[24..64]))
                         } else if t1.len() == 64 {
-                            // Standard v1.4.1: proxy is in topics[1].
+                            // Standard v1.4.1: proxy is in topics[1], singleton in data.
+                            singleton_bytes = Some(hex_to_bytes_or_default(
+                                &format!("0x{}", &data_hex[24..64]), 20,
+                            ));
                             Some(format!("0x{}", &t1[24..64]))
                         } else {
                             None
@@ -304,6 +315,13 @@ impl ProxyFactoryIndexer {
                 continue;
             };
 
+            // Extract factory_address from the log emitter address.
+            let factory_addr_bytes = hex_to_bytes_or_default(&log.address, 20);
+
+            // Decode setup_data and salt_nonce from the deployment tx input.
+            let tx_input = tx_input_by_hash.get(&log.transaction_hash).cloned().unwrap_or_default();
+            let (setup_data, salt_nonce) = decode_proxy_call_input(&tx_input);
+
             // Convert hex address to 20-byte slice.
             let addr_str = proxy_addr_hex.strip_prefix("0x").unwrap_or(&proxy_addr_hex);
             if addr_str.len() != 40 {
@@ -313,15 +331,27 @@ impl ProxyFactoryIndexer {
             let addr_bytes = hex_to_bytes_or_default(&proxy_addr_hex, 20);
             let tx_hash_bytes = hex_to_bytes_or_default(&log.transaction_hash, 32);
 
+            let salt_nonce_bd = salt_nonce.map(|n| sqlx::types::BigDecimal::from(n));
+
             let result = sqlx::query(
                 r#"
-                INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned)
-                VALUES ($1, $2, NOW(), false)
-                ON CONFLICT (address) DO NOTHING
+                INSERT INTO history_safecontract
+                    (address, ethereum_tx_id, created, banned,
+                     master_copy, factory_address, setup_data, salt_nonce)
+                VALUES ($1, $2, NOW(), false, $3, $4, $5, $6)
+                ON CONFLICT (address) DO UPDATE
+                    SET master_copy     = EXCLUDED.master_copy,
+                        factory_address = EXCLUDED.factory_address,
+                        setup_data      = EXCLUDED.setup_data,
+                        salt_nonce      = EXCLUDED.salt_nonce
                 "#,
             )
             .bind(&addr_bytes)
             .bind(&tx_hash_bytes)
+            .bind(singleton_bytes.as_deref())
+            .bind(&factory_addr_bytes)
+            .bind(setup_data.as_deref())
+            .bind(salt_nonce_bd.as_ref())
             .execute(&self.pool)
             .await;
 
@@ -344,6 +374,73 @@ impl ProxyFactoryIndexer {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+/// Decode proxy factory call input to extract (setup_data, salt_nonce).
+///
+/// Supports:
+/// - `createProxy(address,bytes)` selector 0x61b69abd
+/// - `createProxyWithNonce(address,bytes,uint256)` selector 0x1688f0b9
+/// - `createProxyWithCallback(address,bytes,uint256,address)` selector 0x1e52b518
+///
+/// Returns (setup_data_bytes, salt_nonce_u64).
+pub fn decode_proxy_call_input(input: &[u8]) -> (Option<Vec<u8>>, Option<u64>) {
+    if input.len() < 4 {
+        return (None, None);
+    }
+    let selector = &input[0..4];
+    let args = &input[4..];
+
+    match selector {
+        // createProxyWithNonce(address,bytes,uint256)
+        [0x16, 0x88, 0xf0, 0xb9] |
+        // createProxyWithCallback(address,bytes,uint256,address)
+        [0x1e, 0x52, 0xb5, 0x18] => {
+            // args layout:
+            //   slot 0 [0..32]:  _masterCopy (padded)
+            //   slot 1 [32..64]: offset to bytes initializer
+            //   slot 2 [64..96]: saltNonce
+            //   at offset: length (32) + data
+            if args.len() < 96 { return (None, None); }
+            let salt = u64_from_be_bytes_32(&args[64..96]);
+            let offset = usize_from_be_bytes_32(&args[32..64]);
+            let setup = extract_bytes_at_offset(args, offset);
+            (setup, Some(salt))
+        }
+        // createProxy(address,bytes)
+        [0x61, 0xb6, 0x9a, 0xbd] => {
+            // args layout:
+            //   slot 0 [0..32]:  masterCopy (padded)
+            //   slot 1 [32..64]: offset to bytes data
+            //   at offset: length (32) + data
+            if args.len() < 64 { return (None, None); }
+            let offset = usize_from_be_bytes_32(&args[32..64]);
+            let setup = extract_bytes_at_offset(args, offset);
+            (setup, None)
+        }
+        _ => (None, None),
+    }
+}
+
+/// Read a big-endian u64 from the last 8 bytes of a 32-byte slice.
+fn u64_from_be_bytes_32(b: &[u8]) -> u64 {
+    if b.len() < 32 { return 0; }
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(&b[24..32]);
+    u64::from_be_bytes(arr)
+}
+
+/// Read a usize from the last 8 bytes of a 32-byte slice (offset values).
+fn usize_from_be_bytes_32(b: &[u8]) -> usize {
+    u64_from_be_bytes_32(b) as usize
+}
+
+/// Extract a `bytes` ABI-encoded value at `offset` within `args`.
+fn extract_bytes_at_offset(args: &[u8], offset: usize) -> Option<Vec<u8>> {
+    if offset + 32 > args.len() { return None; }
+    let length = usize_from_be_bytes_32(&args[offset..offset + 32]);
+    if offset + 32 + length > args.len() { return None; }
+    Some(args[offset + 32..offset + 32 + length].to_vec())
+}
 
 /// Decode a "0x…" hex string into exactly `expected_len` bytes, padding / truncating as needed.
 fn hex_to_bytes_or_default(hex: &str, expected_len: usize) -> Vec<u8> {

@@ -12,4 +12,7 @@ done
 echo "=== Seeding Creator Testnet contracts ==="
 psql "$DATABASE_URL" -f /seed/seed_creator_testnet.sql --quiet
 
+echo "=== Seeding multisig transaction data ==="
+psql "$DATABASE_URL" -f /seed/seed_multisig_data.sql --quiet
+
 echo "=== Database ready ==="

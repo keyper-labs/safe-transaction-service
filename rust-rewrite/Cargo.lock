@@ -301,6 +301,7 @@ dependencies = [
  "chrono",
  "common",
  "hex",
+ "indexer",
  "k256",
  "serde",
  "serde_json",
