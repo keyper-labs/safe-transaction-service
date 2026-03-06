@@ -27,6 +27,8 @@ pub struct EthLog {
     pub block_hash: String,
     #[serde(rename = "logIndex")]
     pub log_index: String,
+    #[serde(rename = "transactionIndex", default)]
+    pub transaction_index: String,
     /// topic0 first, then indexed params
     pub topics: Vec<String>,
     /// ABI-encoded non-indexed params, "0x..."
@@ -170,6 +172,25 @@ impl RpcClient {
             )));
         }
         serde_json::from_value(result).map_err(|e| IndexerError::Decode(e.to_string()))
+    }
+
+    /// Read a storage slot from a contract.
+    /// Returns the 32-byte hex value, e.g. "0x0000...0000abcdef...".
+    pub async fn get_storage_at(
+        &self,
+        address: &str,
+        slot: &str,
+    ) -> Result<String, IndexerError> {
+        let result = self
+            .call_raw(
+                "eth_getStorageAt",
+                serde_json::json!([address, slot, "latest"]),
+            )
+            .await?;
+        result
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| IndexerError::Decode("eth_getStorageAt returned non-string".into()))
     }
 }
 

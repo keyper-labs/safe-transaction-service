@@ -26,12 +26,15 @@ pub enum SafeFunction {
     },
     AddOwnerWithThreshold {
         owner: Address,
-        threshold: u64,
+        /// `None` when sourced from an L2 event (AddedOwner) which doesn't carry threshold.
+        /// In that case the current threshold is preserved.
+        threshold: Option<u64>,
     },
     RemoveOwner {
         prev_owner: Address,
         owner: Address,
-        threshold: u64,
+        /// `None` when sourced from an L2 event (RemovedOwner) which doesn't carry threshold.
+        threshold: Option<u64>,
     },
     SwapOwner {
         prev_owner: Address,
@@ -58,7 +61,9 @@ pub enum SafeFunction {
         module: Address,
     },
     ExecTransaction {
-        nonce: u64, // the nonce of the executed tx (state.nonce becomes nonce + 1)
+        /// `None` when the L2 event's additionalInfo could not be decoded.
+        /// Falls back to `state.nonce` so that nonce still increments.
+        nonce: Option<u64>,
     },
     ApproveHash {
         hash: B256,
@@ -92,7 +97,10 @@ impl SafeProcessor {
             SafeFunction::AddOwnerWithThreshold { owner, threshold } => {
                 // Python: safe_last_status.owners.insert(0, owner)
                 new_state.owners.insert(0, owner);
-                new_state.threshold = threshold;
+                // L2 events (AddedOwner) don't carry threshold → keep current.
+                if let Some(t) = threshold {
+                    new_state.threshold = t;
+                }
             }
             SafeFunction::RemoveOwner { owner, threshold, .. } => {
                 if !new_state.owners.contains(&owner) {
@@ -102,7 +110,10 @@ impl SafeProcessor {
                     )));
                 }
                 new_state.owners.retain(|o| o != &owner);
-                new_state.threshold = threshold;
+                // L2 events (RemovedOwner) don't carry threshold → keep current.
+                if let Some(t) = threshold {
+                    new_state.threshold = t;
+                }
             }
             SafeFunction::SwapOwner {
                 old_owner,
@@ -147,7 +158,9 @@ impl SafeProcessor {
                 new_state.enabled_modules.retain(|m| m != &module);
             }
             SafeFunction::ExecTransaction { nonce } => {
-                new_state.nonce = nonce + 1;
+                // When nonce is None (additionalInfo decode failed), use current state nonce.
+                let actual_nonce = nonce.unwrap_or(state.nonce);
+                new_state.nonce = actual_nonce + 1;
             }
             SafeFunction::ApproveHash { .. } => {
                 // No state change for SafeState itself
@@ -216,7 +229,7 @@ mod tests {
             &state,
             SafeFunction::AddOwnerWithThreshold {
                 owner: new_owner,
-                threshold: 2,
+                threshold: Some(2),
             },
         )
         .unwrap();
@@ -234,7 +247,7 @@ mod tests {
             SafeFunction::RemoveOwner {
                 prev_owner: Address::ZERO,
                 owner: owner_to_remove,
-                threshold: 1,
+                threshold: Some(1),
             },
         )
         .unwrap();
@@ -252,7 +265,7 @@ mod tests {
             SafeFunction::RemoveOwner {
                 prev_owner: Address::ZERO,
                 owner: bad,
-                threshold: 1,
+                threshold: Some(1),
             },
         );
         assert!(matches!(
@@ -265,7 +278,7 @@ mod tests {
     fn exec_tx_increments_nonce() {
         let state = test_state();
         let new =
-            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 0 }).unwrap();
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: Some(0) }).unwrap();
         assert_eq!(new.nonce, 1);
     }
 
@@ -408,13 +421,13 @@ mod tests {
     fn exec_tx_multiple_nonces() {
         let state = test_state();
         let s1 =
-            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 0 }).unwrap();
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: Some(0) }).unwrap();
         assert_eq!(s1.nonce, 1);
         let s2 =
-            SafeProcessor::apply(&s1, SafeFunction::ExecTransaction { nonce: 1 }).unwrap();
+            SafeProcessor::apply(&s1, SafeFunction::ExecTransaction { nonce: Some(1) }).unwrap();
         assert_eq!(s2.nonce, 2);
         let s3 =
-            SafeProcessor::apply(&s2, SafeFunction::ExecTransaction { nonce: 2 }).unwrap();
+            SafeProcessor::apply(&s2, SafeFunction::ExecTransaction { nonce: Some(2) }).unwrap();
         assert_eq!(s3.nonce, 3);
     }
 
@@ -456,7 +469,7 @@ mod tests {
             &state,
             SafeFunction::AddOwnerWithThreshold {
                 owner: owner_3,
-                threshold: 2,
+                threshold: Some(2),
             },
         )
         .unwrap();
@@ -466,7 +479,7 @@ mod tests {
             &s1,
             SafeFunction::AddOwnerWithThreshold {
                 owner: owner_4,
-                threshold: 2,
+                threshold: Some(2),
             },
         )
         .unwrap();
@@ -571,12 +584,12 @@ mod tests {
         // 2. execTransaction + addOwnerWithThreshold
         let new_owner = address!("2222222222222222222222222222222222222222");
         let state =
-            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 0 }).unwrap();
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: Some(0) }).unwrap();
         let state = SafeProcessor::apply(
             &state,
             SafeFunction::AddOwnerWithThreshold {
                 owner: new_owner,
-                threshold: 2,
+                threshold: Some(2),
             },
         )
         .unwrap();
@@ -587,7 +600,7 @@ mod tests {
         // 3. execTransaction + swapOwner
         let another_owner = address!("3333333333333333333333333333333333333333");
         let state =
-            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 1 }).unwrap();
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: Some(1) }).unwrap();
         let state = SafeProcessor::apply(
             &state,
             SafeFunction::SwapOwner {
@@ -603,13 +616,13 @@ mod tests {
 
         // 4. execTransaction + removeOwner
         let state =
-            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 2 }).unwrap();
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: Some(2) }).unwrap();
         let state = SafeProcessor::apply(
             &state,
             SafeFunction::RemoveOwner {
                 prev_owner: Address::ZERO,
                 owner: another_owner,
-                threshold: 1,
+                threshold: Some(1),
             },
         )
         .unwrap();
@@ -620,7 +633,7 @@ mod tests {
         // 5. execTransaction + setFallbackHandler
         let new_fh = address!("dddddddddddddddddddddddddddddddddddddddd");
         let state =
-            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 3 }).unwrap();
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: Some(3) }).unwrap();
         let state =
             SafeProcessor::apply(&state, SafeFunction::SetFallbackHandler { handler: new_fh })
                 .unwrap();
@@ -630,7 +643,7 @@ mod tests {
         // 6. execTransaction + changeMasterCopy
         let new_mc = address!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
         let state =
-            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 4 }).unwrap();
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: Some(4) }).unwrap();
         let state = SafeProcessor::apply(
             &state,
             SafeFunction::ChangeMasterCopy {
@@ -645,7 +658,7 @@ mod tests {
         // 7. execTransaction + enableModule
         let module = address!("7777777777777777777777777777777777777777");
         let state =
-            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 5 }).unwrap();
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: Some(5) }).unwrap();
         let state =
             SafeProcessor::apply(&state, SafeFunction::EnableModule { module }).unwrap();
         assert_eq!(state.enabled_modules, vec![module]);
@@ -653,7 +666,7 @@ mod tests {
 
         // 8. execTransaction + disableModule
         let state =
-            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 6 }).unwrap();
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: Some(6) }).unwrap();
         let state = SafeProcessor::apply(
             &state,
             SafeFunction::DisableModule {
@@ -720,7 +733,7 @@ mod tests {
         // ExecTransaction should preserve owners, threshold, etc.
         let state = test_state();
         let state =
-            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: 0 }).unwrap();
+            SafeProcessor::apply(&state, SafeFunction::ExecTransaction { nonce: Some(0) }).unwrap();
         assert_eq!(state.nonce, 1);
         assert_eq!(state.owners.len(), 2); // unchanged
         assert_eq!(state.threshold, 1); // unchanged
@@ -746,7 +759,7 @@ mod tests {
             SafeFunction::RemoveOwner {
                 prev_owner: Address::ZERO,
                 owner,
-                threshold: 1,
+                threshold: Some(1),
             },
         )
         .unwrap();
@@ -757,7 +770,7 @@ mod tests {
             &state,
             SafeFunction::AddOwnerWithThreshold {
                 owner,
-                threshold: 1,
+                threshold: Some(1),
             },
         )
         .unwrap();

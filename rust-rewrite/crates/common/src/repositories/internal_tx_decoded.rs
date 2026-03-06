@@ -39,7 +39,7 @@ impl<'a> InternalTxDecodedRepo<'a> {
 
     /// Marks a decoded transaction as processed by its internal_tx_id.
     pub async fn mark_processed(&self, internal_tx_id: i64) -> Result<(), AppError> {
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE history_internaltxdecoded
             SET processed = TRUE
@@ -49,6 +49,12 @@ impl<'a> InternalTxDecodedRepo<'a> {
         .bind(internal_tx_id)
         .execute(self.pool)
         .await?;
+
+        tracing::debug!(
+            internal_tx_id,
+            rows_affected = result.rows_affected(),
+            "mark_processed"
+        );
 
         Ok(())
     }

@@ -1,10 +1,15 @@
-# Docker Compose for Rust rewrite — Phase 2+ integration testing
-# Provides PostgreSQL + Redis.  Ethereum RPC uses a remote QuikNode endpoint (no local container).
+# Docker Compose for Rust rewrite — full stack with live Creator Testnet indexing
 #
 # Usage:
-#   docker-compose up -d               # start services
-#   docker-compose down -v             # stop and wipe volumes
-#   docker-compose ps                  # check health status
+#   docker compose up -d               # start all services (migrate → api + worker)
+#   docker compose down -v             # stop and wipe volumes
+#   docker compose logs -f worker      # follow indexer logs
+#   docker compose ps                  # check health status
+#
+# Host ports (for local cargo test compatibility):
+#   PostgreSQL: localhost:5433
+#   Redis:      localhost:6380
+#   API:        localhost:8000
 
 services:
   postgres:
@@ -34,6 +39,53 @@ services:
       timeout: 5s
       retries: 10
       start_period: 5s
+
+  # One-shot init container: applies SQL migrations + seeds contract addresses
+  migrate:
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
+    volumes:
+      - ./migrations:/migrations:ro
+      - ./scripts:/seed:ro
+    entrypoint: ["sh", "/seed/init-db.sh"]
+    restart: "no"
+
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
+      REDIS_URL: redis://redis:6379
+      ETHEREUM_NODE_URL: https://zksync-os-testnet-creator.zksync.dev/
+      ETH_L2_NETWORK: "true"
+      ETH_REORG_BLOCKS: "5"
+      PORT: "8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: ["worker"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
+      REDIS_URL: redis://redis:6379
+      ETHEREUM_NODE_URL: https://zksync-os-testnet-creator.zksync.dev/
+      ETH_L2_NETWORK: "true"
+      ETH_REORG_BLOCKS: "5"
+      RUST_LOG: "info,indexer::tx_processor=debug,worker::jobs::processing=debug,common::repositories::internal_tx_decoded=debug"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
 
 volumes:
   pgdata:

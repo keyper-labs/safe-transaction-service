@@ -97,15 +97,14 @@ pub async fn index_safe_events(
         // Determine the block range to scan.
         let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
 
-        // Fetch the last scanned block from the database (0 if never scanned).
-        // block_number is INTEGER (INT4), so decode as i32 then widen to u64.
-        let last_scanned: i32 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(block_number), 0) FROM history_internaltx",
+        // Fetch the last scanned block from indexing status (type 1 = safe events).
+        let last_scanned: Option<i32> = sqlx::query_scalar(
+            "SELECT block_number FROM history_indexingstatus WHERE indexing_type = 1",
         )
-        .fetch_one(&state.pool)
+        .fetch_optional(&state.pool)
         .await
-        .map_err(|e| format!("failed to query last scanned block: {e}"))?;
-        let last_scanned = last_scanned as u64;
+        .map_err(|e| format!("failed to query safe events last block: {e}"))?;
+        let last_scanned = last_scanned.unwrap_or(0) as u64;
 
         let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
             tracing::debug!("index_safe_events: already up to date");
@@ -117,14 +116,33 @@ pub async fn index_safe_events(
             .await
             .map_err(|e| e.to_string())?;
 
+        // Wrap all event inserts + scan progress in a single transaction so
+        // that process_decoded_txs never sees a partial set of events.
+        let mut tx = state.pool.begin().await
+            .map_err(|e| format!("failed to begin transaction: {e}"))?;
+
         let mut processed = 0usize;
         for log in &logs {
             indexer
-                .process_log(log, &state.pool)
+                .process_log(log, &mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
             processed += 1;
         }
+
+        // Advance scan progress so the next run continues where we left off.
+        sqlx::query(
+            "INSERT INTO history_indexingstatus (indexing_type, block_number) \
+             VALUES (1, $1) \
+             ON CONFLICT (indexing_type) DO UPDATE SET block_number = $1",
+        )
+        .bind((to + 1) as i32)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("failed to update safe events scan progress: {e}"))?;
+
+        tx.commit().await
+            .map_err(|e| format!("failed to commit transaction: {e}"))?;
 
         tracing::info!(from, to, logs = logs.len(), processed, "index_safe_events: completed scan");
         Ok(())
@@ -261,6 +279,15 @@ pub async fn index_new_proxies(
 
         let logs = indexer.find_logs(from, to).await.map_err(|e| e.to_string())?;
         let processed = indexer.process_logs(logs).await.map_err(|e| e.to_string())?;
+
+        // Advance scan progress so the next run continues where we left off.
+        sqlx::query(
+            "UPDATE history_proxyfactory SET tx_block_number = $1 WHERE tx_block_number < $1",
+        )
+        .bind(to as i32)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| format!("failed to update proxy factory scan progress: {e}"))?;
 
         tracing::info!(from, to, processed, "index_new_proxies: completed scan");
         Ok(())

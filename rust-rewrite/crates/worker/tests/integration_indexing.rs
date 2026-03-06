@@ -505,9 +505,11 @@ async fn test_safe_events_process_log_inserts_rows() {
         transaction_hash: "0x2b4d9886e32fdd5b05072b592c7b5d2e50020282cd7d234a2054e71458887c36".to_string(),
         block_hash: "0xdfa4d85183c64488211b6a270a9b1231463d014538fe61586fe83a650ca62576".to_string(),
         log_index: "0x0".to_string(),
+        transaction_index: "0x0".to_string(),
     };
 
-    let result = indexer.process_log(&log, &pool).await;
+    let mut conn = pool.acquire().await.expect("acquire connection");
+    let result = indexer.process_log(&log, &mut *conn).await;
     assert!(result.is_ok(), "process_log must succeed: {:?}", result);
 
     // Verify EthereumTx was inserted
@@ -584,11 +586,13 @@ async fn test_safe_events_process_log_is_idempotent() {
         transaction_hash: format!("0x{}", "ee".repeat(32)),
         block_hash: format!("0x{}", "ff".repeat(32)),
         log_index: "0x0".to_string(),
+        transaction_index: "0x0".to_string(),
     };
 
     // Process twice
-    indexer.process_log(&log, &pool).await.expect("first process_log");
-    indexer.process_log(&log, &pool).await.expect("second process_log");
+    let mut conn = pool.acquire().await.expect("acquire connection");
+    indexer.process_log(&log, &mut *conn).await.expect("first process_log");
+    indexer.process_log(&log, &mut *conn).await.expect("second process_log");
 
     // Verify only one InternalTx was created (ON CONFLICT DO NOTHING)
     let tx_hash = vec![0xeeu8; 32];

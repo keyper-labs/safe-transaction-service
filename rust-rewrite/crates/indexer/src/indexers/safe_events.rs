@@ -6,7 +6,10 @@ use tracing::debug;
 use crate::{
     block_range::BlockRangeConfig,
     errors::IndexerError,
-    indexers::events::{hex_to_b256, hex_to_bytes, safe_event_topics, topic0_to_function_name, SafeSetup},
+    indexers::events::{
+        hex_to_b256, hex_to_bytes, safe_event_topics, topic0_to_function_name,
+        SafeMultiSigTransaction, SafeSetup,
+    },
     provider::{block_to_hex, EthLog, LogFilter, RpcClient},
 };
 
@@ -76,7 +79,7 @@ impl SafeEventsIndexer {
     pub async fn process_log(
         &self,
         log: &EthLog,
-        pool: &sqlx::PgPool,
+        conn: &mut sqlx::PgConnection,
     ) -> Result<(), IndexerError> {
         let topic0 = log.topics.first().map(String::as_str).unwrap_or("");
         let function_name = match Self::event_to_function_name(topic0) {
@@ -96,6 +99,15 @@ impl SafeEventsIndexer {
         let safe_addr_bytes = hex_to_bytes(&log.address).unwrap_or_default();
         let block_hash_bytes = hex_to_bytes(&log.block_hash).unwrap_or_default();
 
+        // Use the log_index as trace_address so each event within the same tx
+        // gets its own InternalTx row. Python does: trace_address = str(log_index).
+        // Without this, the UNIQUE(ethereum_tx_id, trace_address) constraint causes
+        // only the first event per tx to be stored, silently dropping the rest.
+        let log_index = crate::provider::parse_hex_u64(&log.log_index).unwrap_or(0);
+        let trace_address = log_index.to_string();
+        let transaction_index = crate::provider::parse_hex_u64(&log.transaction_index)
+            .unwrap_or(0) as i32;
+
         // ── 0. Upsert EthereumBlock (minimal row; full data filled by a later pass) ──
         //    block_id is an FK to history_ethereumblock(number), so we must ensure
         //    the block row exists before inserting the tx.
@@ -114,7 +126,7 @@ impl SafeEventsIndexer {
         .bind(block_number)
         .bind(&block_hash_bytes)
         .bind(&parent_hash_placeholder)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
@@ -122,23 +134,27 @@ impl SafeEventsIndexer {
         let _ = sqlx::query(
             r#"
             INSERT INTO history_ethereumtx (tx_hash, block_id, transaction_index, _from, gas, gas_price, data, nonce, value, created, modified)
-            VALUES ($1, $2, 0, '\x0000000000000000000000000000000000000000', 0, 0, '\x', 0, 0, NOW(), NOW())
+            VALUES ($1, $2, $3, '\x0000000000000000000000000000000000000000', 0, 0, '\x', 0, 0, NOW(), NOW())
             ON CONFLICT (tx_hash) DO NOTHING
             "#,
         )
         .bind(&tx_hash_bytes)
         .bind(block_number)
-        .execute(pool)
+        .bind(transaction_index)
+        .execute(&mut *conn)
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
         // ── 2. Upsert InternalTx ─────────────────────────────────────────────────
+        // trace_address = str(log_index) to match Python behaviour and avoid
+        // the UNIQUE(ethereum_tx_id, trace_address) collision when multiple
+        // Safe events appear in the same transaction.
         let internal_tx_id: Option<i64> = sqlx::query_scalar(
             r#"
             INSERT INTO history_internaltx
                 (ethereum_tx_id, timestamp, block_number, _from, gas, data, "to", value, gas_used, tx_type, trace_address)
             VALUES
-                ($1, NOW(), $2, $3, 0, '\x', $3, 0, 0, 0, '[]')
+                ($1, NOW(), $2, $3, 0, '\x', $3, 0, 0, 0, $4)
             ON CONFLICT DO NOTHING
             RETURNING id
             "#,
@@ -146,7 +162,8 @@ impl SafeEventsIndexer {
         .bind(&tx_hash_bytes)
         .bind(block_number)
         .bind(&safe_addr_bytes)
-        .fetch_optional(pool)
+        .bind(&trace_address)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
@@ -158,18 +175,73 @@ impl SafeEventsIndexer {
         // ── 3. Insert InternalTxDecoded ──────────────────────────────────────────
         let mut args = build_args_json(log);
 
-        // For SafeSetup events, decode the event data and inject structured args
-        // (_owners, _threshold, fallbackHandler) so that TxProcessorService can
-        // reconstruct the initial Safe state.  Without this, decode_to_safe_function
-        // silently returns None because the keys are absent (BUG-P3-007 fix).
+        // Decode event-specific arguments and merge into the args JSON.
+        // This mirrors Python's SafeEventsIndexer._process_decoded_element()
+        // which extracts named fields (owner, _threshold, _masterCopy, nonce, etc.)
+        // from each event's ABI-encoded data before storing.
+        let event_args = if function_name == "setup" {
+            decode_safe_setup_args(log)
+        } else {
+            decode_event_args(function_name, log)
+        };
+
+        if let Some(extra) = event_args {
+            if let (Some(base), Some(extra_obj)) =
+                (args.as_object_mut(), extra.as_object())
+            {
+                for (k, v) in extra_obj {
+                    base.insert(k.clone(), v.clone());
+                }
+                debug!(
+                    function_name,
+                    keys = ?extra_obj.keys().collect::<Vec<_>>(),
+                    "decoded event args"
+                );
+            }
+        } else {
+            debug!(
+                function_name,
+                tx_hash = %log.transaction_hash,
+                "no event-specific args decoded (raw log data stored)"
+            );
+        }
+
+        // For setup events, look up the master copy (singleton) by reading
+        // the proxy's storage slot 0. This is how Safe proxies store the
+        // implementation address. The SafeSetup event's "initiator" is NOT
+        // the master copy — it's the address that called setup().
         if function_name == "setup" {
-            if let Some(setup_args) = decode_safe_setup_args(log) {
-                if let (Some(base), Some(extra)) =
-                    (args.as_object_mut(), setup_args.as_object())
-                {
-                    for (k, v) in extra {
-                        base.insert(k.clone(), v.clone());
+            match self.client.get_storage_at(&log.address, "0x0").await {
+                Ok(slot0_hex) => {
+                    if let Some(mc) = extract_address_from_padded_hex(&slot0_hex) {
+                        // Skip zero-address — slot0 was empty or proxy not yet initialized.
+                        let is_zero = mc.strip_prefix("0x").unwrap_or(&mc).chars().all(|c| c == '0');
+                        if !is_zero {
+                            if let Some(obj) = args.as_object_mut() {
+                                obj.insert(
+                                    "masterCopy".to_string(),
+                                    serde_json::Value::String(mc.clone()),
+                                );
+                            }
+                            debug!(
+                                master_copy = %mc,
+                                safe = %log.address,
+                                "resolved master copy from proxy slot 0"
+                            );
+                        } else {
+                            debug!(
+                                safe = %log.address,
+                                "proxy slot 0 is zero, not setting masterCopy"
+                            );
+                        }
                     }
+                }
+                Err(e) => {
+                    debug!(
+                        error = %e,
+                        safe = %log.address,
+                        "could not read proxy slot 0 for master copy"
+                    );
                 }
             }
         }
@@ -185,7 +257,7 @@ impl SafeEventsIndexer {
         .bind(function_name)
         .bind(sqlx::types::Json(args))
         .bind(&safe_addr_bytes)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
@@ -243,11 +315,229 @@ pub fn decode_safe_setup_args(log: &EthLog) -> Option<serde_json::Value> {
         .map(|b| format!("{b:02x}"))
         .collect();
 
-    Some(serde_json::json!({
+    let mut result = serde_json::json!({
         "_owners": owners,
         "_threshold": threshold,
         "fallbackHandler": format!("0x{fallback_hex}"),
-    }))
+    });
+
+    // NOTE: topics[1] is the "initiator" (who called setup), NOT the master copy.
+    // The master copy (singleton) comes from the ProxyCreation event, which
+    // is processed by ProxyFactoryIndexer. We inject "masterCopy" via
+    // process_log() by querying the DB for the singleton address.
+
+    Some(result)
+}
+
+// ─── Generic event argument decoding ─────────────────────────────────────────
+
+/// Decode event-specific arguments from the raw log and return a JSON object
+/// with the named fields expected by `TxProcessorService::decode_to_safe_function`.
+///
+/// This mirrors Python's `SafeEventsIndexer._process_decoded_element()` which
+/// extracts named fields from each event type before storing them.
+///
+/// Returns `None` when the event could not be decoded (caller should log and continue).
+pub fn decode_event_args(function_name: &str, log: &EthLog) -> Option<serde_json::Value> {
+    match function_name {
+        "addOwnerWithThreshold" => {
+            // AddedOwner(address owner) — L2 event doesn't carry threshold.
+            let owner = extract_single_address_param(log)?;
+            Some(serde_json::json!({
+                "owner": owner,
+                "_threshold": serde_json::Value::Null,
+            }))
+        }
+        "removeOwner" => {
+            // RemovedOwner(address owner) — L2 event doesn't carry threshold.
+            let owner = extract_single_address_param(log)?;
+            Some(serde_json::json!({
+                "owner": owner,
+                "_threshold": serde_json::Value::Null,
+            }))
+        }
+        "changeThreshold" => {
+            // ChangedThreshold(uint256 threshold)
+            let threshold = extract_single_uint_param(log)?;
+            Some(serde_json::json!({
+                "_threshold": threshold,
+            }))
+        }
+        "changeMasterCopy" => {
+            // ChangedMasterCopy(address masterCopy)
+            let master_copy = extract_single_address_param(log)?;
+            Some(serde_json::json!({
+                "_masterCopy": master_copy,
+            }))
+        }
+        "setFallbackHandler" => {
+            // ChangedFallbackHandler(address handler)
+            let handler = extract_single_address_param(log)?;
+            Some(serde_json::json!({
+                "handler": handler,
+            }))
+        }
+        "setGuard" => {
+            // ChangedGuard(address guard)
+            let guard = extract_single_address_param(log)?;
+            Some(serde_json::json!({
+                "guard": guard,
+            }))
+        }
+        "enableModule" | "disableModule" => {
+            // EnabledModule(address module) / DisabledModule(address module)
+            let module = extract_single_address_param(log)?;
+            Some(serde_json::json!({
+                "module": module,
+            }))
+        }
+        "approveHash" => {
+            // ApproveHash(bytes32 indexed approvedHash, address indexed owner)
+            // Both params are indexed → topics[1] = hash, topics[2] = owner.
+            let hash = log.topics.get(1)?;
+            let owner = log.topics.get(2).and_then(|t| extract_address_from_padded_hex(t))?;
+            Some(serde_json::json!({
+                "hashToApprove": hash,
+                "owner": owner,
+            }))
+        }
+        "execTransaction" => {
+            // SafeMultiSigTransaction — decode all fields + additionalInfo for nonce.
+            decode_safe_multisig_tx_args(log)
+        }
+        "execTransactionFromModule" => {
+            // SafeModuleTransaction — extract module address for downstream processing.
+            // SafeModuleTransaction(address module, address to, uint256 value, bytes data, uint8 operation)
+            // All params are non-indexed, packed in data.
+            // For now, we only need the module address.
+            let data_hex = log.data.strip_prefix("0x").unwrap_or(&log.data);
+            if data_hex.len() >= 64 {
+                let module = format!("0x{}", &data_hex[24..64]);
+                Some(serde_json::json!({
+                    "module": module,
+                }))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extract a single address parameter from an event log.
+///
+/// Handles both v1.3.0 (non-indexed, address in data) and v1.4.1
+/// (indexed, address in topics[1]).
+fn extract_single_address_param(log: &EthLog) -> Option<String> {
+    let data_hex = log.data.strip_prefix("0x").unwrap_or(&log.data);
+    // v1.3.0: single non-indexed address param → 32 bytes (64 hex chars) in data
+    if data_hex.len() == 64 {
+        return Some(format!("0x{}", &data_hex[24..64]));
+    }
+    // v1.4.1: indexed address param → in topics[1]
+    if let Some(topic1) = log.topics.get(1) {
+        return extract_address_from_padded_hex(topic1);
+    }
+    None
+}
+
+/// Extract an address from a 32-byte left-padded hex string.
+/// "0x000000000000000000000000abcdef1234..." → "0xabcdef1234..."
+fn extract_address_from_padded_hex(hex: &str) -> Option<String> {
+    let s = hex.strip_prefix("0x").unwrap_or(hex);
+    if s.len() < 40 {
+        return None;
+    }
+    let addr = &s[s.len() - 40..];
+    Some(format!("0x{addr}"))
+}
+
+/// Extract a single uint256 parameter from event data (first 32 bytes).
+fn extract_single_uint_param(log: &EthLog) -> Option<u64> {
+    let data_hex = log.data.strip_prefix("0x").unwrap_or(&log.data);
+    if data_hex.len() >= 64 {
+        let hex = &data_hex[..64];
+        let trimmed = hex.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Some(0);
+        }
+        return u64::from_str_radix(trimmed, 16).ok();
+    }
+    None
+}
+
+/// Decode `SafeMultiSigTransaction` event data and extract fields needed by
+/// `decode_to_safe_function("execTransaction")`.
+///
+/// The critical field is `nonce` which is ABI-encoded inside `additionalInfo`:
+///   `abi.encode(uint256 nonce, address sender, uint256 threshold)`
+fn decode_safe_multisig_tx_args(log: &EthLog) -> Option<serde_json::Value> {
+    let all_topics: Vec<alloy_primitives::B256> = log
+        .topics
+        .iter()
+        .filter_map(|t| hex_to_b256(t).map(alloy_primitives::B256::from))
+        .collect();
+    let data_bytes = hex_to_bytes(&log.data).unwrap_or_default();
+
+    let decoded = SafeMultiSigTransaction::decode_raw_log(&all_topics, &data_bytes, true).ok()?;
+
+    let addr_hex = |a: &alloy_primitives::Address| -> String {
+        format!(
+            "0x{}",
+            a.as_slice()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    };
+    let bytes_hex = |b: &[u8]| -> String {
+        format!(
+            "0x{}",
+            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        )
+    };
+
+    let mut result = serde_json::json!({
+        "to": addr_hex(&decoded.to),
+        "value": decoded.value.to_string(),
+        "data": bytes_hex(&decoded.data),
+        "operation": decoded.operation,
+        "safeTxGas": decoded.safeTxGas.to_string(),
+        "baseGas": decoded.baseGas.to_string(),
+        "gasPrice": decoded.gasPrice.to_string(),
+        "gasToken": addr_hex(&decoded.gasToken),
+        "refundReceiver": addr_hex(&decoded.refundReceiver),
+        "signatures": bytes_hex(&decoded.signatures),
+    });
+
+    // Decode additionalInfo: abi.encode(uint256 nonce, address sender, uint256 threshold)
+    let info = decoded.additionalInfo.as_ref();
+    if info.len() >= 96 {
+        // nonce: first 32 bytes, big-endian uint256 (read last 8 bytes as u64)
+        let nonce = u64::from_be_bytes(
+            info[24..32].try_into().unwrap_or([0u8; 8]),
+        );
+        // sender: bytes 32..64, address in last 20 bytes
+        let sender = format!(
+            "0x{}",
+            info[44..64]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        // threshold: bytes 64..96, big-endian uint256
+        let threshold = u64::from_be_bytes(
+            info[88..96].try_into().unwrap_or([0u8; 8]),
+        );
+
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("nonce".to_string(), serde_json::json!(nonce));
+            obj.insert("sender".to_string(), serde_json::json!(sender));
+            obj.insert("threshold".to_string(), serde_json::json!(threshold));
+        }
+    }
+
+    Some(result)
 }
 
 #[cfg(test)]
@@ -329,6 +619,7 @@ mod tests {
             transaction_hash: format!("0x{}", "0".repeat(64)),
             block_hash: format!("0x{}", "0".repeat(64)),
             log_index: "0x0".to_string(),
+            transaction_index: "0x0".to_string(),
         };
 
         let args = decode_safe_setup_args(&log)
@@ -365,6 +656,7 @@ mod tests {
             transaction_hash: format!("0x{}", "0".repeat(64)),
             block_hash: format!("0x{}", "0".repeat(64)),
             log_index: "0x0".to_string(),
+            transaction_index: "0x0".to_string(),
         };
         // Wrong topic0 + invalid data → None
         assert!(decode_safe_setup_args(&log).is_none());
@@ -528,6 +820,7 @@ mod tests {
             transaction_hash: "0xtxhash".to_string(),
             block_hash: "0xblockhash".to_string(),
             log_index: "0x0".to_string(),
+            transaction_index: "0x0".to_string(),
         };
 
         let args = build_args_json(&log);
@@ -569,6 +862,7 @@ mod tests {
             transaction_hash: "0x9afccb1cf5498ae564b5589bf4bbf0b29b486f52952d1270dd51702ed2e29ff9".to_string(),
             block_hash: "0x3b2a9816f9b4280dc0190f1aafb910c99efbbf836e1865ab068ecbf6c0402fa7".to_string(),
             log_index: "0x81".to_string(),
+            transaction_index: "0x0".to_string(),
         };
 
         // Dangling event: same topic0, but txHash and payment are indexed (in topics),
@@ -585,6 +879,7 @@ mod tests {
             transaction_hash: "0x9afccb1cf5498ae564b5589bf4bbf0b29b486f52952d1270dd51702ed2e29ff9".to_string(),
             block_hash: "0x3b2a9816f9b4280dc0190f1aafb910c99efbbf836e1865ab068ecbf6c0402fa7".to_string(),
             log_index: "0x81".to_string(),
+            transaction_index: "0x0".to_string(),
         };
 
         // Dangling event topic0 IS a "supported" topic (it is ExecutionSuccess).
@@ -738,6 +1033,7 @@ mod tests {
             transaction_hash: format!("0x{}", "ab".repeat(32)),
             block_hash: format!("0x{}", "cd".repeat(32)),
             log_index: "0x0".to_string(),
+            transaction_index: "0x0".to_string(),
         };
 
         let args = decode_safe_setup_args(&log)
@@ -829,6 +1125,7 @@ mod tests {
             transaction_hash: "0x2b4d9886e32fdd5b05072b592c7b5d2e50020282cd7d234a2054e71458887c36".to_string(),
             block_hash: "0xdfa4d85183c64488211b6a270a9b1231463d014538fe61586fe83a650ca62576".to_string(),
             log_index: "0x0".to_string(),
+            transaction_index: "0x0".to_string(),
         };
 
         let decoded = decode_log(&log).expect("SafeSetup from Python mock must decode");
@@ -851,6 +1148,7 @@ mod tests {
             transaction_hash: "0x2b4d9886e32fdd5b05072b592c7b5d2e50020282cd7d234a2054e71458887c36".to_string(),
             block_hash: "0xdfa4d85183c64488211b6a270a9b1231463d014538fe61586fe83a650ca62576".to_string(),
             log_index: "0x1".to_string(),
+            transaction_index: "0x0".to_string(),
         };
 
         let decoded = decode_log(&log).expect("ProxyCreation from Python mock must decode");

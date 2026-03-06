@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use tracing::{debug, info, warn};
+use sqlx::types::BigDecimal;
+use tracing::{debug, info, trace, warn};
 
 use common::{
     errors::AppError,
@@ -62,6 +63,7 @@ impl TxProcessorService {
         let status_repo = SafeLastStatusRepo { pool: &self.pool };
 
         let pending = itd_repo.pending_for_safe(safe_address).await?;
+
         if pending.is_empty() {
             debug!(
                 safe = hex_addr(safe_address),
@@ -72,20 +74,56 @@ impl TxProcessorService {
 
         // Load or build initial state.
         let current_status = status_repo.find_by_address(safe_address).await?;
+        let has_prior_status = current_status.is_some();
+
         let mut state = match current_status {
             Some(ref s) => safe_state_from_status(s, safe_address),
             None => initial_safe_state(safe_address),
         };
 
         let mut processed = 0usize;
+        let safe_hex = hex_addr(safe_address);
+
+        info!(
+            safe = %safe_hex,
+            pending = pending.len(),
+            has_prior_status,
+            "processing decoded txs"
+        );
 
         for decoded in &pending {
+            // If we have no SafeLastStatus and the current event is NOT "setup",
+            // skip state update but still mark as processed (matches Python behavior).
+            // Python: if not safe_last_status → processed_successfully = False, but
+            // the decoded tx IS always marked processed.
+            if !has_prior_status && processed == 0 && decoded.function_name != "setup" {
+                warn!(
+                    safe = %safe_hex,
+                    function = %decoded.function_name,
+                    itx_id = decoded.internal_tx_id,
+                    "no SafeLastStatus and no setup processed yet, marking as processed without state update"
+                );
+                itd_repo.mark_processed(decoded.internal_tx_id).await?;
+                continue;
+            }
+
             let func = match decode_to_safe_function(decoded) {
-                Some(f) => f,
+                Some(f) => {
+                    trace!(
+                        safe = %safe_hex,
+                        function = %decoded.function_name,
+                        itx_id = decoded.internal_tx_id,
+                        "decoded → {:?}",
+                        std::mem::discriminant(&f)
+                    );
+                    f
+                }
                 None => {
                     warn!(
-                        safe = hex_addr(safe_address),
+                        safe = %safe_hex,
                         function = %decoded.function_name,
+                        itx_id = decoded.internal_tx_id,
+                        args_keys = ?decoded.arguments.as_object().map(|o| o.keys().collect::<Vec<_>>()),
                         "unknown function name, skipping"
                     );
                     itd_repo.mark_processed(decoded.internal_tx_id).await?;
@@ -93,18 +131,65 @@ impl TxProcessorService {
                 }
             };
 
+            let is_exec = decoded.function_name == "execTransaction";
+
             match SafeProcessor::apply(&state, func) {
                 Ok(new_state) => {
+                    debug!(
+                        safe = %safe_hex,
+                        function = %decoded.function_name,
+                        itx_id = decoded.internal_tx_id,
+                        nonce = new_state.nonce,
+                        owners = new_state.owners.len(),
+                        threshold = new_state.threshold,
+                        master_copy = %hex_addr(new_state.master_copy.as_slice()),
+                        "state transition OK"
+                    );
                     state = new_state;
                     itd_repo.mark_processed(decoded.internal_tx_id).await?;
                     processed += 1;
+
+                    // Insert SafeStatus snapshot for this state change (mirrors Django signal).
+                    if let Err(e) = insert_safe_status(
+                        &self.pool,
+                        decoded.internal_tx_id,
+                        &state,
+                    )
+                    .await
+                    {
+                        warn!(
+                            safe = %safe_hex,
+                            itx_id = decoded.internal_tx_id,
+                            error = %e,
+                            "failed to insert SafeStatus row"
+                        );
+                    }
+
+                    // For execTransaction, also create SafeRelevantTransaction.
+                    if is_exec {
+                        if let Err(e) = insert_relevant_tx(
+                            &self.pool,
+                            decoded.internal_tx_id,
+                            safe_address,
+                        )
+                        .await
+                        {
+                            warn!(
+                                safe = %safe_hex,
+                                itx_id = decoded.internal_tx_id,
+                                error = %e,
+                                "failed to insert SafeRelevantTransaction"
+                            );
+                        }
+                    }
                 }
                 Err(e) => {
                     warn!(
-                        safe = hex_addr(safe_address),
+                        safe = %safe_hex,
                         function = %decoded.function_name,
+                        itx_id = decoded.internal_tx_id,
                         error = %e,
-                        "SafeProcessor::apply error, skipping"
+                        "SafeProcessor::apply error, marking as processed"
                     );
                     itd_repo.mark_processed(decoded.internal_tx_id).await?;
                 }
@@ -120,13 +205,21 @@ impl TxProcessorService {
 
             let is_new = current_status.is_none();
             let new_status = safe_last_status_from_state(&state, last_itx_id);
+            info!(
+                safe = %safe_hex,
+                last_itx_id,
+                is_new,
+                "UPSERTING SafeLastStatus"
+            );
             status_repo.upsert(&new_status).await?;
 
             info!(
-                safe = hex_addr(safe_address),
+                safe = %safe_hex,
                 processed,
                 nonce = state.nonce,
                 owners = state.owners.len(),
+                threshold = state.threshold,
+                master_copy = %hex_addr(state.master_copy.as_slice()),
                 "Safe state updated"
             );
 
@@ -262,6 +355,75 @@ pub fn is_version_breaking_signatures(old_version: &str, new_version: &str) -> b
         return true;
     }
     false
+}
+
+// ─── SafeStatus / SafeRelevantTransaction persistence ────────────────────────
+
+/// Insert a `history_safestatus` row capturing the Safe state at this internal tx.
+///
+/// Mirrors the Django signal that creates a SafeStatus whenever SafeLastStatus is saved.
+async fn insert_safe_status(
+    pool: &sqlx::PgPool,
+    internal_tx_id: i64,
+    state: &SafeState,
+) -> Result<(), AppError> {
+    let owners: Vec<Vec<u8>> = state.owners.iter().map(|a| a.as_slice().to_vec()).collect();
+    let modules: Vec<Vec<u8>> = state
+        .enabled_modules
+        .iter()
+        .map(|a| a.as_slice().to_vec())
+        .collect();
+    let guard: Option<Vec<u8>> = state.guard.as_ref().map(|g| g.as_slice().to_vec());
+
+    sqlx::query(
+        r#"
+        INSERT INTO history_safestatus (
+            internal_tx_id, address, owners, threshold, nonce,
+            master_copy, fallback_handler, guard, enabled_modules
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT (internal_tx_id) DO NOTHING
+        "#,
+    )
+    .bind(internal_tx_id)
+    .bind(state.address.as_slice())
+    .bind(&owners)
+    .bind(&BigDecimal::from(state.threshold))
+    .bind(&BigDecimal::from(state.nonce))
+    .bind(state.master_copy.as_slice())
+    .bind(state.fallback_handler.as_slice())
+    .bind(&guard)
+    .bind(&modules)
+    .execute(pool)
+    .await
+    .map_err(AppError::Database)?;
+
+    Ok(())
+}
+
+/// Insert a `history_saferelevanttransaction` row linking this tx to the Safe.
+///
+/// Uses a sub-select to pull timestamp and ethereum_tx_id from the InternalTx row.
+async fn insert_relevant_tx(
+    pool: &sqlx::PgPool,
+    internal_tx_id: i64,
+    safe_address: &[u8],
+) -> Result<(), AppError> {
+    sqlx::query(
+        r#"
+        INSERT INTO history_saferelevanttransaction (timestamp, ethereum_tx_id, safe)
+        SELECT it.timestamp, it.ethereum_tx_id, $2
+        FROM history_internaltx it
+        WHERE it.id = $1
+        ON CONFLICT (ethereum_tx_id, safe) DO NOTHING
+        "#,
+    )
+    .bind(internal_tx_id)
+    .bind(safe_address)
+    .execute(pool)
+    .await
+    .map_err(AppError::Database)?;
+
+    Ok(())
 }
 
 // ─── Conversion helpers ──────────────────────────────────────────────────────
@@ -405,7 +567,12 @@ fn decode_to_safe_function(
             let threshold = parse_u64("_threshold")?;
             let fallback_handler =
                 parse_addr("fallbackHandler").unwrap_or(Address::ZERO);
-            let master_copy = parse_addr("_to").unwrap_or(Address::ZERO);
+            // master_copy comes from SafeSetup event topics[1] (initiator),
+            // injected as "masterCopy" by decode_safe_setup_args.
+            // Falls back to "_to" for tracing mode compatibility.
+            let master_copy = parse_addr("masterCopy")
+                .or_else(|| parse_addr("_to"))
+                .unwrap_or(Address::ZERO);
             Some(SafeFunction::Setup {
                 owners,
                 threshold,
@@ -415,13 +582,15 @@ fn decode_to_safe_function(
         }
         "addOwnerWithThreshold" => Some(SafeFunction::AddOwnerWithThreshold {
             owner: parse_addr("owner")?,
-            threshold: parse_u64("_threshold").unwrap_or(1),
+            // L2 events (AddedOwner) don't carry threshold → None preserves current.
+            threshold: parse_u64("_threshold"),
         }),
         // Python handles both names in the same branch (BUG-P3-006 fix).
         "removeOwner" | "removeOwnerWithThreshold" => Some(SafeFunction::RemoveOwner {
             prev_owner: parse_addr("prevOwner").unwrap_or(Address::ZERO),
             owner: parse_addr("owner")?,
-            threshold: parse_u64("_threshold").unwrap_or(1),
+            // L2 events (RemovedOwner) don't carry threshold → None preserves current.
+            threshold: parse_u64("_threshold"),
         }),
         "swapOwner" => Some(SafeFunction::SwapOwner {
             prev_owner: parse_addr("prevOwner").unwrap_or(Address::ZERO),
@@ -451,8 +620,17 @@ fn decode_to_safe_function(
             module: parse_addr("module")?,
         }),
         "execTransaction" => {
-            let nonce = parse_u64("nonce").unwrap_or(0);
+            // nonce comes from additionalInfo decode; None → use current state nonce.
+            let nonce = parse_u64("nonce");
             Some(SafeFunction::ExecTransaction { nonce })
+        }
+        // L2 module tx events — no state change, just mark as processed.
+        // Returning ApproveHash with zero values as a no-op (no state change).
+        "execTransactionFromModule" | "execTransactionFromModuleReturnData" => {
+            Some(SafeFunction::ApproveHash {
+                hash: alloy_primitives::B256::ZERO,
+                owner: Address::ZERO,
+            })
         }
         "approveHash" => {
             let hash_hex = args["hashToApprove"].as_str()?;
@@ -494,7 +672,7 @@ mod tests {
             safe_address: vec![0u8; 20],
         };
         match decode_to_safe_function(&decoded) {
-            Some(SafeFunction::ExecTransaction { nonce }) => assert_eq!(nonce, 5),
+            Some(SafeFunction::ExecTransaction { nonce }) => assert_eq!(nonce, Some(5)),
             other => panic!("unexpected: {other:?}"),
         }
     }
@@ -622,7 +800,7 @@ mod tests {
         match decode_to_safe_function(&decoded) {
             Some(SafeFunction::AddOwnerWithThreshold { owner, threshold }) => {
                 assert_ne!(owner, alloy_primitives::Address::ZERO);
-                assert_eq!(threshold, 2);
+                assert_eq!(threshold, Some(2));
             }
             other => panic!("expected AddOwnerWithThreshold, got: {other:?}"),
         }
@@ -809,7 +987,7 @@ mod tests {
             safe_address: vec![0u8; 20],
         };
         match decode_to_safe_function(&decoded) {
-            Some(SafeFunction::ExecTransaction { nonce }) => assert_eq!(nonce, 42),
+            Some(SafeFunction::ExecTransaction { nonce }) => assert_eq!(nonce, Some(42)),
             other => panic!("expected ExecTransaction with nonce=42, got: {other:?}"),
         }
     }
