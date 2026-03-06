@@ -7,6 +7,7 @@ pub mod logging;
 pub mod models;
 pub mod redis_client;
 pub mod repositories;
+pub mod tx_decoder;
 pub mod types;
 
 pub use config::AppConfig;

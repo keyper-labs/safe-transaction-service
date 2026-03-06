@@ -1,3 +1,4 @@
+pub mod contract;
 pub mod ethereum_block;
 pub mod ethereum_tx;
 pub mod erc20_transfer;

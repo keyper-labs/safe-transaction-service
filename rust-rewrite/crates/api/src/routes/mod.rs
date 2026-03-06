@@ -1,4 +1,5 @@
 pub mod about;
+pub mod contracts;
 pub mod health;
 pub mod multisig_txs;
 pub mod owners;
@@ -100,6 +101,20 @@ pub fn v1_router() -> Router<AppState> {
         .route(
             "/safes/{address}/balances/",
             get(safes::safe_balances),
+        )
+        // Contracts
+        .route(
+            "/contracts/",
+            get(contracts::list_contracts),
+        )
+        .route(
+            "/contracts/{address}/",
+            get(contracts::get_contract),
+        )
+        // Data decoder
+        .route(
+            "/data-decoder/",
+            post(contracts::data_decoder),
         )
 }
 

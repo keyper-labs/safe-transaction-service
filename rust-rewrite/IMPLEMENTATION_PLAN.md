@@ -12,16 +12,37 @@
 | Phase | Name | Status | Tests |
 |-------|------|--------|-------|
 | **0** | Foundation & Shared Infrastructure | ✅ Complete | 14 pass (2 service tests pass with docker-compose) |
-| **1** | Safe Protocol Library | ✅ Complete | 35 pass |
+| **1** | Safe Protocol Library | ✅ Complete | 141 pass |
 | **2** | Database Layer | ✅ Complete | 33 unit + 10 integration pass (45 total) |
-| **3** | Blockchain Indexing Engine | ✅ Complete | 36 pass (29 unit + 7 integration) |
-| **4** | REST API — Core Endpoints | ✅ Complete | ~116 unit (offline) + 68 API integration = 184 pass |
-| **5** | Background Worker System | ✅ Complete | 23 worker unit tests; 237 total pass |
-| **6** | Secondary Apps | ⬜ Not started | — |
-| **7** | Event Bus & Real-Time Publishing | ⬜ Not started | — |
+| **3** | Blockchain Indexing Engine | ✅ Complete | 90 unit + 37 integration |
+| **4** | REST API — Core Endpoints | ✅ Complete | 54 unit + 68 API integration = 122 pass |
+| **5** | Background Worker System | ✅ Complete | 23 worker unit tests |
+| **6** | Secondary Apps | 🟡 Partial | See 6.x breakdown below |
+| **7** | Event Bus & Real-Time Publishing | ✅ Complete | Integrated into TxProcessorService |
 | **8** | Production Hardening | ⬜ Not started | — |
 
-**Current total**: ~237 unit tests (offline) + 80 integration tests (with docker-compose), 0 failing
+### Phase 6 Sub-phase Breakdown
+
+| Sub | Name | Status | Notes |
+|-----|------|--------|-------|
+| **6.1** | Account Abstraction (ERC-4337) | 🔵 Deferred | Planned for a later milestone |
+| **6.2** | Contract ABI Decoding | ✅ Complete | TxDecoder, data-decoder, contracts list/detail endpoints |
+| **6.3** | Token Registry & Metadata | 🟡 Partial | Model + repo + endpoints done; logo upload/S3 **deferred** |
+| **6.4** | Safe Messages (EIP-712) | ✅ Complete | Models, repo, 3 endpoints |
+
+**Current total**: ~385 unit tests (offline) + ~254 integration/ignored tests (with docker-compose), 0 failing
+
+### Open API Parity Bugs (7 remaining)
+
+| Bug | Endpoint | Issue |
+|-----|----------|-------|
+| BUG-M1 | multisig_txs | Timestamp `+00:00` should be `Z` |
+| BUG-M2 | multisig_txs | `safeTxGas`/`baseGas` serialize as string `"0"`, should be int `0` |
+| BUG-M3 | multisig_txs | Executed txs missing `executionDate`, `blockNumber`, `executor`, `ethGasPrice`, `gasUsed`, `fee`, `confirmationsRequired` — needs JOIN with ethereum_tx/block |
+| BUG-O1 | owners/{addr}/safes/ | Missing `.safes` wrapper field in response |
+| BUG-O2 | safe creation | `created` value is current time, not actual block timestamp |
+| BUG-O3 | safe creation | Missing `masterCopy`, `setupData`, `saltNonce`, `dataDecoded`, `factoryAddress` fields |
+| BUG-O4 | /tokens/{addr}/ | 404 — data gap (code correct, needs indexed data) |
 
 ---
 
@@ -114,19 +135,24 @@ All 10 tests are in `crates/common/tests/db_integration.rs`. They use `#[sqlx::t
 
 ## Phase Overview
 
-| Phase | Name | Duration | Depends On |
-|-------|------|----------|------------|
-| **0** | Foundation & Shared Infrastructure | 2 weeks | — |
-| **1** | Safe Protocol Library | 3–4 weeks | Phase 0 |
-| **2** | Database Layer | 2–3 weeks | Phase 0 |
-| **3** | Blockchain Indexing Engine | 4–5 weeks | Phase 1 + 2 |
-| **4** | REST API — Core Endpoints | 4–5 weeks | Phase 2 + 3 |
-| **5** | Background Worker System | 2–3 weeks | Phase 3 + 4 |
-| **6** | Secondary Apps (AA, Contracts, Tokens, Messages) | 4–5 weeks | Phase 4 |
-| **7** | Event Bus & Real-Time Publishing | 1–2 weeks | Phase 4 |
-| **8** | Production Hardening & Shadow Comparison | 3–4 weeks | Phase 3–7 |
+| Phase | Name | Status | Depends On |
+|-------|------|--------|------------|
+| **0** | Foundation & Shared Infrastructure | ✅ Complete | — |
+| **1** | Safe Protocol Library | ✅ Complete | Phase 0 |
+| **2** | Database Layer | ✅ Complete | Phase 0 |
+| **3** | Blockchain Indexing Engine | ✅ Complete | Phase 1 + 2 |
+| **4** | REST API — Core Endpoints | ✅ Complete | Phase 2 + 3 |
+| **5** | Background Worker System | ✅ Complete | Phase 3 + 4 |
+| **6** | Secondary Apps | 🟡 Partial | Phase 4 |
+| **7** | Event Bus & Real-Time Publishing | ✅ Complete | Phase 4 |
+| **8** | Production Hardening & Shadow Comparison | ⬜ Next | Phase 3–7 |
 
-**Total**: ~25–33 weeks (team of 2–3 senior Rust engineers)
+### What's Left
+
+1. **Phase 8.0** — Fix 7 API parity bugs (highest priority)
+2. **Phase 8.1–8.2** — Dockerfile + CI (needed for deployment)
+3. **Phase 8.3–8.9** — Middleware, metrics, swagger, shadow mode
+4. *(Deferred)* Phase 6.1 Account Abstraction, Phase 6.3 token logos, Etherscan ABI fetching
 
 ---
 
@@ -1418,132 +1444,149 @@ async fn worker_indexes_10_blocks_correctly() {
 
 ## Phase 6 — Secondary Apps
 
-### 6.1 Account Abstraction (`ERC-4337`)
+### 6.1 Account Abstraction (`ERC-4337`) — 🔵 DEFERRED
+
+> Deferred to a later milestone. Not needed for initial production parity.
 
 **Reference Python**: `account_abstraction/models.py`, `account_abstraction/services/`
-**Reference Rust repos**: `references/silius/` (for UserOperation types), `references/rundler/` (for v0.7.0), `references/UoIndexer/` (for indexing patterns)
+**Reference Rust repos**: `references/silius/`, `references/rundler/`, `references/UoIndexer/`
 
-**Tasks**:
-- [ ] `UserOperation` and `UserOperationReceipt` DB models (from Phase 2)
+**Tasks** (when resumed):
+- [ ] `UserOperation` and `UserOperationReceipt` DB models
 - [ ] `SafeOperation` and `SafeOperationConfirmation` models
-- [ ] `AaProcessorService` — detects UserOperations by scanning `UserOperationEvent` logs from EntryPoint contracts
-  - Study `references/UoIndexer/src/` for how it reconstructs UOs from on-chain events
-- [ ] API endpoints:
-  - `GET/POST /api/v1/safes/{address}/safe-operations/`
-  - `POST /api/v1/safe-operations/{hash}/confirmations/`
-  - `GET /api/v1/safes/{address}/user-operations/`
+- [ ] `AaProcessorService` — detect UserOperations via `UserOperationEvent` logs
+- [ ] API endpoints: `GET/POST safes/{addr}/safe-operations/`, `POST safe-operations/{hash}/confirmations/`, `GET safes/{addr}/user-operations/`
 
-**Phase 6.1 Exit Criteria**:
-```rust
-#[tokio::test]
-async fn aa_processor_detects_user_operation_event() {
-    // Parse known EntryPoint UserOperationEvent log.
-    // Verify UserOperation row created in DB with correct fields.
-}
+### 6.2 Contract ABI Decoding — ✅ COMPLETE
 
-#[tokio::test]
-async fn safe_operation_api_returns_correct_response() {
-    // GET /api/v1/safes/{address}/safe-operations/ → matches Python response.
-}
-```
+**What's done**:
+- [x] `TxDecoder` in `crates/common/src/tx_decoder.rs` — runtime ABI decoding using `alloy-dyn-abi` + `alloy-json-abi`
+  - Hardcoded Safe v1.3+ ABI, MultiSend, ERC20, ERC721 selectors
+  - DB ABI loading with tolerance for missing `outputs` fields
+  - Nested decoding: MultiSend packed transactions and execTransaction inner data
+  - Per-address ABI overrides (DB ABIs take precedence for specific contracts)
+  - 14 unit tests covering selector computation, decoding, serialization, edge cases
+- [x] `Contract` + `ContractAbi` models in `crates/common/src/models/contract.rs`
+- [x] `ContractRepo` + `ContractAbiRepo` in `crates/common/src/repositories/contract.rs`
+- [x] Migration `20240105_contracts.sql` — `contracts_contract` + `contracts_contractabi` tables
+- [x] `GET /api/v1/contracts/` — paginated list with `trusted_for_delegate_call` filter
+- [x] `GET /api/v1/contracts/{address}/` — single contract with joined ABI
+- [x] `POST /api/v1/data-decoder/` — decode calldata using hardcoded + DB ABIs
 
-### 6.2 Contract ABI Decoding
+**Not included** (deferred / lower priority):
+- [ ] Etherscan ABI auto-fetching via `foundry-block-explorers`
+- [ ] Third-party hardcoded ABIs (Aave, Compound, MakerDAO, etc.) — available via DB at runtime
 
-**Reference Python**: `contracts/tx_decoder.py` (629 lines), `contracts/decoder_abis/`
-**Reference Rust repos**: `references/alloy/crates/dyn-abi/` — `DynSolType::abi_decode()`
+### 6.3 Token Registry & Metadata — 🟡 PARTIAL
 
-**Tasks**:
-- [ ] Load hardcoded ABIs (MakerDAO, Aave, Compound, Sablier, Uniswap) from JSON files
-  - Convert Python ABI dicts to JSON files loaded at startup via `alloy-json-abi`
-- [ ] `TxDecoder` — runtime ABI decoding using `alloy-dyn-abi`
-- [ ] `POST /api/v1/data-decoder/` endpoint
-- [ ] Etherscan ABI fetching via `foundry-block-explorers`
-  - Study `references/foundry-block-explorers/src/` for API patterns
-- [ ] `GET/GET /api/v1/contracts/`, `GET /api/v1/contracts/{address}/`
+**What's done**:
+- [x] `Token` model + `TokenRepo` (CRUD, list with pagination)
+- [x] `EthCallClient` — fetch name/symbol/decimals/balanceOf via RPC
+- [x] `GET /api/v1/tokens/`, `GET /api/v1/tokens/{address}/`
+- [x] `GET /api/v1/safes/{address}/balances/` endpoint
 
-**Phase 6.2 Exit Criteria**:
-```rust
-#[test]
-fn decode_safe_exec_transaction() {
-    // Known execTransaction calldata → decoded function name + args
-}
-#[test]
-fn decode_aave_deposit() {
-    // Known Aave deposit calldata → decoded correctly
-}
-```
+**Remaining** (🔵 logo upload deferred):
+- [ ] ~~Logo fetching, resize to 256×256 PNG, upload to S3~~ — deferred
+- [ ] ~~Token logo endpoint~~ — deferred
 
-### 6.3 Token Registry & Metadata
+### 6.4 Safe Messages (EIP-712 Off-Chain Signing) — ✅ COMPLETE
 
-**Reference Python**: `tokens/models.py`, `tokens/tasks.py`, `tokens/clients/`
-
-**Tasks**:
-- [ ] `Token` model DB queries
-- [ ] `create_from_blockchain()` — auto-discover ERC20 metadata via alloy RPC calls
-- [ ] Logo fetching, resize to 256×256 PNG (use `image` crate), upload to S3 (`aws-sdk-s3`)
-- [ ] `GET /api/v1/tokens/`, `GET /api/v1/tokens/{address}/`
-- [ ] Token logo endpoint
-
-**Phase 6.3 Exit Criteria**:
-```rust
-#[tokio::test]
-async fn create_erc20_from_blockchain_fetches_metadata() {
-    // USDC address on ganache fork → Token row with correct name/symbol/decimals
-}
-```
-
-### 6.4 Safe Messages (EIP-712 Off-Chain Signing)
-
-**Reference Python**: `safe_messages/models.py`, `safe_messages/views.py`
-
-**Tasks**:
-- [ ] `SafeMessage` and `SafeMessageConfirmation` models
-- [ ] Message hash computation (EIP-191 and EIP-712)
-- [ ] `GET/POST /api/v1/safes/{address}/messages/`
-- [ ] `POST /api/v1/messages/{hash}/signatures/`
+**What's done**:
+- [x] `SafeMessage` and `SafeMessageConfirmation` models + migrations
+- [x] `SafeMessageRepo` — CRUD operations
+- [x] Message hash computation (EIP-191 and EIP-712)
+- [x] `GET/POST /api/v1/safes/{address}/messages/`
+- [x] `GET /api/v1/messages/{hash}/`
+- [x] `POST /api/v1/messages/{hash}/signatures/`
 
 ---
 
-## Phase 7 — Event Bus & Real-Time Publishing (`crates/common/src/events/`)
+## Phase 7 — Event Bus & Real-Time Publishing — ✅ COMPLETE
 
-**Reference Python**: `events/services/queue_service.py`
+> Implemented in `crates/common/src/events.rs` using the `lapin` crate.
 
-**Tasks**:
-- [ ] `QueueService` — RabbitMQ connection management via `lapin`
-- [ ] All 16 event type payloads serialized as JSON
-- [ ] Fanout exchange publish with retry
-- [ ] `MockQueueService` — no-op fallback when `EVENTS_QUEUE_URL` not set
-- [ ] Event publishing integrated into all state-changing operations:
-  - Safe created, tx proposed/executed/deleted, confirmation added
-  - Module tx, incoming/outgoing transfers, delegates, messages, reorgs
-
-**Phase 7 Exit Criteria**:
-```rust
-#[tokio::test]
-async fn event_published_on_multisig_tx_proposed() {
-    // Propose a tx via API → verify RabbitMQ receives PENDING_MULTISIG_TRANSACTION event
-}
-
-#[tokio::test]
-async fn event_published_on_safe_created() {
-    // Indexer detects new Safe → SAFE_CREATED event in RabbitMQ
-}
-
-#[tokio::test]
-async fn mock_queue_service_does_not_panic_when_disabled() {
-    // MockQueueService.publish() returns Ok(()) without connecting to RabbitMQ
-}
-```
+**What's done**:
+- [x] `QueueService` — RabbitMQ connection via `lapin`, fanout exchange
+- [x] 14 `SafeEvent` variants (created, tx proposed/executed/deleted, confirmations, transfers, modules, delegates, messages, reorgs)
+- [x] Publish integrated into `TxProcessorService`
+- [x] No-op fallback when `EVENTS_QUEUE_URL` not set
 
 ---
 
-## Phase 8 — Production Hardening & Shadow Comparison
+## Phase 8 — Production Hardening & Shadow Comparison — ⬜ NOT STARTED
 
 **Goal**: The Rust service is production-ready and provably produces identical output to the Python service across all chains and edge cases.
 
-### 8.1 Shadow Mode Deployment
+### Recommended Execution Order
 
-Run both services against the same PostgreSQL database in read-write mode, but only the **Python service** writes. The Rust service shadows (reads from its own shadow DB) and compares output.
+Work in this order to unblock deployment as early as possible:
+
+| Step | Task | Priority | Effort |
+|------|------|----------|--------|
+| **8.0** | Fix 7 open API parity bugs (BUG-M1 through BUG-O3) | 🔴 High | 1–2 days |
+| **8.1** | Dockerfile + docker-compose.prod.yml | 🔴 High | 1 day |
+| **8.2** | GitHub Actions CI (`cargo test`, `clippy`, `fmt`) | 🔴 High | 0.5 day |
+| **8.3** | CORS + request logging middleware | 🟡 Medium | 0.5 day |
+| **8.4** | Graceful shutdown (SIGTERM handling) | 🟡 Medium | 0.5 day |
+| **8.5** | Prometheus metrics (`axum-prometheus`) | 🟡 Medium | 1 day |
+| **8.6** | OpenAPI/Swagger UI (`utoipa`) | 🟢 Low | 1–2 days |
+| **8.7** | ETag caching for GET endpoints | 🟢 Low | 1 day |
+| **8.8** | Shadow mode deployment + comparison tooling | 🟢 Low | 2–3 days |
+| **8.9** | Performance benchmarks (criterion) | 🟢 Low | 1 day |
+
+### 8.0 Fix API Parity Bugs
+
+These must be resolved before shadow comparison is meaningful:
+
+| Bug | Fix Required |
+|-----|-------------|
+| BUG-M1 | Serialize timestamps with `Z` suffix instead of `+00:00` in `multisig_txs.rs` |
+| BUG-M2 | `safeTxGas`/`baseGas` must serialize as integers, not strings |
+| BUG-M3 | JOIN `ethereum_tx` + `ethereum_block` for executed multisig tx fields (`executionDate`, `blockNumber`, `executor`, `ethGasPrice`, `gasUsed`, `fee`, `confirmationsRequired`) |
+| BUG-O1 | Wrap `/owners/{addr}/safes/` response in `{ "safes": [...] }` |
+| BUG-O2 | Use block timestamp for `created` field, not `chrono::Utc::now()` |
+| BUG-O3 | Add `masterCopy`, `setupData`, `saltNonce`, `dataDecoded`, `factoryAddress` to creation response |
+| BUG-O4 | Data gap — not a code bug, requires indexed data to resolve |
+
+### 8.1 Docker Production Build
+
+- [ ] Multi-stage Dockerfile (builder + minimal runtime image with `scratch` or `distroless`)
+- [ ] `docker-compose.prod.yml` running Rust API + worker + PostgreSQL + Redis + RabbitMQ
+- [ ] Support running alongside Python service for shadow mode
+
+### 8.2 GitHub Actions CI
+
+- [ ] `cargo test --workspace` (offline unit tests)
+- [ ] `cargo clippy -- -D warnings`
+- [ ] `cargo fmt -- --check`
+- [ ] Optional: integration tests with service containers
+
+### 8.3 Middleware
+
+- [ ] CORS middleware (currently placeholder in `middleware/mod.rs`)
+- [ ] Request logging middleware (method, path, status, duration)
+
+### 8.4 Graceful Shutdown
+
+- [ ] SIGTERM → finish in-flight HTTP requests, stop indexer cleanly, flush AMQP
+
+### 8.5 Prometheus Metrics
+
+- [ ] `axum-prometheus` for request rates, latencies, status codes
+- [ ] Custom metrics: indexing lag (blocks behind head), active workers
+
+### 8.6 OpenAPI / Swagger UI
+
+- [ ] `utoipa` annotations on all endpoints
+- [ ] Swagger UI served at `GET /`
+
+### 8.7 ETag Caching
+
+- [ ] ETag headers on GET endpoints, `304 Not Modified` support
+
+### 8.8 Shadow Mode Deployment
+
+Run both services against the same PostgreSQL database. Python is primary, Rust shadows.
 
 ```
 ┌─────────────┐    ┌────────────────────────────────────────┐
@@ -1561,35 +1604,12 @@ Run both services against the same PostgreSQL database in read-write mode, but o
     comparison-service logs divergences
 ```
 
-### 8.2 Comparison Test Suite
-
-```rust
-// tests/shadow_comparison.rs
-#[tokio::test]
-#[ignore]  // run manually with --include-ignored
-async fn compare_all_transactions_endpoint_for_100_safes() {
-    // Fetch 100 most active Safe addresses from Python service.
-    // For each: call Python GET /api/v1/safes/{addr}/all-transactions/
-    // and Rust GET /api/v1/safes/{addr}/all-transactions/
-    // Compare responses. Report divergences.
-}
-```
-
-### 8.3 Performance Benchmarks
+### 8.9 Performance Benchmarks
 
 ```rust
 // benches/indexer_throughput.rs (criterion)
-fn bench_safe_events_indexer(c: &mut Criterion) {
-    c.bench_function("index_1000_blocks", |b| {
-        b.iter(|| /* run indexer over 1000 blocks */)
-    });
-}
-
-fn bench_safe_tx_hash(c: &mut Criterion) {
-    c.bench_function("safe_tx_hash_1000x", |b| {
-        b.iter(|| /* compute hash 1000 times */)
-    });
-}
+fn bench_safe_events_indexer(c: &mut Criterion) { /* index 1000 blocks */ }
+fn bench_safe_tx_hash(c: &mut Criterion) { /* compute hash 1000 times */ }
 ```
 
 **Performance targets** (vs Python service):
@@ -1597,27 +1617,22 @@ fn bench_safe_tx_hash(c: &mut Criterion) {
 - API P95 latency: ≤50% of Python
 - Memory usage: ≤40% of Python (no GC overhead)
 
-### 8.4 Final Production Checklist
+### 8.10 Final Production Checklist
 
 - [ ] All environment variables documented with validation at startup
-- [ ] Graceful shutdown (SIGTERM → finish in-flight requests + stop indexer cleanly)
-- [ ] Health endpoint reports indexing lag in blocks
-- [ ] Prometheus metrics via `axum-prometheus` (request rates, latencies, indexing lag)
-- [ ] Docker multi-stage build (builder + minimal runtime image)
-- [ ] `docker-compose.yml` updated to support both Python and Rust services side-by-side
-- [ ] Database migration strategy: Rust uses existing schema, Python migrations remain authoritative
 - [ ] No `unwrap()` or `expect()` in non-test code — all errors propagated via `?`
 - [ ] `cargo clippy -- -D warnings` passes with zero warnings
 - [ ] `cargo audit` passes (no known CVEs in dependencies)
+- [ ] `cargo tarpaulin` reports ≥80% line coverage
 
-### 8.5 Phase 8 Exit Criteria
+### 8.11 Phase 8 Exit Criteria
 
 | Gate | Criterion |
 |------|-----------|
+| Parity bugs | All BUG-M* and BUG-O* resolved (except data-gap BUG-O4) |
 | Shadow parity | <0.1% response divergence across 10,000 sampled requests |
 | Indexing parity | Rust and Python DB state identical after indexing same 10,000 blocks |
 | Performance | Indexing throughput ≥3× Python baseline |
-| Test coverage | `cargo tarpaulin` reports ≥80% line coverage |
 | Clippy clean | `cargo clippy -- -D warnings` exits 0 |
 | Audit clean | `cargo audit` exits 0 |
 
@@ -1705,4 +1720,4 @@ api ─────────────────────────�
 
 ---
 
-*Plan authored: 2026-03-03. Revise after each phase based on implementation learnings.*
+*Plan authored: 2026-03-03. Last updated: 2026-03-06 — reflects actual Phase 6/7 completion, deferred 6.1/6.3, and detailed Phase 8 roadmap.*

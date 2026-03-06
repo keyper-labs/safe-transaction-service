@@ -23,6 +23,8 @@ anyhow           = { workspace = true }
 sqlx             = { workspace = true }
 common           = { workspace = true }
 alloy-primitives = { workspace = true }
+alloy-json-abi   = { workspace = true }
+hex              = { workspace = true }
 k256             = { workspace = true }
 chrono           = { workspace = true }
 indexer          = { path = "../indexer" }

@@ -1,3 +1,4 @@
+pub mod contract;
 pub mod delegate;
 pub mod indexing;
 pub mod internal_tx_decoded;

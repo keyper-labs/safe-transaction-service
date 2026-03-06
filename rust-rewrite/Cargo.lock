@@ -295,6 +295,7 @@ dependencies = [
 name = "api"
 version = "0.1.0"
 dependencies = [
+ "alloy-json-abi",
  "alloy-primitives",
  "anyhow",
  "axum",
@@ -1044,11 +1045,14 @@ dependencies = [
 name = "common"
 version = "0.1.0"
 dependencies = [
+ "alloy-dyn-abi",
+ "alloy-json-abi",
  "alloy-primitives",
  "bigdecimal",
  "chrono",
  "config",
  "dotenvy",
+ "hex",
  "lapin",
  "redis",
  "serde",
