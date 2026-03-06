@@ -1,4 +1,5 @@
 pub mod about;
+pub mod account_abstraction;
 pub mod contracts;
 pub mod health;
 pub mod multisig_txs;
@@ -115,6 +116,27 @@ pub fn v1_router() -> Router<AppState> {
         .route(
             "/data-decoder/",
             post(contracts::data_decoder),
+        )
+        // Account Abstraction (ERC-4337)
+        .route(
+            "/account-abstraction/safe-operations/{hash}/",
+            get(account_abstraction::get_safe_operation),
+        )
+        .route(
+            "/account-abstraction/safes/{address}/safe-operations/",
+            get(account_abstraction::list_safe_operations),
+        )
+        .route(
+            "/account-abstraction/safe-operations/{hash}/confirmations/",
+            get(account_abstraction::list_safe_operation_confirmations),
+        )
+        .route(
+            "/account-abstraction/user-operations/{hash}/",
+            get(account_abstraction::get_user_operation),
+        )
+        .route(
+            "/account-abstraction/safes/{address}/user-operations/",
+            get(account_abstraction::list_user_operations),
         )
 }
 

@@ -27,14 +27,14 @@ pub struct TokenResponse {
     pub trusted: bool,
 }
 
-fn token_to_response(t: &common::models::token::Token) -> TokenResponse {
+fn token_to_response(t: &common::models::token::Token, logo_base_uri: Option<&str>) -> TokenResponse {
     TokenResponse {
         token_type: t.token_type().to_string(),
         address: to_checksum_hex(&t.address),
         name: t.name.clone(),
         symbol: t.symbol.clone(),
         decimals: t.decimals,
-        logo_uri: t.logo_uri.clone(),
+        logo_uri: t.get_full_logo_uri(logo_base_uri),
         trusted: t.trusted,
     }
 }
@@ -87,7 +87,8 @@ pub async fn list_tokens(
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
 
-    let results: Vec<TokenResponse> = tokens.iter().map(token_to_response).collect();
+    let logo_base = state.config.tokens_logo_base_uri.as_str();
+    let results: Vec<TokenResponse> = tokens.iter().map(|t| token_to_response(t, Some(logo_base))).collect();
 
     let page = Page::new(
         count,
@@ -119,7 +120,10 @@ pub async fn get_token(
 
     let repo = TokenRepo { pool: &state.db };
     match repo.find_by_address(&addr_bytes).await {
-        Ok(Some(t)) => (StatusCode::OK, Json(token_to_response(&t))).into_response(),
+        Ok(Some(t)) => {
+            let logo_base = state.config.tokens_logo_base_uri.as_str();
+            (StatusCode::OK, Json(token_to_response(&t, Some(logo_base)))).into_response()
+        }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => ApiError::internal(&e.to_string()).into_response(),
     }

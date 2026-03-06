@@ -1,3 +1,8 @@
+/// Default base URI for token logos (matches Python's TOKENS_LOGO_BASE_URI).
+const DEFAULT_LOGO_BASE_URI: &str = "https://tokens-logo.localhost/";
+/// Default logo file extension.
+const DEFAULT_LOGO_EXTENSION: &str = ".png";
+
 /// Maps to the `tokens_token` table.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Token {
@@ -5,6 +10,7 @@ pub struct Token {
     pub name: String,
     pub symbol: String,
     pub decimals: Option<i32>,  // NULL for ERC721 tokens
+    pub logo: String,           // file path (e.g. "tokens/logos/0xabc...png")
     pub logo_uri: Option<String>,
     pub trusted: bool,
     pub spam: bool,
@@ -31,11 +37,74 @@ impl Token {
             "UNKNOWN"
         }
     }
+
+    /// Resolves the effective logo URI using a 3-tier fallback strategy
+    /// matching Python's `Token.get_full_logo_uri()`:
+    ///
+    /// 1. If `logo` field is non-empty → use it as a relative path under `logo_base_uri`
+    /// 2. If `logo_uri` field is set → return it directly
+    /// 3. Fallback → construct URL from `{base_uri}tokens/logos/{checksum_address}{extension}`
+    pub fn get_full_logo_uri(&self, logo_base_uri: Option<&str>) -> Option<String> {
+        let base = logo_base_uri.unwrap_or(DEFAULT_LOGO_BASE_URI);
+
+        // Tier 1: logo file exists (non-empty path)
+        if !self.logo.is_empty() {
+            let base_trimmed = base.trim_end_matches('/');
+            return Some(format!("{base_trimmed}/{}", self.logo));
+        }
+
+        // Tier 2: explicit logo_uri
+        if let Some(ref uri) = self.logo_uri {
+            if !uri.is_empty() {
+                return Some(uri.clone());
+            }
+        }
+
+        // Tier 3: construct from address
+        let checksum = checksum_address(&self.address);
+        let base_trimmed = base.trim_end_matches('/');
+        Some(format!(
+            "{base_trimmed}/tokens/logos/{checksum}{DEFAULT_LOGO_EXTENSION}"
+        ))
+    }
+}
+
+/// Produce EIP-55 checksum hex for an address (standalone, avoids dep on api crate).
+fn checksum_address(bytes: &[u8]) -> String {
+    use alloy_primitives::keccak256;
+
+    let hex_lower: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let hash = keccak256(hex_lower.as_bytes());
+    let mut result = String::with_capacity(42);
+    result.push_str("0x");
+    for (i, c) in hex_lower.chars().enumerate() {
+        let hash_byte = hash[i / 2];
+        let nibble = if i % 2 == 0 { hash_byte >> 4 } else { hash_byte & 0x0f };
+        if c.is_ascii_alphabetic() && nibble >= 8 {
+            result.push(c.to_ascii_uppercase());
+        } else {
+            result.push(c);
+        }
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_token(address: Vec<u8>, decimals: Option<i32>) -> Token {
+        Token {
+            address,
+            name: "Test".to_string(),
+            symbol: "T".to_string(),
+            decimals,
+            logo: String::new(),
+            logo_uri: None,
+            trusted: false,
+            spam: false,
+        }
+    }
 
     #[test]
     fn test_token_construct() {
@@ -44,6 +113,7 @@ mod tests {
             name: "Wrapped Ether".to_string(),
             symbol: "WETH".to_string(),
             decimals: Some(18),
+            logo: String::new(),
             logo_uri: Some("https://example.com/weth.png".to_string()),
             trusted: true,
             spam: false,
@@ -62,15 +132,7 @@ mod tests {
 
     #[test]
     fn test_erc721_token() {
-        let token = Token {
-            address: vec![0xCDu8; 20],
-            name: "CryptoKitties".to_string(),
-            symbol: "CK".to_string(),
-            decimals: None,
-            logo_uri: None,
-            trusted: false,
-            spam: false,
-        };
+        let token = make_token(vec![0xCDu8; 20], None);
         assert!(token.is_erc721());
         assert!(!token.is_erc20());
         assert_eq!(token.token_type(), "ERC721");
@@ -78,29 +140,18 @@ mod tests {
 
     #[test]
     fn tokens_token_table_name() {
-        // Django generates `tokens_token` from app=tokens, model=Token
         let table = "tokens_token";
         assert_eq!(table, "tokens_token");
     }
 
-    /// Ported from Python test_token_querysets: decimals=0 is ERC20, not ERC721.
     #[test]
     fn test_erc20_with_zero_decimals() {
-        let token = Token {
-            address: vec![0x01u8; 20],
-            name: "Zero Decimal Token".to_string(),
-            symbol: "ZDT".to_string(),
-            decimals: Some(0),
-            logo_uri: None,
-            trusted: false,
-            spam: false,
-        };
+        let token = make_token(vec![0x01u8; 20], Some(0));
         assert!(token.is_erc20(), "decimals=0 should still be ERC20");
         assert!(!token.is_erc721());
         assert_eq!(token.token_type(), "ERC20");
     }
 
-    /// Ported from Python test_token_querysets: multiple decimal values all ERC20.
     #[test]
     fn test_erc20_erc721_classification() {
         let cases = vec![
@@ -110,15 +161,7 @@ mod tests {
             (None, "ERC721"),
         ];
         for (decimals, expected_type) in cases {
-            let token = Token {
-                address: vec![0x02u8; 20],
-                name: "Test".to_string(),
-                symbol: "T".to_string(),
-                decimals,
-                logo_uri: None,
-                trusted: false,
-                spam: false,
-            };
+            let token = make_token(vec![0x02u8; 20], decimals);
             assert_eq!(
                 token.token_type(),
                 expected_type,
@@ -129,32 +172,80 @@ mod tests {
         }
     }
 
-    /// Ported from Python test_token_trusted_spam_queryset: spam flag fields.
     #[test]
     fn test_spam_token_fields() {
         let spam_token = Token {
-            address: vec![0x03u8; 20],
-            name: "Spam Token".to_string(),
-            symbol: "SPAM".to_string(),
-            decimals: Some(18),
-            logo_uri: None,
-            trusted: false,
             spam: true,
+            ..make_token(vec![0x03u8; 20], Some(18))
         };
         assert!(spam_token.spam);
         assert!(!spam_token.trusted);
         assert!(spam_token.is_erc20());
 
         let trusted_token = Token {
-            address: vec![0x04u8; 20],
-            name: "Good Token".to_string(),
-            symbol: "GOOD".to_string(),
-            decimals: Some(18),
-            logo_uri: None,
             trusted: true,
-            spam: false,
+            ..make_token(vec![0x04u8; 20], Some(18))
         };
         assert!(trusted_token.trusted);
         assert!(!trusted_token.spam);
+    }
+
+    // ─── Logo URI tests ──────────────────────────────────────────────────────
+
+    #[test]
+    fn test_logo_uri_tier1_logo_file() {
+        let token = Token {
+            logo: "tokens/logos/0xABC.png".to_string(),
+            logo_uri: Some("https://other.com/logo.png".to_string()),
+            ..make_token(vec![0x01; 20], Some(18))
+        };
+        let uri = token.get_full_logo_uri(None).unwrap();
+        assert_eq!(uri, "https://tokens-logo.localhost/tokens/logos/0xABC.png");
+    }
+
+    #[test]
+    fn test_logo_uri_tier2_explicit_uri() {
+        let token = Token {
+            logo: String::new(),
+            logo_uri: Some("https://example.com/my-logo.png".to_string()),
+            ..make_token(vec![0x01; 20], Some(18))
+        };
+        let uri = token.get_full_logo_uri(None).unwrap();
+        assert_eq!(uri, "https://example.com/my-logo.png");
+    }
+
+    #[test]
+    fn test_logo_uri_tier3_fallback_from_address() {
+        let token = Token {
+            logo: String::new(),
+            logo_uri: None,
+            ..make_token(vec![0x00; 20], Some(18))
+        };
+        let uri = token.get_full_logo_uri(None).unwrap();
+        let checksum = checksum_address(&token.address);
+        assert!(uri.contains(&checksum));
+        assert!(uri.ends_with(".png"));
+        assert!(uri.starts_with("https://tokens-logo.localhost/"));
+    }
+
+    #[test]
+    fn test_logo_uri_custom_base() {
+        let token = Token {
+            logo: String::new(),
+            logo_uri: None,
+            ..make_token(vec![0x00; 20], Some(18))
+        };
+        let uri = token.get_full_logo_uri(Some("https://cdn.example.com/")).unwrap();
+        assert!(uri.starts_with("https://cdn.example.com/"));
+    }
+
+    #[test]
+    fn test_logo_uri_tier1_with_custom_base() {
+        let token = Token {
+            logo: "tokens/logos/0xABC.png".to_string(),
+            ..make_token(vec![0x01; 20], Some(18))
+        };
+        let uri = token.get_full_logo_uri(Some("https://s3.bucket.com/")).unwrap();
+        assert_eq!(uri, "https://s3.bucket.com/tokens/logos/0xABC.png");
     }
 }

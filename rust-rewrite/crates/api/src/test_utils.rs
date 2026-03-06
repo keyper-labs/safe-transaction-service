@@ -23,6 +23,7 @@ pub fn test_state() -> AppState {
         db_max_conns: 1,
         db_statement_timeout_ms: 60000,
         debug: false,
+        tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
     };
 
     // Lazy pool: will not connect until first query

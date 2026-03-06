@@ -17,7 +17,7 @@
 | **3** | Blockchain Indexing Engine | ✅ Complete | 141 unit + 7 integration (indexer crate) |
 | **4** | REST API — Core Endpoints | ✅ Complete | 59 unit + 176 integration ignored (api crate) |
 | **5** | Background Worker System | ✅ Complete | 25 unit + 39 integration ignored (worker crate) |
-| **6** | Secondary Apps | ✅ Complete | See 6.x breakdown (6.1 + logos deferred) |
+| **6** | Secondary Apps | ✅ Complete | See 6.x breakdown |
 | **7** | Event Bus & Real-Time Publishing | ✅ Complete | Integrated into TxProcessorService |
 | **8** | Production Hardening | ⬜ Not started | — |
 
@@ -25,12 +25,12 @@
 
 | Sub | Name | Status | Notes |
 |-----|------|--------|-------|
-| **6.1** | Account Abstraction (ERC-4337) | 🔵 Deferred | Planned for a later milestone |
+| **6.1** | Account Abstraction (ERC-4337) | ✅ Complete | 4 models, 4 repos, 5 endpoints, migration, filter/ordering |
 | **6.2** | Contract ABI Decoding | ✅ Complete | TxDecoder, data-decoder, contracts list/detail endpoints |
-| **6.3** | Token Registry & Metadata | ✅ Complete | Model + repo + endpoints + search/filter/ordering; logo upload/S3 **deferred** |
+| **6.3** | Token Registry & Metadata | ✅ Complete | Model + repo + endpoints + search/filter/ordering + logo 3-tier fallback |
 | **6.4** | Safe Messages (EIP-712) | ✅ Complete | Models, repo, 3 endpoints |
 
-**Current total**: 412 unit tests (offline) + 260 integration/ignored tests (with docker-compose), 1 pre-existing flaky config test
+**Current total**: 441 unit tests (offline) + 260 integration/ignored tests (with docker-compose), 2 pre-existing flaky config tests (mutex poison)
 
 ### Open API Parity Bugs (7 remaining)
 

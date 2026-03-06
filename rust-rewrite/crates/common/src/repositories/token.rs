@@ -28,7 +28,7 @@ impl<'a> TokenRepo<'a> {
     ) -> Result<Option<Token>, AppError> {
         let token = sqlx::query_as::<_, Token>(
             r#"
-            SELECT address, name, symbol, decimals, logo_uri, trusted, spam
+            SELECT address, name, symbol, decimals, logo, logo_uri, trusted, spam
             FROM tokens_token
             WHERE address = $1
             "#,
@@ -58,7 +58,7 @@ impl<'a> TokenRepo<'a> {
                 symbol = EXCLUDED.symbol,
                 decimals = EXCLUDED.decimals,
                 logo_uri = EXCLUDED.logo_uri
-            RETURNING address, name, symbol, decimals, logo_uri, trusted, spam
+            RETURNING address, name, symbol, decimals, logo, logo_uri, trusted, spam
             "#,
         )
         .bind(address)
@@ -82,7 +82,7 @@ impl<'a> TokenRepo<'a> {
         let (where_clause, order_clause) = build_clauses(filter);
         let sql = format!(
             r#"
-            SELECT address, name, symbol, decimals, logo_uri, trusted, spam
+            SELECT address, name, symbol, decimals, logo, logo_uri, trusted, spam
             FROM tokens_token
             {where_clause}
             {order_clause}
@@ -136,7 +136,7 @@ impl<'a> TokenRepo<'a> {
 
         let tokens = sqlx::query_as::<_, Token>(
             r#"
-            SELECT address, name, symbol, decimals, logo_uri, trusted, spam
+            SELECT address, name, symbol, decimals, logo, logo_uri, trusted, spam
             FROM tokens_token
             WHERE address = ANY($1::bytea[])
             "#,

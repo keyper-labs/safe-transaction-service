@@ -19,6 +19,7 @@ pub struct AppConfig {
     pub db_max_conns: u32,
     pub db_statement_timeout_ms: i64,
     pub debug: bool,
+    pub tokens_logo_base_uri: String,
 }
 
 fn parse_bool(val: &str) -> bool {
@@ -72,6 +73,9 @@ impl AppConfig {
             .map(|v| parse_bool(&v))
             .unwrap_or(false);
 
+        let tokens_logo_base_uri = env::var("TOKENS_LOGO_BASE_URI")
+            .unwrap_or_else(|_| "https://tokens-logo.localhost/".to_string());
+
         Ok(Self {
             database_url,
             ethereum_node_url,
@@ -86,6 +90,7 @@ impl AppConfig {
             db_max_conns,
             db_statement_timeout_ms,
             debug,
+            tokens_logo_base_uri,
         })
     }
 }

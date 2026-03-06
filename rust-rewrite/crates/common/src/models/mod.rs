@@ -1,3 +1,4 @@
+pub mod account_abstraction;
 pub mod contract;
 pub mod ethereum_block;
 pub mod ethereum_tx;

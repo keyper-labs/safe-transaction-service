@@ -50,6 +50,7 @@ fn test_config() -> AppConfig {
         db_max_conns: 5,
         db_statement_timeout_ms: 60000,
         debug: true,
+        tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
     }
 }
 

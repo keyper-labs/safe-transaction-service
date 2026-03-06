@@ -75,6 +75,7 @@ pub async fn test_app(pool: PgPool) -> Router {
         db_max_conns: 5,
         db_statement_timeout_ms: 60000,
         debug: false,
+        tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
     };
     let decoder = common::tx_decoder::create_default_decoder();
     let state = api::state::AppState {

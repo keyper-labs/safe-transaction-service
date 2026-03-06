@@ -34,6 +34,7 @@ mod tests {
             db_max_conns: 5,
             db_statement_timeout_ms: 60000,
             debug: false,
+            tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
         };
         let result = create_redis(&config).await;
         assert!(result.is_ok());

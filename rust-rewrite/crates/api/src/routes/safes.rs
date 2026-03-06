@@ -393,11 +393,12 @@ pub async fn safe_balances(
             Err(_) => "0".to_string(),
         };
 
+        let logo_base = state.config.tokens_logo_base_uri.as_str();
         let token_info = token_map.get(addr).map(|t| BalanceTokenInfo {
             name: t.name.clone(),
             symbol: t.symbol.clone(),
             decimals: t.decimals,
-            logo_uri: t.logo_uri.clone(),
+            logo_uri: t.get_full_logo_uri(Some(logo_base)),
         });
 
         results.push(BalanceResponse {

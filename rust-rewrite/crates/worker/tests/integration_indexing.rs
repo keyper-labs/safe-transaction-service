@@ -55,6 +55,7 @@ fn test_config(l2: bool) -> AppConfig {
         db_max_conns: 3,
         db_statement_timeout_ms: 60000,
         debug: true,
+        tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
     }
 }
 
@@ -509,7 +510,8 @@ async fn test_safe_events_process_log_inserts_rows() {
     };
 
     let mut conn = pool.acquire().await.expect("acquire connection");
-    let result = indexer.process_log(&log, &mut *conn).await;
+    let block_ts = chrono::Utc::now();
+    let result = indexer.process_log(&log, block_ts, &mut *conn).await;
     assert!(result.is_ok(), "process_log must succeed: {:?}", result);
 
     // Verify EthereumTx was inserted
@@ -591,8 +593,9 @@ async fn test_safe_events_process_log_is_idempotent() {
 
     // Process twice
     let mut conn = pool.acquire().await.expect("acquire connection");
-    indexer.process_log(&log, &mut *conn).await.expect("first process_log");
-    indexer.process_log(&log, &mut *conn).await.expect("second process_log");
+    let block_ts = chrono::Utc::now();
+    indexer.process_log(&log, block_ts, &mut *conn).await.expect("first process_log");
+    indexer.process_log(&log, block_ts, &mut *conn).await.expect("second process_log");
 
     // Verify only one InternalTx was created (ON CONFLICT DO NOTHING)
     let tx_hash = vec![0xeeu8; 32];
