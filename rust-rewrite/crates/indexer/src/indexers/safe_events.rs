@@ -443,8 +443,12 @@ struct EtherTransferChild {
 ///
 /// Python: `if args["value"] and not data: child_internal_tx = ...`
 fn build_ether_transfer_child(_log: &EthLog, args: &serde_json::Value) -> Option<EtherTransferChild> {
-    // Check value > 0
-    let value_str = args.get("value").and_then(|v| v.as_str())?;
+    // Check value > 0 (handles both JSON integer and string forms)
+    let value_str = match args.get("value") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => return None,
+    };
     if value_str == "0" {
         return None;
     }
@@ -460,7 +464,7 @@ fn build_ether_transfer_child(_log: &EthLog, args: &serde_json::Value) -> Option
     let to_hex = args.get("to").and_then(|v| v.as_str())?;
     let to_bytes = hex_to_bytes(to_hex).unwrap_or_else(|| vec![0u8; 20]);
 
-    let value_bd = BigDecimal::from_str(value_str)
+    let value_bd = BigDecimal::from_str(&value_str)
         .unwrap_or_else(|_| BigDecimal::from(0u64));
 
     Some(EtherTransferChild {
@@ -1407,9 +1411,10 @@ mod tests {
 
     #[test]
     fn build_ether_transfer_child_returns_some_for_value_transfer() {
+        // value can be either integer or string — test integer (matching u256_to_json)
         let args = serde_json::json!({
             "to": "0x2222222222222222222222222222222222222222",
-            "value": "1000000000000000",
+            "value": 1000000000000000u64,
             "data": "0x",
         });
         let log = EthLog {
@@ -1432,7 +1437,7 @@ mod tests {
     fn build_ether_transfer_child_returns_none_for_zero_value() {
         let args = serde_json::json!({
             "to": "0x2222222222222222222222222222222222222222",
-            "value": "0",
+            "value": 0,
             "data": "0x",
         });
         let log = EthLog {
@@ -1452,7 +1457,7 @@ mod tests {
     fn build_ether_transfer_child_returns_none_when_data_present() {
         let args = serde_json::json!({
             "to": "0x2222222222222222222222222222222222222222",
-            "value": "1000",
+            "value": 1000,
             "data": "0xabcdef",
         });
         let log = EthLog {
