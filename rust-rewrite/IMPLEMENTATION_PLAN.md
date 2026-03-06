@@ -18,7 +18,7 @@
 | **4** | REST API — Core Endpoints | ✅ Complete | 59 unit + 176 integration ignored (api crate) |
 | **5** | Background Worker System | ✅ Complete | 25 unit + 39 integration ignored (worker crate) |
 | **6** | Secondary Apps | ✅ Complete | See 6.x breakdown |
-| **7** | Event Bus & Real-Time Publishing | ✅ Complete | Integrated into TxProcessorService |
+| **7** | Event Bus & Real-Time Publishing | ✅ Complete | 17 event types, 24 tests, wired into indexer + API |
 | **8** | Missing Worker Tasks (Celery Parity) | ⬜ Not started | — |
 | **9** | Production Hardening | ⬜ Not started | — |
 
@@ -31,7 +31,7 @@
 | **6.3** | Token Registry & Metadata | ✅ Complete | Model + repo + endpoints + search/filter/ordering + logo 3-tier fallback |
 | **6.4** | Safe Messages (EIP-712) | ✅ Complete | Models, repo, 3 endpoints |
 
-**Current total**: 441 unit tests (offline) + 260 integration/ignored tests (with docker-compose), 2 pre-existing flaky config tests (mutex poison)
+**Current total**: 524 unit tests (offline, skipping 1 pre-existing flaky config test) + ~260 integration/ignored tests (with docker-compose)
 
 ### Open API Parity Bugs (7 remaining)
 
@@ -1512,9 +1512,21 @@ async fn worker_indexes_10_blocks_correctly() {
 
 **What's done**:
 - [x] `QueueService` — RabbitMQ connection via `lapin`, fanout exchange
-- [x] 14 `SafeEvent` variants (created, tx proposed/executed/deleted, confirmations, transfers, modules, delegates, messages, reorgs)
-- [x] Publish integrated into `TxProcessorService`
+- [x] All 17 `SafeEvent` variants matching Python's `TransactionServiceEventType` enum:
+  - Safe lifecycle: `SAFE_CREATED`
+  - Multisig tx: `PENDING_MULTISIG_TRANSACTION`, `EXECUTED_MULTISIG_TRANSACTION`, `DELETED_MULTISIG_TRANSACTION`, `CONFIRMATION_REQUEST`
+  - Confirmations: `NEW_CONFIRMATION`
+  - Transfers: `INCOMING_ETHER`, `OUTGOING_ETHER`, `INCOMING_TOKEN`, `OUTGOING_TOKEN`
+  - Modules: `MODULE_TRANSACTION`
+  - Messages: `MESSAGE_CREATED`, `MESSAGE_CONFIRMATION`
+  - Delegates: `NEW_DELEGATE`, `UPDATED_DELEGATE`, `DELETED_DELEGATE`
+  - Infrastructure: `REORG_DETECTED`
+- [x] Publish integrated into `TxProcessorService` (indexer crate)
+- [x] `EventPublisher` added to `AppState` for API-layer event publishing
+- [x] Delegate events wired into `create_delegate` / `delete_delegate` endpoints
+- [x] `chain_id` added to `AppConfig` (from `CHAIN_ID` env var, default `"1"`)
 - [x] No-op fallback when `EVENTS_QUEUE_URL` not set
+- [x] 24 event serialization tests + round-trip test covering all 17 variants
 
 ---
 

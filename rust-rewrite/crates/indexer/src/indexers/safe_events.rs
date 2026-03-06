@@ -1,6 +1,9 @@
+use std::str::FromStr;
 use std::sync::Arc;
 
 use alloy_sol_types::SolEvent;
+use chrono::{DateTime, Utc};
+use sqlx::types::BigDecimal;
 use tracing::debug;
 
 use crate::{
@@ -72,6 +75,19 @@ impl SafeEventsIndexer {
         topic0_to_function_name(topic0)
     }
 
+    /// Fetch the real block timestamp via RPC `eth_getBlockByNumber`.
+    /// Falls back to `Utc::now()` if the RPC call fails.
+    pub async fn fetch_block_timestamp(&self, block_number: u64) -> DateTime<Utc> {
+        match self.client.get_block_by_number(block_number).await {
+            Ok(block) => {
+                let ts_hex = block.timestamp.strip_prefix("0x").unwrap_or(&block.timestamp);
+                let ts_secs = u64::from_str_radix(ts_hex, 16).unwrap_or(0);
+                DateTime::from_timestamp(ts_secs as i64, 0).unwrap_or_else(|| Utc::now())
+            }
+            Err(_) => Utc::now(),
+        }
+    }
+
     /// Process a single event log: upsert `EthereumTx`, `InternalTx`, and
     /// `InternalTxDecoded` rows so they are available for `TxProcessorService`.
     ///
@@ -79,11 +95,21 @@ impl SafeEventsIndexer {
     pub async fn process_log(
         &self,
         log: &EthLog,
+        block_timestamp: DateTime<Utc>,
         conn: &mut sqlx::PgConnection,
     ) -> Result<(), IndexerError> {
         let topic0 = log.topics.first().map(String::as_str).unwrap_or("");
+
+        // Check if this is a SafeReceived event (incoming ether transfer).
+        // SafeReceived does NOT produce an InternalTxDecoded row but DOES produce
+        // an InternalTx with call_type=CALL(0), real sender/value, plus a
+        // SafeRelevantTransaction row. Must be checked before event_to_function_name
+        // which returns None for SafeReceived.
+        let is_safe_received = is_safe_received_event(topic0);
+
         let function_name = match Self::event_to_function_name(topic0) {
             Some(name) => name,
+            None if is_safe_received => "SafeReceived", // sentinel, no InternalTxDecoded
             None => {
                 debug!(topic0, "no function_name mapping for event, skipping");
                 return Ok(());
@@ -120,10 +146,11 @@ impl SafeEventsIndexer {
         };
         sqlx::query(
             "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
-             VALUES ($1, 0, 0, NOW(), $2, $3, false)
+             VALUES ($1, 0, 0, $2, $3, $4, false)
              ON CONFLICT (number) DO NOTHING",
         )
         .bind(block_number)
+        .bind(block_timestamp)
         .bind(&block_hash_bytes)
         .bind(&parent_hash_placeholder)
         .execute(&mut *conn)
@@ -145,23 +172,76 @@ impl SafeEventsIndexer {
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
-        // ── 2. Upsert InternalTx ─────────────────────────────────────────────────
+        // ── 2. Handle SafeReceived (incoming ether) ──────────────────────────────
+        // SafeReceived(address indexed sender, uint256 value)
+        // Python: call_type=CALL(0), _from=sender, to=safe_address, value=event_value
+        //         No InternalTxDecoded. Creates SafeRelevantTransaction.
+        if is_safe_received {
+            let (sender_bytes, value_bd) = decode_safe_received(log);
+            let _: Option<i64> = sqlx::query_scalar(
+                r#"
+                INSERT INTO history_internaltx
+                    (ethereum_tx_id, timestamp, block_number, _from, gas, data, "to", value, gas_used, tx_type, call_type, trace_address)
+                VALUES
+                    ($1, $2, $3, $4, 50000, '\x', $5, $6, 50000, 0, 0, $7)
+                ON CONFLICT DO NOTHING
+                RETURNING id
+                "#,
+            )
+            .bind(&tx_hash_bytes)
+            .bind(block_timestamp)
+            .bind(block_number)
+            .bind(&sender_bytes)        // _from = sender
+            .bind(&safe_addr_bytes)     // to = safe address
+            .bind(&value_bd)            // value = event value
+            .bind(&trace_address)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+
+            // Create SafeRelevantTransaction for incoming ether transfers
+            // (mirrors Python's `if internal_tx.is_ether_transfer` check)
+            if value_bd != BigDecimal::from(0u64) {
+                let _ = sqlx::query(
+                    r#"
+                    INSERT INTO history_saferelevanttransaction (ethereum_tx_id, safe, "timestamp")
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT DO NOTHING
+                    "#,
+                )
+                .bind(&tx_hash_bytes)
+                .bind(&safe_addr_bytes)
+                .bind(block_timestamp)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+            }
+
+            return Ok(());
+        }
+
+        // ── 3. Upsert InternalTx (default: DELEGATE_CALL, value=0) ──────────────
         // trace_address = str(log_index) to match Python behaviour and avoid
         // the UNIQUE(ethereum_tx_id, trace_address) collision when multiple
         // Safe events appear in the same transaction.
+        // NULL_ADDRESS (20 zero bytes) — matches Python's `to` field for L2 events
+        let null_address = vec![0u8; 20];
+
         let internal_tx_id: Option<i64> = sqlx::query_scalar(
             r#"
             INSERT INTO history_internaltx
-                (ethereum_tx_id, timestamp, block_number, _from, gas, data, "to", value, gas_used, tx_type, trace_address)
+                (ethereum_tx_id, timestamp, block_number, _from, gas, data, "to", value, gas_used, tx_type, call_type, trace_address)
             VALUES
-                ($1, NOW(), $2, $3, 0, '\x', $3, 0, 0, 0, $4)
+                ($1, $2, $3, $4, 50000, '\x', $5, 0, 50000, 0, 1, $6)
             ON CONFLICT DO NOTHING
             RETURNING id
             "#,
         )
         .bind(&tx_hash_bytes)
+        .bind(block_timestamp)
         .bind(block_number)
         .bind(&safe_addr_bytes)
+        .bind(&null_address)
         .bind(&trace_address)
         .fetch_optional(&mut *conn)
         .await
@@ -172,7 +252,7 @@ impl SafeEventsIndexer {
             return Ok(());
         };
 
-        // ── 3. Insert InternalTxDecoded ──────────────────────────────────────────
+        // ── 4. Insert InternalTxDecoded ──────────────────────────────────────────
         let mut args = build_args_json(log);
 
         // Decode event-specific arguments and merge into the args JSON.
@@ -255,29 +335,159 @@ impl SafeEventsIndexer {
         )
         .bind(itx_id)
         .bind(function_name)
-        .bind(sqlx::types::Json(args))
+        .bind(sqlx::types::Json(&args))
         .bind(&safe_addr_bytes)
         .execute(&mut *conn)
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
+        // ── 5. Child InternalTx for outgoing ether transfers ─────────────────────
+        // SafeMultiSigTransaction with value > 0 and empty data simulates an
+        // ether transfer. Python creates a child InternalTx with:
+        //   call_type=CALL(0), _from=safe, to=args["to"], value=args["value"],
+        //   gas=23000, gas_used=23000, trace_address="{log_index},0"
+        if function_name == "execTransaction" {
+            if let Some(child) = build_ether_transfer_child(log, &args) {
+                let child_trace = format!("{},0", log_index);
+                let _ = sqlx::query_scalar::<_, i64>(
+                    r#"
+                    INSERT INTO history_internaltx
+                        (ethereum_tx_id, timestamp, block_number, _from, gas, data, "to", value, gas_used, tx_type, call_type, trace_address)
+                    VALUES
+                        ($1, $2, $3, $4, 23000, '\x', $5, $6, 23000, 0, 0, $7)
+                    ON CONFLICT DO NOTHING
+                    RETURNING id
+                    "#,
+                )
+                .bind(&tx_hash_bytes)
+                .bind(block_timestamp)
+                .bind(block_number)
+                .bind(&safe_addr_bytes)       // _from = safe address
+                .bind(&child.to_bytes)        // to = destination
+                .bind(&child.value_bd)        // value = transfer amount
+                .bind(&child_trace)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+            }
+        }
+
         Ok(())
     }
 }
 
-/// Build a minimal JSON arguments object from the raw log topics and data.
+/// Build the base JSON arguments object for `history_internaltxdecoded.arguments`.
 ///
-/// This is a best-effort encoding; a full ABI decode is done downstream by
-/// `TxProcessorService` / `safe-protocol`.
-fn build_args_json(log: &EthLog) -> serde_json::Value {
-    serde_json::json!({
-        "topics": log.topics,
-        "data": log.data,
-        "address": log.address,
-        "blockNumber": log.block_number,
-        "transactionHash": log.transaction_hash,
-        "logIndex": log.log_index,
+/// Returns an empty object — the event-specific decoders (`decode_safe_setup_args`,
+/// `decode_event_args`) produce the correct named parameters and merge them in.
+/// Python stores only decoded named params, not raw event metadata.
+fn build_args_json(_log: &EthLog) -> serde_json::Value {
+    serde_json::json!({})
+}
+
+/// Check if a topic0 matches the `SafeReceived(address,uint256)` event.
+fn is_safe_received_event(topic0: &str) -> bool {
+    use crate::indexers::events::SafeReceived;
+    let bytes = match hex_to_b256(topic0) {
+        Some(b) => b,
+        None => return false,
+    };
+    alloy_primitives::B256::from(bytes) == SafeReceived::SIGNATURE_HASH
+}
+
+/// Decode `SafeReceived(address indexed sender, uint256 value)` event.
+/// Returns (sender_bytes [20], value as BigDecimal).
+fn decode_safe_received(log: &EthLog) -> (Vec<u8>, BigDecimal) {
+    // sender is indexed → topics[1] (32 bytes, address in last 20)
+    let sender_bytes = log
+        .topics
+        .get(1)
+        .and_then(|t| {
+            let s = t.strip_prefix("0x").unwrap_or(t);
+            if s.len() >= 40 {
+                hex::decode(&s[s.len() - 40..]).ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| vec![0u8; 20]);
+
+    // value is non-indexed → in data (uint256, 32 bytes big-endian)
+    let value_bd = {
+        let data_hex = log.data.strip_prefix("0x").unwrap_or(&log.data);
+        if data_hex.len() >= 64 {
+            let trimmed = data_hex[..64].trim_start_matches('0');
+            if trimmed.is_empty() {
+                BigDecimal::from(0u64)
+            } else {
+                alloy_primitives::U256::from_str_radix(trimmed, 16)
+                    .map(|u| BigDecimal::from_str(&u.to_string()).unwrap_or_else(|_| BigDecimal::from(0u64)))
+                    .unwrap_or_else(|_| BigDecimal::from(0u64))
+            }
+        } else {
+            BigDecimal::from(0u64)
+        }
+    };
+
+    (sender_bytes, value_bd)
+}
+
+/// Data for a child InternalTx that simulates an outgoing ether transfer.
+struct EtherTransferChild {
+    to_bytes: Vec<u8>,
+    value_bd: BigDecimal,
+}
+
+/// For `SafeMultiSigTransaction` with `value > 0` and empty `data`, build the
+/// child InternalTx parameters. Returns `None` if not an ether transfer.
+///
+/// Python: `if args["value"] and not data: child_internal_tx = ...`
+fn build_ether_transfer_child(_log: &EthLog, args: &serde_json::Value) -> Option<EtherTransferChild> {
+    // Check value > 0
+    let value_str = args.get("value").and_then(|v| v.as_str())?;
+    if value_str == "0" {
+        return None;
+    }
+
+    // Check data is empty (0x or empty)
+    let data_str = args.get("data").and_then(|v| v.as_str()).unwrap_or("0x");
+    let stripped = data_str.strip_prefix("0x").unwrap_or(data_str);
+    if !stripped.is_empty() {
+        return None;
+    }
+
+    // to = args["to"] as bytes
+    let to_hex = args.get("to").and_then(|v| v.as_str())?;
+    let to_bytes = hex_to_bytes(to_hex).unwrap_or_else(|| vec![0u8; 20]);
+
+    let value_bd = BigDecimal::from_str(value_str)
+        .unwrap_or_else(|_| BigDecimal::from(0u64));
+
+    Some(EtherTransferChild {
+        to_bytes,
+        value_bd,
     })
+}
+
+/// Convert 20 raw bytes to EIP-55 checksummed hex string ("0xAbCd...").
+/// Falls back to lowercase hex if the slice isn't exactly 20 bytes.
+fn checksum_addr(bytes: &[u8]) -> String {
+    if bytes.len() == 20 {
+        alloy_primitives::Address::from_slice(bytes).to_checksum(None)
+    } else {
+        format!("0x{}", hex::encode(bytes))
+    }
+}
+
+/// Convert a lowercase hex address string to EIP-55 checksummed form.
+fn checksum_hex(hex_str: &str) -> String {
+    let s = hex_str.strip_prefix("0x").unwrap_or(hex_str);
+    if s.len() == 40 {
+        if let Ok(bytes) = hex::decode(s) {
+            return checksum_addr(&bytes);
+        }
+    }
+    hex_str.to_string()
 }
 
 /// Decode a `SafeSetup` event log and return the structured arguments needed by
@@ -299,26 +509,16 @@ pub fn decode_safe_setup_args(log: &EthLog) -> Option<serde_json::Value> {
     let owners: Vec<serde_json::Value> = decoded
         .owners
         .iter()
-        .map(|a| {
-            let hex: String = a.as_slice().iter().map(|b| format!("{b:02x}")).collect();
-            serde_json::Value::String(format!("0x{hex}"))
-        })
+        .map(|a| serde_json::Value::String(checksum_addr(a.as_slice())))
         .collect();
 
     // Use string conversion to safely handle U256 → u64 (threshold is always small).
     let threshold: u64 = decoded.threshold.to_string().parse().unwrap_or(0);
 
-    let fallback_hex: String = decoded
-        .fallbackHandler
-        .as_slice()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-
     let mut result = serde_json::json!({
         "_owners": owners,
         "_threshold": threshold,
-        "fallbackHandler": format!("0x{fallback_hex}"),
+        "fallbackHandler": checksum_addr(decoded.fallbackHandler.as_slice()),
     });
 
     // NOTE: topics[1] is the "initiator" (who called setup), NOT the master copy.
@@ -412,7 +612,7 @@ pub fn decode_event_args(function_name: &str, log: &EthLog) -> Option<serde_json
             // For now, we only need the module address.
             let data_hex = log.data.strip_prefix("0x").unwrap_or(&log.data);
             if data_hex.len() >= 64 {
-                let module = format!("0x{}", &data_hex[24..64]);
+                let module = checksum_hex(&format!("0x{}", &data_hex[24..64]));
                 Some(serde_json::json!({
                     "module": module,
                 }))
@@ -428,11 +628,12 @@ pub fn decode_event_args(function_name: &str, log: &EthLog) -> Option<serde_json
 ///
 /// Handles both v1.3.0 (non-indexed, address in data) and v1.4.1
 /// (indexed, address in topics[1]).
+/// Returns the address as an EIP-55 checksummed hex string.
 fn extract_single_address_param(log: &EthLog) -> Option<String> {
     let data_hex = log.data.strip_prefix("0x").unwrap_or(&log.data);
     // v1.3.0: single non-indexed address param → 32 bytes (64 hex chars) in data
     if data_hex.len() == 64 {
-        return Some(format!("0x{}", &data_hex[24..64]));
+        return Some(checksum_hex(&format!("0x{}", &data_hex[24..64])));
     }
     // v1.4.1: indexed address param → in topics[1]
     if let Some(topic1) = log.topics.get(1) {
@@ -442,14 +643,14 @@ fn extract_single_address_param(log: &EthLog) -> Option<String> {
 }
 
 /// Extract an address from a 32-byte left-padded hex string.
-/// "0x000000000000000000000000abcdef1234..." → "0xabcdef1234..."
-fn extract_address_from_padded_hex(hex: &str) -> Option<String> {
-    let s = hex.strip_prefix("0x").unwrap_or(hex);
+/// "0x000000000000000000000000abcdef1234..." → "0xAbCdEf1234..." (EIP-55 checksummed)
+fn extract_address_from_padded_hex(hex_str: &str) -> Option<String> {
+    let s = hex_str.strip_prefix("0x").unwrap_or(hex_str);
     if s.len() < 40 {
         return None;
     }
     let addr = &s[s.len() - 40..];
-    Some(format!("0x{addr}"))
+    Some(checksum_hex(&format!("0x{addr}")))
 }
 
 /// Extract a single uint256 parameter from event data (first 32 bytes).
@@ -482,13 +683,7 @@ fn decode_safe_multisig_tx_args(log: &EthLog) -> Option<serde_json::Value> {
     let decoded = SafeMultiSigTransaction::decode_raw_log(&all_topics, &data_bytes, true).ok()?;
 
     let addr_hex = |a: &alloy_primitives::Address| -> String {
-        format!(
-            "0x{}",
-            a.as_slice()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        )
+        checksum_addr(a.as_slice())
     };
     let bytes_hex = |b: &[u8]| -> String {
         format!(
@@ -497,14 +692,26 @@ fn decode_safe_multisig_tx_args(log: &EthLog) -> Option<serde_json::Value> {
         )
     };
 
+    // Python stores U256 fields as JSON integers (not strings).
+    // Use u64 conversion for values that fit, matching Python's behavior.
+    let u256_to_json = |v: &alloy_primitives::U256| -> serde_json::Value {
+        let s = v.to_string();
+        if let Ok(n) = s.parse::<u64>() {
+            serde_json::json!(n)
+        } else {
+            // Fallback to string for values exceeding u64
+            serde_json::json!(s)
+        }
+    };
+
     let mut result = serde_json::json!({
         "to": addr_hex(&decoded.to),
-        "value": decoded.value.to_string(),
+        "value": u256_to_json(&decoded.value),
         "data": bytes_hex(&decoded.data),
         "operation": decoded.operation,
-        "safeTxGas": decoded.safeTxGas.to_string(),
-        "baseGas": decoded.baseGas.to_string(),
-        "gasPrice": decoded.gasPrice.to_string(),
+        "safeTxGas": u256_to_json(&decoded.safeTxGas),
+        "baseGas": u256_to_json(&decoded.baseGas),
+        "gasPrice": u256_to_json(&decoded.gasPrice),
         "gasToken": addr_hex(&decoded.gasToken),
         "refundReceiver": addr_hex(&decoded.refundReceiver),
         "signatures": bytes_hex(&decoded.signatures),
@@ -518,13 +725,8 @@ fn decode_safe_multisig_tx_args(log: &EthLog) -> Option<serde_json::Value> {
             info[24..32].try_into().unwrap_or([0u8; 8]),
         );
         // sender: bytes 32..64, address in last 20 bytes
-        let sender = format!(
-            "0x{}",
-            info[44..64]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
+        // Python stores sender as lowercase hex (not EIP-55 checksummed).
+        let sender = format!("0x{}", hex::encode(&info[44..64]));
         // threshold: bytes 64..96, big-endian uint256
         let threshold = u64::from_be_bytes(
             info[88..96].try_into().unwrap_or([0u8; 8]),
@@ -811,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn build_args_json_contains_all_log_fields() {
+    fn build_args_json_returns_empty_object() {
         let log = EthLog {
             address: "0xaaaa000000000000000000000000000000000000".to_string(),
             topics: vec!["0xtopic0".to_string()],
@@ -824,12 +1026,10 @@ mod tests {
         };
 
         let args = build_args_json(&log);
-        assert_eq!(args["address"], "0xaaaa000000000000000000000000000000000000");
-        assert_eq!(args["blockNumber"], "0x1");
-        assert_eq!(args["transactionHash"], "0xtxhash");
-        assert_eq!(args["logIndex"], "0x0");
-        assert_eq!(args["data"], "0xdata");
-        assert!(args["topics"].is_array());
+        // build_args_json returns {} — raw log fields are NOT stored.
+        // Event-specific decoders add the named parameters separately.
+        assert!(args.is_object());
+        assert_eq!(args.as_object().unwrap().len(), 0);
     }
 
     // ── Tests ported from Python test_safe_events_indexer.py ────────────────
@@ -1153,5 +1353,118 @@ mod tests {
 
         let decoded = decode_log(&log).expect("ProxyCreation from Python mock must decode");
         assert_eq!(decoded.name, "ProxyCreationV130");
+    }
+
+    // ── SafeReceived and ether transfer tests ──────────────────────────────
+
+    #[test]
+    fn is_safe_received_event_matches_correct_topic0() {
+        use crate::indexers::events::SafeReceived;
+        let t0 = format!(
+            "0x{}",
+            SafeReceived::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert!(is_safe_received_event(&t0));
+        assert!(!is_safe_received_event("0x0000000000000000000000000000000000000000000000000000000000000000"));
+    }
+
+    #[test]
+    fn decode_safe_received_extracts_sender_and_value() {
+        // SafeReceived(address indexed sender, uint256 value)
+        // sender in topics[1], value in data
+        use crate::indexers::events::SafeReceived;
+        let t0 = format!(
+            "0x{}",
+            SafeReceived::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        // sender = 0x1111...1111
+        let sender_topic = "0x0000000000000000000000001111111111111111111111111111111111111111";
+        // value = 1000000000000000 (0x38D7EA4C68000)
+        let data = "0x00000000000000000000000000000000000000000000000000038d7ea4c68000";
+
+        let log = EthLog {
+            address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            topics: vec![t0, sender_topic.to_string()],
+            data: data.to_string(),
+            block_number: "0x1".to_string(),
+            transaction_hash: format!("0x{}", "ab".repeat(32)),
+            block_hash: format!("0x{}", "cd".repeat(32)),
+            log_index: "0x5".to_string(),
+            transaction_index: "0x0".to_string(),
+        };
+
+        let (sender_bytes, value_bd) = decode_safe_received(&log);
+        assert_eq!(sender_bytes.len(), 20);
+        assert_eq!(hex::encode(&sender_bytes), "1111111111111111111111111111111111111111");
+        assert_eq!(value_bd, BigDecimal::from_str("1000000000000000").unwrap());
+    }
+
+    #[test]
+    fn build_ether_transfer_child_returns_some_for_value_transfer() {
+        let args = serde_json::json!({
+            "to": "0x2222222222222222222222222222222222222222",
+            "value": "1000000000000000",
+            "data": "0x",
+        });
+        let log = EthLog {
+            address: "0xaaaa".to_string(),
+            topics: vec![],
+            data: "0x".to_string(),
+            block_number: "0x1".to_string(),
+            transaction_hash: "0x00".to_string(),
+            block_hash: "0x00".to_string(),
+            log_index: "0x0".to_string(),
+            transaction_index: "0x0".to_string(),
+        };
+
+        let child = build_ether_transfer_child(&log, &args).expect("should produce child tx");
+        assert_eq!(child.value_bd, BigDecimal::from_str("1000000000000000").unwrap());
+        assert_eq!(hex::encode(&child.to_bytes), "2222222222222222222222222222222222222222");
+    }
+
+    #[test]
+    fn build_ether_transfer_child_returns_none_for_zero_value() {
+        let args = serde_json::json!({
+            "to": "0x2222222222222222222222222222222222222222",
+            "value": "0",
+            "data": "0x",
+        });
+        let log = EthLog {
+            address: "0xaaaa".to_string(),
+            topics: vec![],
+            data: "0x".to_string(),
+            block_number: "0x1".to_string(),
+            transaction_hash: "0x00".to_string(),
+            block_hash: "0x00".to_string(),
+            log_index: "0x0".to_string(),
+            transaction_index: "0x0".to_string(),
+        };
+        assert!(build_ether_transfer_child(&log, &args).is_none());
+    }
+
+    #[test]
+    fn build_ether_transfer_child_returns_none_when_data_present() {
+        let args = serde_json::json!({
+            "to": "0x2222222222222222222222222222222222222222",
+            "value": "1000",
+            "data": "0xabcdef",
+        });
+        let log = EthLog {
+            address: "0xaaaa".to_string(),
+            topics: vec![],
+            data: "0x".to_string(),
+            block_number: "0x1".to_string(),
+            transaction_hash: "0x00".to_string(),
+            block_hash: "0x00".to_string(),
+            log_index: "0x0".to_string(),
+            transaction_index: "0x0".to_string(),
+        };
+        assert!(build_ether_transfer_child(&log, &args).is_none());
     }
 }

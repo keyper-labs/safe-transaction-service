@@ -145,6 +145,55 @@ pub enum SafeEvent {
         chain_id: String,
     },
 
+    #[serde(rename = "CONFIRMATION_REQUEST")]
+    ConfirmationRequest {
+        address: String,
+        #[serde(rename = "safeTxHash")]
+        safe_tx_hash: String,
+        #[serde(rename = "chainId")]
+        chain_id: String,
+    },
+
+    #[serde(rename = "NEW_DELEGATE")]
+    NewDelegate {
+        /// Safe address (optional — delegates can be global).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        address: Option<String>,
+        delegate: String,
+        delegator: String,
+        label: String,
+        #[serde(rename = "expiryDateSeconds", skip_serializing_if = "Option::is_none")]
+        expiry_date_seconds: Option<i64>,
+        #[serde(rename = "chainId")]
+        chain_id: String,
+    },
+
+    #[serde(rename = "UPDATED_DELEGATE")]
+    UpdatedDelegate {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        address: Option<String>,
+        delegate: String,
+        delegator: String,
+        label: String,
+        #[serde(rename = "expiryDateSeconds", skip_serializing_if = "Option::is_none")]
+        expiry_date_seconds: Option<i64>,
+        #[serde(rename = "chainId")]
+        chain_id: String,
+    },
+
+    #[serde(rename = "DELETED_DELEGATE")]
+    DeletedDelegate {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        address: Option<String>,
+        delegate: String,
+        delegator: String,
+        label: String,
+        #[serde(rename = "expiryDateSeconds", skip_serializing_if = "Option::is_none")]
+        expiry_date_seconds: Option<i64>,
+        #[serde(rename = "chainId")]
+        chain_id: String,
+    },
+
     #[serde(rename = "REORG_DETECTED")]
     ReorgDetected {
         #[serde(rename = "blockNumber")]
@@ -609,6 +658,24 @@ mod tests {
             SafeEvent::MessageConfirmation {
                 address: "0xa".into(), message_hash: "0xb".into(), chain_id: "1".into(),
             },
+            SafeEvent::ConfirmationRequest {
+                address: "0xa".into(), safe_tx_hash: "0xb".into(), chain_id: "1".into(),
+            },
+            SafeEvent::NewDelegate {
+                address: Some("0xa".into()), delegate: "0xd".into(),
+                delegator: "0xo".into(), label: "lbl".into(),
+                expiry_date_seconds: Some(1700000000), chain_id: "1".into(),
+            },
+            SafeEvent::UpdatedDelegate {
+                address: None, delegate: "0xd".into(),
+                delegator: "0xo".into(), label: "lbl2".into(),
+                expiry_date_seconds: None, chain_id: "1".into(),
+            },
+            SafeEvent::DeletedDelegate {
+                address: Some("0xa".into()), delegate: "0xd".into(),
+                delegator: "0xo".into(), label: "lbl".into(),
+                expiry_date_seconds: Some(1700000000), chain_id: "1".into(),
+            },
             SafeEvent::ReorgDetected {
                 block_number: 100, chain_id: "1".into(),
             },
@@ -619,6 +686,88 @@ mod tests {
             let round_tripped: SafeEvent = serde_json::from_str(&json_str).unwrap();
             assert_eq!(event, &round_tripped, "round-trip failed for: {json_str}");
         }
+    }
+
+    #[test]
+    fn test_confirmation_request_serializes_correctly() {
+        let event = SafeEvent::ConfirmationRequest {
+            address: "0xsafe".to_string(),
+            safe_tx_hash: "0xhash".to_string(),
+            chain_id: "1".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "CONFIRMATION_REQUEST");
+        assert_eq!(json["address"], "0xsafe");
+        assert_eq!(json["safeTxHash"], "0xhash");
+        assert_eq!(json["chainId"], "1");
+    }
+
+    #[test]
+    fn test_new_delegate_serializes_correctly() {
+        let event = SafeEvent::NewDelegate {
+            address: Some("0xsafe".to_string()),
+            delegate: "0xdelegate".to_string(),
+            delegator: "0xdelegator".to_string(),
+            label: "My Label".to_string(),
+            expiry_date_seconds: Some(1700000000),
+            chain_id: "1".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "NEW_DELEGATE");
+        assert_eq!(json["address"], "0xsafe");
+        assert_eq!(json["delegate"], "0xdelegate");
+        assert_eq!(json["delegator"], "0xdelegator");
+        assert_eq!(json["label"], "My Label");
+        assert_eq!(json["expiryDateSeconds"], 1700000000);
+        assert_eq!(json["chainId"], "1");
+    }
+
+    #[test]
+    fn test_new_delegate_without_safe_omits_address() {
+        let event = SafeEvent::NewDelegate {
+            address: None,
+            delegate: "0xdelegate".to_string(),
+            delegator: "0xdelegator".to_string(),
+            label: "Global".to_string(),
+            expiry_date_seconds: None,
+            chain_id: "1".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "NEW_DELEGATE");
+        assert!(json.get("address").is_none(), "address should be absent when None");
+        assert!(json.get("expiryDateSeconds").is_none(), "expiryDateSeconds should be absent when None");
+    }
+
+    #[test]
+    fn test_updated_delegate_serializes_correctly() {
+        let event = SafeEvent::UpdatedDelegate {
+            address: Some("0xsafe".to_string()),
+            delegate: "0xdelegate".to_string(),
+            delegator: "0xdelegator".to_string(),
+            label: "Updated".to_string(),
+            expiry_date_seconds: Some(1800000000),
+            chain_id: "5".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "UPDATED_DELEGATE");
+        assert_eq!(json["label"], "Updated");
+        assert_eq!(json["expiryDateSeconds"], 1800000000);
+    }
+
+    #[test]
+    fn test_deleted_delegate_serializes_correctly() {
+        let event = SafeEvent::DeletedDelegate {
+            address: None,
+            delegate: "0xdelegate".to_string(),
+            delegator: "0xdelegator".to_string(),
+            label: "Bye".to_string(),
+            expiry_date_seconds: None,
+            chain_id: "1".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "DELETED_DELEGATE");
+        assert!(json.get("address").is_none());
+        assert_eq!(json["delegate"], "0xdelegate");
     }
 
     #[ignore = "requires RabbitMQ"]

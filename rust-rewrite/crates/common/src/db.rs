@@ -46,6 +46,7 @@ mod tests {
             db_statement_timeout_ms: 60000,
             debug: false,
             tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
+            chain_id: "1".to_string(),
         };
         let result = create_pool(&config).await;
         assert!(result.is_ok());

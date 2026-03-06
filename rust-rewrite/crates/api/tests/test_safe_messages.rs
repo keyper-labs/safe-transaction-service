@@ -195,7 +195,7 @@ async fn test_get_message_by_hash_returns_200_with_confirmations() {
     sqlx::query(
         r#"
         INSERT INTO history_safemessageconfirmation (message_hash, owner, signature, signature_type, created, modified)
-        VALUES ($1, $2, '0xdeadbeefcafe', 2, NOW(), NOW())
+        VALUES ($1, $2, '\xdeadbeefcafe', 2, NOW(), NOW())
         "#,
     )
     .bind(&msg_hash)
@@ -468,7 +468,7 @@ async fn test_duplicate_confirmation_upserts() {
     sqlx::query(
         r#"
         INSERT INTO history_safemessageconfirmation (message_hash, owner, signature, signature_type, created, modified)
-        VALUES ($1, $2, '0xaaaa', 2, NOW(), NOW())
+        VALUES ($1, $2, '\xaaaa', 2, NOW(), NOW())
         "#,
     )
     .bind(&msg_hash)
@@ -481,7 +481,7 @@ async fn test_duplicate_confirmation_upserts() {
     sqlx::query(
         r#"
         INSERT INTO history_safemessageconfirmation (message_hash, owner, signature, signature_type, created, modified)
-        VALUES ($1, $2, '0xbbbb', 2, NOW(), NOW())
+        VALUES ($1, $2, '\xbbbb', 2, NOW(), NOW())
         ON CONFLICT (message_hash, owner) DO UPDATE
             SET signature = EXCLUDED.signature,
                 signature_type = EXCLUDED.signature_type,
@@ -568,9 +568,9 @@ async fn test_prepared_signature_sorted_concatenation() {
 
     // Insert in reverse order to verify sorting
     for (owner, sig) in [
-        (&owner_c, "0xcc33"),
-        (&owner_a, "0xaa11"),
-        (&owner_b, "0xbb22"),
+        (&owner_c, vec![0xccu8, 0x33]),
+        (&owner_a, vec![0xaau8, 0x11]),
+        (&owner_b, vec![0xbbu8, 0x22]),
     ] {
         sqlx::query(
             r#"
@@ -580,7 +580,7 @@ async fn test_prepared_signature_sorted_concatenation() {
         )
         .bind(&msg_hash)
         .bind(owner.as_slice())
-        .bind(sig)
+        .bind(&sig)
         .execute(&pool)
         .await
         .unwrap();
@@ -650,7 +650,7 @@ async fn test_response_shape_matches_python() {
     sqlx::query(
         r#"
         INSERT INTO history_safemessageconfirmation (message_hash, owner, signature, signature_type, created, modified)
-        VALUES ($1, $2, '0xdeadbeef', 0, NOW(), NOW())
+        VALUES ($1, $2, '\xdeadbeef', 0, NOW(), NOW())
         "#,
     )
     .bind(&msg_hash)

@@ -13,6 +13,7 @@ use crate::{
     pagination::Page,
     state::AppState,
 };
+use common::events::SafeEvent;
 use common::repositories::{delegate::DelegateRepo, safe_last_status::SafeLastStatusRepo};
 
 // ── Safes by owner/module ────────────────────────────────────────────────────
@@ -234,7 +235,29 @@ pub async fn create_delegate(
         )
         .await
     {
-        Ok(_) => StatusCode::CREATED.into_response(),
+        Ok(created) => {
+            let event = if created {
+                SafeEvent::NewDelegate {
+                    address: safe_bytes.as_ref().map(|b| to_checksum_hex(b)),
+                    delegate: to_checksum_hex(&delegate_bytes),
+                    delegator: to_checksum_hex(&delegator_bytes),
+                    label: body.label.clone(),
+                    expiry_date_seconds: None,
+                    chain_id: state.config.chain_id.clone(),
+                }
+            } else {
+                SafeEvent::UpdatedDelegate {
+                    address: safe_bytes.as_ref().map(|b| to_checksum_hex(b)),
+                    delegate: to_checksum_hex(&delegate_bytes),
+                    delegator: to_checksum_hex(&delegator_bytes),
+                    label: body.label.clone(),
+                    expiry_date_seconds: None,
+                    chain_id: state.config.chain_id.clone(),
+                }
+            };
+            let _ = state.event_publisher.publish(&event).await;
+            StatusCode::CREATED.into_response()
+        }
         Err(e) => ApiError::internal(&e.to_string()).into_response(),
     }
 }
@@ -326,7 +349,18 @@ pub async fn delete_delegate(
         .await
     {
         Ok(0) => StatusCode::NOT_FOUND.into_response(),
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            let event = SafeEvent::DeletedDelegate {
+                address: safe_bytes.as_ref().map(|b| to_checksum_hex(b)),
+                delegate: to_checksum_hex(&delegate_bytes),
+                delegator: to_checksum_hex(&delegator_bytes),
+                label: String::new(),
+                expiry_date_seconds: None,
+                chain_id: state.config.chain_id.clone(),
+            };
+            let _ = state.event_publisher.publish(&event).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => ApiError::internal(&e.to_string()).into_response(),
     }
 }

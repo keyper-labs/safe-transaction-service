@@ -101,6 +101,8 @@ impl ProxyFactoryIndexer {
         // ── Step 2: upsert EthereumBlock + EthereumTx for each unique block/tx ───
         let mut seen_blocks: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut seen_txs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Cache block timestamps for use in SafeContract INSERT (DB-6 fix).
+        let mut block_timestamps: std::collections::HashMap<u64, chrono::DateTime<chrono::Utc>> = std::collections::HashMap::new();
         // Also capture raw tx.input per tx_hash for setup_data / salt_nonce decoding.
         let mut tx_input_by_hash: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
 
@@ -122,6 +124,7 @@ impl ProxyFactoryIndexer {
                         .unwrap_or(0) as i64;
                         let ts = chrono::DateTime::from_timestamp(ts_secs, 0)
                             .unwrap_or_default();
+                        block_timestamps.insert(block_num, ts);
                         let gas_limit = hex_to_bigdecimal(&blk.gas_limit);
                         let gas_used  = hex_to_bigdecimal(&blk.gas_used);
 
@@ -333,12 +336,17 @@ impl ProxyFactoryIndexer {
 
             let salt_nonce_bd = salt_nonce.map(|n| sqlx::types::BigDecimal::from(n));
 
+            // Use real block timestamp instead of NOW() (DB-6 fix)
+            let block_num = crate::provider::parse_hex_u64(&log.block_number).unwrap_or(0);
+            let created_ts = block_timestamps.get(&block_num).copied()
+                .unwrap_or_else(chrono::Utc::now);
+
             let result = sqlx::query(
                 r#"
                 INSERT INTO history_safecontract
                     (address, ethereum_tx_id, created, banned,
                      master_copy, factory_address, setup_data, salt_nonce)
-                VALUES ($1, $2, NOW(), false, $3, $4, $5, $6)
+                VALUES ($1, $2, $3, false, $4, $5, $6, $7)
                 ON CONFLICT (address) DO UPDATE
                     SET master_copy     = EXCLUDED.master_copy,
                         factory_address = EXCLUDED.factory_address,
@@ -348,6 +356,7 @@ impl ProxyFactoryIndexer {
             )
             .bind(&addr_bytes)
             .bind(&tx_hash_bytes)
+            .bind(created_ts)
             .bind(singleton_bytes.as_deref())
             .bind(&factory_addr_bytes)
             .bind(setup_data.as_deref())

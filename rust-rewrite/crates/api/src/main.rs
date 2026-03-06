@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 
+use common::events::EventPublisher;
 use common::logging::init_logging;
 use common::AppConfig;
 use tokio::net::TcpListener;
@@ -24,7 +25,14 @@ async fn main() -> anyhow::Result<()> {
         AppConfig::from_env().map_err(|e| anyhow::anyhow!("Config error: {e}"))?;
 
     let db = common::db::create_pool(&config).await?;
-    let app_state = state::AppState::new(db, config);
+
+    let event_publisher = EventPublisher::new(
+        config.events_queue_url.as_deref(),
+        config.events_queue_exchange_name.clone(),
+    )
+    .await?;
+
+    let app_state = state::AppState::new(db, config, event_publisher);
 
     let app = routes::router().with_state(app_state);
 

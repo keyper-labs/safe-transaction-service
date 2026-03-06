@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use indexer::block_range::BlockRangeConfig;
 use indexer::indexers::erc20::Erc20EventsIndexer;
 use indexer::indexers::safe_events::SafeEventsIndexer;
 use indexer::indexers::proxy_factory::ProxyFactoryIndexer;
-use indexer::provider::RpcClient;
+use indexer::provider::{RpcClient, parse_hex_u64};
 
 /// Shared state injected into every job handler via `Data<WorkerState>`.
 #[derive(Clone)]
@@ -89,6 +90,7 @@ pub async fn index_safe_events(
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             config: BlockRangeConfig {
+                block_process_limit: 10_000,
                 confirmations: state.config.eth_reorg_blocks,
                 ..Default::default()
             },
@@ -121,10 +123,21 @@ pub async fn index_safe_events(
         let mut tx = state.pool.begin().await
             .map_err(|e| format!("failed to begin transaction: {e}"))?;
 
+        // Fetch block timestamps per unique block number to avoid redundant RPC calls
+        let mut block_timestamps = HashMap::new();
+        for log in &logs {
+            let bn = parse_hex_u64(&log.block_number).unwrap_or(0);
+            if !block_timestamps.contains_key(&bn) {
+                block_timestamps.insert(bn, indexer.fetch_block_timestamp(bn).await);
+            }
+        }
+
         let mut processed = 0usize;
         for log in &logs {
+            let bn = parse_hex_u64(&log.block_number).unwrap_or(0);
+            let ts = block_timestamps.get(&bn).copied().unwrap_or_else(chrono::Utc::now);
             indexer
-                .process_log(log, &mut *tx)
+                .process_log(log, ts, &mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
             processed += 1;
@@ -175,6 +188,7 @@ pub async fn index_erc20_events(
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             config: BlockRangeConfig {
+                block_process_limit: 10_000,
                 confirmations: state.config.eth_reorg_blocks,
                 ..Default::default()
             },

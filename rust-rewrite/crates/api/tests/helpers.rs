@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
@@ -7,6 +5,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tower::ServiceExt; // for `oneshot`
 
+use common::events::EventPublisher;
 use common::AppConfig;
 
 /// Build a real PgPool pointing at the Docker-Compose test database.
@@ -76,13 +75,9 @@ pub async fn test_app(pool: PgPool) -> Router {
         db_statement_timeout_ms: 60000,
         debug: false,
         tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
+        chain_id: "1".to_string(),
     };
-    let decoder = common::tx_decoder::create_default_decoder();
-    let state = api::state::AppState {
-        db: Arc::new(pool),
-        config: Arc::new(config),
-        decoder: Arc::new(decoder),
-    };
+    let state = api::state::AppState::new(pool, config, EventPublisher::disabled());
     api::routes::router().with_state(state)
 }
 

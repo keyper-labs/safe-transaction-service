@@ -33,18 +33,19 @@ impl<'a> DelegateRepo<'a> {
     /// Inserts a new delegate record.
     ///
     /// Uses INSERT ... ON CONFLICT DO NOTHING for idempotency.
+    /// Returns `true` if a new row was created, `false` if it already existed.
     pub async fn insert(
         &self,
         safe_contract_id: Option<&[u8]>,
         delegate: &[u8],
         delegator: &[u8],
         label: &str,
-    ) -> Result<(), AppError> {
-        sqlx::query(
+    ) -> Result<bool, AppError> {
+        let result = sqlx::query(
             r#"
             INSERT INTO history_safecontractdelegate
-                (safe_contract_id, delegate, delegator, label, read, write, created, modified)
-            VALUES ($1, $2, $3, $4, TRUE, TRUE, NOW(), NOW())
+                (safe_contract_id, delegate, delegator, label, read, write)
+            VALUES ($1, $2, $3, $4, TRUE, TRUE)
             ON CONFLICT DO NOTHING
             "#,
         )
@@ -55,7 +56,7 @@ impl<'a> DelegateRepo<'a> {
         .execute(self.pool)
         .await?;
 
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 
     /// Deletes delegate records matching the given delegate, delegator, and optional Safe.

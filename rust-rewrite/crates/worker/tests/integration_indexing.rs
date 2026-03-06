@@ -56,6 +56,7 @@ fn test_config(l2: bool) -> AppConfig {
         db_statement_timeout_ms: 60000,
         debug: true,
         tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
+        chain_id: "1".to_string(),
     }
 }
 

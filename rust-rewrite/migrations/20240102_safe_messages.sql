@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS history_safemessageconfirmation (
     id              BIGSERIAL   PRIMARY KEY,
     message_hash    BYTEA       NOT NULL REFERENCES history_safemessage(message_hash) ON DELETE CASCADE,
     owner           BYTEA       NOT NULL,     -- 20 bytes
-    signature       TEXT        NOT NULL,
+    signature       BYTEA       NOT NULL,
     signature_type  SMALLINT    NOT NULL DEFAULT 0,
     created         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     modified        TIMESTAMPTZ NOT NULL DEFAULT NOW(),

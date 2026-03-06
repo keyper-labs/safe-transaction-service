@@ -20,6 +20,8 @@ pub struct AppConfig {
     pub db_statement_timeout_ms: i64,
     pub debug: bool,
     pub tokens_logo_base_uri: String,
+    /// Chain ID for event publishing (e.g. "1" for mainnet).
+    pub chain_id: String,
 }
 
 fn parse_bool(val: &str) -> bool {
@@ -76,6 +78,9 @@ impl AppConfig {
         let tokens_logo_base_uri = env::var("TOKENS_LOGO_BASE_URI")
             .unwrap_or_else(|_| "https://tokens-logo.localhost/".to_string());
 
+        let chain_id = env::var("CHAIN_ID")
+            .unwrap_or_else(|_| "1".to_string());
+
         Ok(Self {
             database_url,
             ethereum_node_url,
@@ -91,6 +96,7 @@ impl AppConfig {
             db_statement_timeout_ms,
             debug,
             tokens_logo_base_uri,
+            chain_id,
         })
     }
 }

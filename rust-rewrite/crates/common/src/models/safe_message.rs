@@ -19,7 +19,7 @@ pub struct SafeMessageConfirmation {
     pub id: i64,
     pub message_hash: Vec<u8>,       // 32 bytes FK
     pub owner: Vec<u8>,              // 20 bytes
-    pub signature: String,
+    pub signature: Vec<u8>,
     pub signature_type: i16,
     pub created: DateTime<Utc>,
     pub modified: DateTime<Utc>,
@@ -56,7 +56,7 @@ mod tests {
             id: 1,
             message_hash: vec![0u8; 32],
             owner: vec![3u8; 20],
-            signature: "0xdeadbeef".to_string(),
+            signature: vec![0xde, 0xad, 0xbe, 0xef],
             signature_type: 2,
             created: now,
             modified: now,

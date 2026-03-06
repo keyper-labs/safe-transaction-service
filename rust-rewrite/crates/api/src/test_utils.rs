@@ -1,5 +1,6 @@
 use sqlx::postgres::PgPoolOptions;
 
+use common::events::EventPublisher;
 use common::AppConfig;
 
 use crate::state::AppState;
@@ -24,6 +25,7 @@ pub fn test_state() -> AppState {
         db_statement_timeout_ms: 60000,
         debug: false,
         tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
+        chain_id: "1".to_string(),
     };
 
     // Lazy pool: will not connect until first query
@@ -33,5 +35,5 @@ pub fn test_state() -> AppState {
         .connect_lazy(&config.database_url)
         .unwrap();
 
-    AppState::new(pool, config)
+    AppState::new(pool, config, EventPublisher::disabled())
 }
