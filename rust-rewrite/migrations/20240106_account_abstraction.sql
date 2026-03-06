@@ -3,7 +3,7 @@
 
 CREATE TABLE IF NOT EXISTS account_abstraction_useroperation (
     hash                        BYTEA       PRIMARY KEY,  -- Keccak256, 32 bytes
-    ethereum_tx_id              BIGINT      REFERENCES history_ethereumtx(id) ON DELETE CASCADE,
+    ethereum_tx_id              BYTEA       REFERENCES history_ethereumtx(tx_hash) ON DELETE CASCADE,
     sender                      BYTEA       NOT NULL,     -- 20 bytes, indexed
     nonce                       NUMERIC(80,0) NOT NULL,
     init_code                   BYTEA,

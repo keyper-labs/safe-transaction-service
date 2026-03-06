@@ -12,8 +12,10 @@ pub struct Token {
     pub decimals: Option<i32>,  // NULL for ERC721 tokens
     pub logo: String,           // file path (e.g. "tokens/logos/0xabc...png")
     pub logo_uri: Option<String>,
+    pub events_bugged: bool,        // tokens with buggy Transfer events (e.g. WETH minting)
     pub trusted: bool,
     pub spam: bool,
+    pub copy_price: Option<Vec<u8>>, // 20 bytes, address to copy price from
 }
 
 impl Token {
@@ -101,8 +103,10 @@ mod tests {
             decimals,
             logo: String::new(),
             logo_uri: None,
+            events_bugged: false,
             trusted: false,
             spam: false,
+            copy_price: None,
         }
     }
 
@@ -115,8 +119,10 @@ mod tests {
             decimals: Some(18),
             logo: String::new(),
             logo_uri: Some("https://example.com/weth.png".to_string()),
+            events_bugged: false,
             trusted: true,
             spam: false,
+            copy_price: None,
         };
         assert_eq!(token.address.len(), 20);
         assert_eq!(token.name, "Wrapped Ether");

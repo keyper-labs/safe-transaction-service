@@ -5,7 +5,7 @@ use sqlx::types::BigDecimal;
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct UserOperation {
     pub hash: Vec<u8>,                          // BYTEA 32 bytes, PK
-    pub ethereum_tx_id: Option<i64>,            // FK → history_ethereumtx(id)
+    pub ethereum_tx_id: Option<Vec<u8>>,        // FK → history_ethereumtx(tx_hash), BYTEA 32 bytes
     pub sender: Vec<u8>,                        // BYTEA 20 bytes
     pub nonce: BigDecimal,                      // NUMERIC(80,0)
     pub init_code: Option<Vec<u8>>,
@@ -96,7 +96,7 @@ mod tests {
     fn test_user_operation_construct() {
         let op = UserOperation {
             hash: vec![0xAB; 32],
-            ethereum_tx_id: Some(42),
+            ethereum_tx_id: Some(vec![0xAA; 32]),
             sender: vec![0x01; 20],
             nonce: BigDecimal::from_u64(1).unwrap(),
             init_code: None,

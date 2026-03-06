@@ -74,10 +74,9 @@ pub struct UserOperationResponse {
 
 fn user_op_to_response(
     op: &common::models::account_abstraction::UserOperation,
-    tx_hash: Option<&[u8]>,
 ) -> UserOperationResponse {
     UserOperationResponse {
-        ethereum_tx_hash: tx_hash.map(to_hex),
+        ethereum_tx_hash: op.ethereum_tx_id.as_deref().map(to_hex),
         sender: to_checksum_hex(&op.sender),
         user_operation_hash: to_hex(&op.hash),
         nonce: bd_to_string(&op.nonce),
@@ -235,7 +234,7 @@ pub async fn get_safe_operation(
         .ok()
         .flatten();
 
-    let user_op_response = user_op.as_ref().map(|op| user_op_to_response(op, None));
+    let user_op_response = user_op.as_ref().map(|op| user_op_to_response(op));
 
     let resp = SafeOperationWithUserOperationResponse {
         safe_operation: safe_op_to_response(&safe_op, &confirmations),
@@ -296,7 +295,7 @@ pub async fn list_safe_operations(
             .await
             .ok()
             .flatten();
-        let user_op_response = user_op.as_ref().map(|op| user_op_to_response(op, None));
+        let user_op_response = user_op.as_ref().map(|op| user_op_to_response(op));
 
         results.push(SafeOperationWithUserOperationResponse {
             safe_operation: safe_op_to_response(so, &confirmations),
@@ -402,7 +401,7 @@ pub async fn get_user_operation(
     };
 
     let resp = UserOperationWithSafeOperationResponse {
-        user_operation: user_op_to_response(&user_op, None),
+        user_operation: user_op_to_response(&user_op),
         safe_operation: safe_op_response,
     };
 
@@ -465,7 +464,7 @@ pub async fn list_user_operations(
         };
 
         results.push(UserOperationWithSafeOperationResponse {
-            user_operation: user_op_to_response(uo, None),
+            user_operation: user_op_to_response(uo),
             safe_operation: safe_op_response,
         });
     }
