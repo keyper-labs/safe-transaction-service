@@ -27,43 +27,60 @@ impl<'a> ContractRepo<'a> {
         Ok(contract)
     }
 
-    /// Returns a paginated list of contracts, optionally filtered.
+    /// Returns a paginated list of contracts, optionally filtered and ordered.
+    /// `ordering` supports: `address`, `name`, `-address`, `-name`. Default: `address`.
     pub async fn list(
         &self,
         limit: i64,
         offset: i64,
         trusted_for_delegate_call: Option<bool>,
+        ordering: Option<&str>,
     ) -> Result<Vec<Contract>, AppError> {
+        let order_clause = match ordering {
+            Some(o) => {
+                let desc = o.starts_with('-');
+                let col = match o.trim_start_matches('-') {
+                    "name" => "name",
+                    _ => "address",
+                };
+                let dir = if desc { "DESC" } else { "ASC" };
+                format!("ORDER BY {col} {dir}")
+            }
+            None => "ORDER BY address ASC".to_string(),
+        };
+
         let contracts = if let Some(trusted) = trusted_for_delegate_call {
-            sqlx::query_as::<_, Contract>(
+            let sql = format!(
                 r#"
                 SELECT address, name, display_name, logo,
                        contract_abi_id, trusted_for_delegate_call
                 FROM contracts_contract
                 WHERE trusted_for_delegate_call = $3
-                ORDER BY address
+                {order_clause}
                 LIMIT $1 OFFSET $2
-                "#,
-            )
-            .bind(limit)
-            .bind(offset)
-            .bind(trusted)
-            .fetch_all(self.pool)
-            .await?
+                "#
+            );
+            sqlx::query_as::<_, Contract>(&sql)
+                .bind(limit)
+                .bind(offset)
+                .bind(trusted)
+                .fetch_all(self.pool)
+                .await?
         } else {
-            sqlx::query_as::<_, Contract>(
+            let sql = format!(
                 r#"
                 SELECT address, name, display_name, logo,
                        contract_abi_id, trusted_for_delegate_call
                 FROM contracts_contract
-                ORDER BY address
+                {order_clause}
                 LIMIT $1 OFFSET $2
-                "#,
-            )
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(self.pool)
-            .await?
+                "#
+            );
+            sqlx::query_as::<_, Contract>(&sql)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(self.pool)
+                .await?
         };
 
         Ok(contracts)

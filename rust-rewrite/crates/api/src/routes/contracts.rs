@@ -64,6 +64,8 @@ fn contract_to_response(
 #[serde(rename_all = "camelCase")]
 pub struct ContractListParams {
     pub trusted_for_delegate_call: Option<bool>,
+    /// Ordering field. Supports `address`, `name`, `-address`, `-name`. Default: `address`.
+    pub ordering: Option<String>,
 }
 
 // ─── Handlers ────────────────────────────────────────────────────────────────
@@ -81,7 +83,7 @@ pub async fn list_contracts(
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
 
-    let contracts = match repo.list(pagination.limit, pagination.offset, params.trusted_for_delegate_call).await {
+    let contracts = match repo.list(pagination.limit, pagination.offset, params.trusted_for_delegate_call, params.ordering.as_deref()).await {
         Ok(c) => c,
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };

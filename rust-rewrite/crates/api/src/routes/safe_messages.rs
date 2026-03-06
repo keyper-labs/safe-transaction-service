@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -88,7 +88,7 @@ fn build_message_response(
             created: c.created.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             modified: c.modified.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             owner: to_checksum_hex(&c.owner),
-            signature: c.signature.clone(),
+            signature: bytes_to_hex(&c.signature),
             signature_type: sig_type_name(c.signature_type).to_string(),
         })
         .collect();
@@ -105,9 +105,7 @@ fn build_message_response(
         });
         let mut combined = Vec::new();
         for c in &sorted_confs {
-            if let Some(sig_bytes) = hex_decode(&c.signature) {
-                combined.extend_from_slice(&sig_bytes);
-            }
+            combined.extend_from_slice(&c.signature);
         }
         if combined.is_empty() {
             None
@@ -153,6 +151,14 @@ pub struct AddSignatureBody {
     pub signature: String,
 }
 
+// ── Query params ─────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct MessageListParams {
+    /// Ordering field. Supports `created`, `modified`, `-created` (default), `-modified`.
+    pub ordering: Option<String>,
+}
+
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
 /// GET /api/v1/safes/{address}/messages/
@@ -160,6 +166,7 @@ pub async fn list_messages(
     State(state): State<AppState>,
     Path(address): Path<String>,
     lo: LimitOffset,
+    Query(params): Query<MessageListParams>,
 ) -> impl IntoResponse {
     let addr_bytes = match parse_address(&address) {
         Ok(b) => b,
@@ -180,7 +187,7 @@ pub async fn list_messages(
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
 
-    let messages = match repo.find_by_safe(&addr_bytes, lo.limit, lo.offset).await {
+    let messages = match repo.find_by_safe(&addr_bytes, lo.limit, lo.offset, params.ordering.as_deref()).await {
         Ok(m) => m,
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
@@ -317,7 +324,7 @@ pub async fn create_message(
         .add_confirmation(
             &msg.message_hash,
             &proposed_by,
-            &body.signature,
+            &sig_bytes,
             signature_type,
         )
         .await
@@ -425,7 +432,7 @@ pub async fn add_signature(
 
     // Add confirmation
     match repo
-        .add_confirmation(&hash_bytes, &owner, &body.signature, signature_type)
+        .add_confirmation(&hash_bytes, &owner, &sig_bytes, signature_type)
         .await
     {
         Ok(_) => StatusCode::CREATED.into_response(),

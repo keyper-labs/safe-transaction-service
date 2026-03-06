@@ -11,13 +11,13 @@
 
 | Phase | Name | Status | Tests |
 |-------|------|--------|-------|
-| **0** | Foundation & Shared Infrastructure | ✅ Complete | 14 pass (2 service tests pass with docker-compose) |
-| **1** | Safe Protocol Library | ✅ Complete | 141 pass |
-| **2** | Database Layer | ✅ Complete | 33 unit + 10 integration pass (45 total) |
-| **3** | Blockchain Indexing Engine | ✅ Complete | 90 unit + 37 integration |
-| **4** | REST API — Core Endpoints | ✅ Complete | 54 unit + 68 API integration = 122 pass |
-| **5** | Background Worker System | ✅ Complete | 23 worker unit tests |
-| **6** | Secondary Apps | 🟡 Partial | See 6.x breakdown below |
+| **0** | Foundation & Shared Infrastructure | ✅ Complete | Config, DB, Redis, logging |
+| **1** | Safe Protocol Library | ✅ Complete | 68 pass |
+| **2** | Database Layer | ✅ Complete | 106 unit + 37 integration (common crate) |
+| **3** | Blockchain Indexing Engine | ✅ Complete | 141 unit + 7 integration (indexer crate) |
+| **4** | REST API — Core Endpoints | ✅ Complete | 59 unit + 176 integration ignored (api crate) |
+| **5** | Background Worker System | ✅ Complete | 25 unit + 39 integration ignored (worker crate) |
+| **6** | Secondary Apps | ✅ Complete | See 6.x breakdown (6.1 + logos deferred) |
 | **7** | Event Bus & Real-Time Publishing | ✅ Complete | Integrated into TxProcessorService |
 | **8** | Production Hardening | ⬜ Not started | — |
 
@@ -27,10 +27,10 @@
 |-----|------|--------|-------|
 | **6.1** | Account Abstraction (ERC-4337) | 🔵 Deferred | Planned for a later milestone |
 | **6.2** | Contract ABI Decoding | ✅ Complete | TxDecoder, data-decoder, contracts list/detail endpoints |
-| **6.3** | Token Registry & Metadata | 🟡 Partial | Model + repo + endpoints done; logo upload/S3 **deferred** |
+| **6.3** | Token Registry & Metadata | ✅ Complete | Model + repo + endpoints + search/filter/ordering; logo upload/S3 **deferred** |
 | **6.4** | Safe Messages (EIP-712) | ✅ Complete | Models, repo, 3 endpoints |
 
-**Current total**: ~385 unit tests (offline) + ~254 integration/ignored tests (with docker-compose), 0 failing
+**Current total**: 412 unit tests (offline) + 260 integration/ignored tests (with docker-compose), 1 pre-existing flaky config test
 
 ### Open API Parity Bugs (7 remaining)
 
@@ -48,7 +48,7 @@
 
 ## Integration Test Requirements
 
-All **unit tests** (~116) run offline with no external services: `cargo test --workspace`
+All **unit tests** (~406) run offline with no external services: `cargo test --workspace`
 
 The **ignored tests** and the Phase 2/3/4 integration test suites require live services:
 
@@ -143,7 +143,7 @@ All 10 tests are in `crates/common/tests/db_integration.rs`. They use `#[sqlx::t
 | **3** | Blockchain Indexing Engine | ✅ Complete | Phase 1 + 2 |
 | **4** | REST API — Core Endpoints | ✅ Complete | Phase 2 + 3 |
 | **5** | Background Worker System | ✅ Complete | Phase 3 + 4 |
-| **6** | Secondary Apps | 🟡 Partial | Phase 4 |
+| **6** | Secondary Apps | ✅ Complete | Phase 4 |
 | **7** | Event Bus & Real-Time Publishing | ✅ Complete | Phase 4 |
 | **8** | Production Hardening & Shadow Comparison | ⬜ Next | Phase 3–7 |
 
@@ -1477,25 +1477,27 @@ async fn worker_indexes_10_blocks_correctly() {
 - [ ] Etherscan ABI auto-fetching via `foundry-block-explorers`
 - [ ] Third-party hardcoded ABIs (Aave, Compound, MakerDAO, etc.) — available via DB at runtime
 
-### 6.3 Token Registry & Metadata — 🟡 PARTIAL
+### 6.3 Token Registry & Metadata — ✅ COMPLETE
 
 **What's done**:
 - [x] `Token` model + `TokenRepo` (CRUD, list with pagination)
 - [x] `EthCallClient` — fetch name/symbol/decimals/balanceOf via RPC
-- [x] `GET /api/v1/tokens/`, `GET /api/v1/tokens/{address}/`
+- [x] `GET /api/v1/tokens/` with `search`, `ordering`, `name`/`address`/`symbol`/`decimals` filter params
+- [x] `GET /api/v1/tokens/{address}/`
 - [x] `GET /api/v1/safes/{address}/balances/` endpoint
 
-**Remaining** (🔵 logo upload deferred):
-- [ ] ~~Logo fetching, resize to 256×256 PNG, upload to S3~~ — deferred
-- [ ] ~~Token logo endpoint~~ — deferred
+**Deferred** (🔵):
+- [ ] Logo fetching, resize to 256×256 PNG, upload to S3
+- [ ] Token logo endpoint
+- [ ] `GET /api/v1/tokens/lists/` (token list sources)
 
 ### 6.4 Safe Messages (EIP-712 Off-Chain Signing) — ✅ COMPLETE
 
 **What's done**:
 - [x] `SafeMessage` and `SafeMessageConfirmation` models + migrations
-- [x] `SafeMessageRepo` — CRUD operations
+- [x] `SafeMessageRepo` — CRUD operations with `ordering` param (`-created` default, `created`, `modified`, `-modified`)
 - [x] Message hash computation (EIP-191 and EIP-712)
-- [x] `GET/POST /api/v1/safes/{address}/messages/`
+- [x] `GET/POST /api/v1/safes/{address}/messages/` with `ordering` query param
 - [x] `GET /api/v1/messages/{hash}/`
 - [x] `POST /api/v1/messages/{hash}/signatures/`
 

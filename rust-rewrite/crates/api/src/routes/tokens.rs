@@ -1,10 +1,10 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     address::{parse_address, to_checksum_hex},
@@ -12,7 +12,7 @@ use crate::{
     pagination::{LimitOffset, Page},
     state::AppState,
 };
-use common::repositories::token::TokenRepo;
+use common::repositories::token::{TokenFilter, TokenRepo};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,19 +39,50 @@ fn token_to_response(t: &common::models::token::Token) -> TokenResponse {
     }
 }
 
-/// GET /api/v1/tokens/ — paginated token list
+/// Query parameters for GET /api/v1/tokens/
+#[derive(Debug, Deserialize, Default)]
+pub struct TokenListParams {
+    pub name: Option<String>,
+    pub address: Option<String>,
+    pub symbol: Option<String>,
+    pub decimals: Option<i32>,
+    pub decimals__lt: Option<i32>,
+    pub decimals__gt: Option<i32>,
+    pub search: Option<String>,
+    pub ordering: Option<String>,
+}
+
+impl TokenListParams {
+    fn to_filter(&self) -> TokenFilter {
+        let address = self.address.as_deref().and_then(|a| parse_address(a).ok().map(|b| b.to_vec()));
+        TokenFilter {
+            name: self.name.clone(),
+            address,
+            symbol: self.symbol.clone(),
+            decimals: self.decimals,
+            decimals_lt: self.decimals__lt,
+            decimals_gt: self.decimals__gt,
+            search: self.search.clone(),
+            ordering: self.ordering.clone(),
+        }
+    }
+}
+
+/// GET /api/v1/tokens/ — paginated token list with filtering/search/ordering
 pub async fn list_tokens(
     State(state): State<AppState>,
     pagination: LimitOffset,
+    Query(params): Query<TokenListParams>,
 ) -> impl IntoResponse {
     let repo = TokenRepo { pool: &state.db };
+    let filter = params.to_filter();
 
-    let count = match repo.count().await {
+    let count = match repo.count_filtered(&filter).await {
         Ok(c) => c,
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
 
-    let tokens = match repo.list(pagination.limit, pagination.offset).await {
+    let tokens = match repo.list_filtered(pagination.limit, pagination.offset, &filter).await {
         Ok(t) => t,
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
@@ -130,5 +161,26 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"type\":\"ERC721\""));
         assert!(json.contains("\"decimals\":null"));
+    }
+
+    #[test]
+    fn token_list_params_to_filter_defaults() {
+        let params = TokenListParams::default();
+        let filter = params.to_filter();
+        assert!(filter.name.is_none());
+        assert!(filter.search.is_none());
+        assert!(filter.ordering.is_none());
+    }
+
+    #[test]
+    fn token_list_params_to_filter_with_search() {
+        let params = TokenListParams {
+            search: Some("USDC".to_string()),
+            ordering: Some("-name".to_string()),
+            ..Default::default()
+        };
+        let filter = params.to_filter();
+        assert_eq!(filter.search.as_deref(), Some("USDC"));
+        assert_eq!(filter.ordering.as_deref(), Some("-name"));
     }
 }

@@ -7,27 +7,43 @@ pub struct SafeMessageRepo<'a> {
 }
 
 impl<'a> SafeMessageRepo<'a> {
-    /// Returns paginated SafeMessages for a given Safe address, ordered by created DESC.
+    /// Returns paginated SafeMessages for a given Safe address.
+    /// `ordering` supports: `created`, `modified`, `-created` (default), `-modified`.
     pub async fn find_by_safe(
         &self,
         safe: &[u8],
         limit: i64,
         offset: i64,
+        ordering: Option<&str>,
     ) -> Result<Vec<SafeMessage>, AppError> {
-        let rows = sqlx::query_as::<_, SafeMessage>(
+        let order_clause = match ordering {
+            Some(o) => {
+                let desc = o.starts_with('-');
+                let col = o.trim_start_matches('-');
+                let col = match col {
+                    "created" | "modified" => col,
+                    _ => "created",
+                };
+                let dir = if desc { "DESC" } else { "ASC" };
+                format!("ORDER BY {col} {dir}")
+            }
+            None => "ORDER BY created DESC".to_string(),
+        };
+        let sql = format!(
             r#"
             SELECT *
             FROM history_safemessage
             WHERE safe = $1
-            ORDER BY created DESC
+            {order_clause}
             LIMIT $2 OFFSET $3
-            "#,
-        )
-        .bind(safe)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(self.pool)
-        .await?;
+            "#
+        );
+        let rows = sqlx::query_as::<_, SafeMessage>(&sql)
+            .bind(safe)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(self.pool)
+            .await?;
 
         Ok(rows)
     }
@@ -87,7 +103,7 @@ impl<'a> SafeMessageRepo<'a> {
         &self,
         message_hash: &[u8],
         owner: &[u8],
-        signature: &str,
+        signature: &[u8],
         signature_type: i16,
     ) -> Result<SafeMessageConfirmation, AppError> {
         let row = sqlx::query_as::<_, SafeMessageConfirmation>(
