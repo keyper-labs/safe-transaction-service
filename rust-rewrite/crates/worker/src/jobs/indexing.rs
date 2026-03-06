@@ -255,6 +255,7 @@ pub async fn index_new_proxies(
             pool: state.pool.clone(),
             addresses: factory_addresses,
             config: BlockRangeConfig {
+                block_process_limit: 10_000,
                 confirmations: state.config.eth_reorg_blocks,
                 ..Default::default()
             },

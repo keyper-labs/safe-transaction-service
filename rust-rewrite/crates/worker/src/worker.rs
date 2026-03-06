@@ -49,13 +49,13 @@ pub fn build_monitor(state: WorkerState) -> anyhow::Result<Monitor> {
 
         let worker = WorkerBuilder::new("index-erc20-events")
             .data(state.clone())
-            .backend(CronStream::<IndexErc20EventsJob, _>::new(every_15s))
+            .backend(CronStream::<IndexErc20EventsJob, _>::new(every_15s.clone()))
             .build_fn(index_erc20_events);
         monitor = monitor.register(worker);
 
         let worker = WorkerBuilder::new("index-new-proxies")
             .data(state.clone())
-            .backend(CronStream::<IndexNewProxiesJob, _>::new(every_60s.clone()))
+            .backend(CronStream::<IndexNewProxiesJob, _>::new(every_15s.clone()))
             .build_fn(index_new_proxies);
         monitor = monitor.register(worker);
 
