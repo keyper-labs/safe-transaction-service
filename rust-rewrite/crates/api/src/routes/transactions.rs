@@ -378,7 +378,7 @@ pub async fn all_transactions(
                     .await
                     .unwrap_or_default();
                 let conf_required = load_confirmations_required(&state.db, &mtx.safe, &mtx.nonce).await;
-                let inner = build_multisig_response(&mtx, confs, exec_info.as_ref(), conf_required);
+                let inner = build_multisig_response(&mtx, confs, exec_info.as_ref(), conf_required, Some(&state.decoder));
                 results.push(AllTxItem::Multisig(MultisigTxWithTransfersResponse {
                     inner,
                     transfers: item_transfers.clone(),
@@ -402,6 +402,11 @@ pub async fn all_transactions(
                         d.iter().map(|b| format!("{b:02x}")).collect::<String>()
                     )
                 });
+                let mod_data_decoded = mtx.data.as_ref().and_then(|d| {
+                    if d.is_empty() { return None; }
+                    state.decoder.get_data_decoded(d, Some(&mtx.to))
+                        .and_then(|dd| serde_json::to_value(dd).ok())
+                });
                 results.push(AllTxItem::Module(ModuleTxWithTransfersResponse {
                     created: mtx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                     execution_date: mtx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
@@ -414,7 +419,7 @@ pub async fn all_transactions(
                     value: mtx.value.to_plain_string(),
                     data: data_hex,
                     operation: mtx.operation,
-                    data_decoded: None,
+                    data_decoded: mod_data_decoded,
                     module_transaction_id: format!("i{tx_hash_hex}"),
                     transfers: item_transfers.clone(),
                     tx_type: "MODULE_TRANSACTION".to_string(),

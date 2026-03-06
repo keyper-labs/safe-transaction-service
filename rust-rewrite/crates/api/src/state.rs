@@ -2,19 +2,23 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 
+use common::tx_decoder::TxDecoder;
 use common::AppConfig;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<PgPool>,
     pub config: Arc<AppConfig>,
+    pub decoder: Arc<TxDecoder>,
 }
 
 impl AppState {
     pub fn new(db: PgPool, config: AppConfig) -> Self {
+        let decoder = common::tx_decoder::create_default_decoder();
         Self {
             db: Arc::new(db),
             config: Arc::new(config),
+            decoder: Arc::new(decoder),
         }
     }
 }

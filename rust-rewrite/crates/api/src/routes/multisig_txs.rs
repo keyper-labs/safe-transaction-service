@@ -229,6 +229,7 @@ pub fn build_multisig_response(
     confirmations: Vec<common::models::multisig_confirmation::MultisigConfirmation>,
     exec_info: Option<&MultisigExecInfo>,
     confirmations_required: Option<i64>,
+    decoder: Option<&common::tx_decoder::TxDecoder>,
 ) -> MultisigTxResponse {
     let nonce: u64 = tx.nonce.to_string().parse().unwrap_or(0);
     let confs: Vec<ConfirmationResponse> = confirmations
@@ -290,7 +291,14 @@ pub fn build_multisig_response(
         } else {
             serde_json::to_string(&tx.origin).unwrap_or_else(|_| "{}".to_string())
         },
-        data_decoded: None,
+        data_decoded: decoder.and_then(|dec| {
+            tx.data.as_ref().and_then(|d| {
+                if d.is_empty() { return None; }
+                let addr = tx.to.as_deref();
+                dec.get_data_decoded(d, addr)
+                    .and_then(|dd| serde_json::to_value(dd).ok())
+            })
+        }),
         confirmations_required: confirmations_required.map(|c| c as u64),
         trusted: tx.trusted,
         signatures: bytes_to_hex_opt(&tx.signatures),
@@ -346,12 +354,8 @@ pub async fn list_multisig_txs(
         } else {
             None
         };
-        let conf_required = if tx.ethereum_tx_id.is_some() {
-            load_confirmations_required(&state.db, &tx.safe, &tx.nonce).await
-        } else {
-            None
-        };
-        results.push(build_multisig_response(tx, confs, exec_info.as_ref(), conf_required));
+        let conf_required = load_confirmations_required(&state.db, &tx.safe, &tx.nonce).await;
+        results.push(build_multisig_response(tx, confs, exec_info.as_ref(), conf_required, Some(&state.decoder)));
     }
 
     let base_url = format!("/api/v1/safes/{}/multisig-transactions/", address);
@@ -392,12 +396,8 @@ pub async fn get_multisig_tx(
     } else {
         None
     };
-    let conf_required = if tx.ethereum_tx_id.is_some() {
-        load_confirmations_required(&state.db, &tx.safe, &tx.nonce).await
-    } else {
-        None
-    };
-    let response = build_multisig_response(&tx, confs, exec_info.as_ref(), conf_required);
+    let conf_required = load_confirmations_required(&state.db, &tx.safe, &tx.nonce).await;
+    let response = build_multisig_response(&tx, confs, exec_info.as_ref(), conf_required, Some(&state.decoder));
     (StatusCode::OK, Json(response)).into_response()
 }
 
@@ -863,7 +863,7 @@ mod tests {
             modified: now,
         };
 
-        let resp = build_multisig_response(&tx, vec![], None, None);
+        let resp = build_multisig_response(&tx, vec![], None, None, None);
         assert_eq!(
             resp.value, "1000000000000000000",
             "value must be plain decimal, not scientific notation"
@@ -901,7 +901,7 @@ mod tests {
             modified: now,
         };
 
-        let resp = build_multisig_response(&tx, vec![], None, None);
+        let resp = build_multisig_response(&tx, vec![], None, None, None);
         assert_eq!(resp.value, "0", "zero value must serialize as \"0\"");
     }
 
@@ -933,7 +933,7 @@ mod tests {
             modified: now,
         };
 
-        let resp = build_multisig_response(&tx, vec![], None, None);
+        let resp = build_multisig_response(&tx, vec![], None, None, None);
         // safe_tx_gas and base_gas overflow i64 here — they'll clamp to 0 (parse error)
         // In practice these fields are always small gas unit values, not Wei amounts
         assert_eq!(resp.gas_price, "3000000000000000000");

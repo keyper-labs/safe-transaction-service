@@ -76,9 +76,11 @@ pub async fn test_app(pool: PgPool) -> Router {
         db_statement_timeout_ms: 60000,
         debug: false,
     };
+    let decoder = common::tx_decoder::create_default_decoder();
     let state = api::state::AppState {
         db: Arc::new(pool),
         config: Arc::new(config),
+        decoder: Arc::new(decoder),
     };
     api::routes::router().with_state(state)
 }

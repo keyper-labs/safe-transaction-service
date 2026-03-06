@@ -75,11 +75,14 @@ pub struct SingletonResponse {
 }
 
 pub async fn singletons(State(state): State<AppState>) -> impl IntoResponse {
-    let result = sqlx::query_as::<_, common::models::safe_master_copy::SafeMasterCopy>(
-        "SELECT * FROM history_safemastercopy ORDER BY version",
-    )
-    .fetch_all(&*state.db)
-    .await;
+    let query = if state.config.eth_l2_network {
+        "SELECT * FROM history_safemastercopy WHERE l2 = true ORDER BY version"
+    } else {
+        "SELECT * FROM history_safemastercopy ORDER BY version"
+    };
+    let result = sqlx::query_as::<_, common::models::safe_master_copy::SafeMasterCopy>(query)
+        .fetch_all(&*state.db)
+        .await;
 
     match result {
         Ok(copies) => {

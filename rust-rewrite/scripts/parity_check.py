@@ -53,10 +53,13 @@ SKIP_FIELDS = {
     # Rust applies camelCase universally → "apiVersion". Same semantic field.
     "api_version",
     "apiVersion",
+    # Pagination URLs contain service-specific hostnames
+    "next",
+    "previous",
 }
 
 # Stable ID keys used to match list items across services (order may differ)
-STABLE_ID_KEYS = ["safeTxHash", "txHash", "messageHash", "tokenAddress", "address"]
+STABLE_ID_KEYS = ["safeTxHash", "txHash", "messageHash", "tokenAddress", "address", "owner"]
 
 # Known Safe candidates on Creator Testnet (EIP-55 checksummed)
 CANDIDATE_SAFES = [
@@ -83,6 +86,12 @@ def ok(msg): return f"{GREEN}✅  {msg}{RESET}"
 def warn(msg): return f"{YELLOW}⚠️   {msg}{RESET}"
 def err(msg): return f"{RED}❌  {msg}{RESET}"
 def dim(msg): return f"{DIM}{msg}{RESET}"
+
+
+def _short(val: Any) -> str:
+    """Shorten a value for display in diff paths."""
+    s = str(val)
+    return s[:12] + "..." if len(s) > 16 else s
 
 
 # ── Diff model ────────────────────────────────────────────────────────────────
@@ -197,14 +206,9 @@ class ParityChecker:
                         diffs.append(Diff(sub_path, "EXTRA_IN_RUST", None, rs[key]))
             return diffs
 
-        # Lists → compare schema of first element + note length diffs
+        # Lists → full comparison of all items
         if isinstance(py, list) and isinstance(rs, list):
-            if py and rs:
-                diffs += self.diff(py[0], rs[0], f"{path}[0]")
-            elif py and not rs:
-                diffs.append(Diff(path, "MISSING_IN_RUST", f"list({len(py)} items)", "[]"))
-            elif rs and not py:
-                diffs.append(Diff(path, "EXTRA_IN_RUST", "[]", f"list({len(rs)} items)"))
+            diffs += self._diff_list(py, rs, path)
             return diffs
 
         # Type mismatch
@@ -222,56 +226,97 @@ class ParityChecker:
             diffs.append(Diff(path, "VALUE_MISMATCH", py, rs))
         return diffs
 
-    def _find_matching_item(self, py_item: dict, rs_results: list) -> dict | None:
-        """Find the rs item that matches py_item by a stable ID key."""
+    def _find_stable_id_key(self, item: dict) -> str | None:
+        """Find which stable ID key is present in a dict item."""
         for key in STABLE_ID_KEYS:
-            if key in py_item:
-                target = py_item[key]
-                for rs_item in rs_results:
-                    if isinstance(rs_item, dict) and rs_item.get(key) == target:
-                        return rs_item
+            if key in item:
+                return key
         return None
 
+    def _diff_list(self, py: list, rs: list, path: str) -> list[Diff]:
+        """Compare two lists fully. Uses stable-ID matching for dicts, positional otherwise."""
+        diffs: list[Diff] = []
+
+        if not py and not rs:
+            return diffs
+        if py and not rs:
+            diffs.append(Diff(path, "MISSING_IN_RUST", f"list({len(py)} items)", "[]"))
+            return diffs
+        if not py and rs:
+            diffs.append(Diff(path, "EXTRA_IN_RUST", "[]", f"list({len(rs)} items)"))
+            return diffs
+
+        # Try stable-ID matching for lists of dicts
+        if isinstance(py[0], dict) and isinstance(rs[0], dict):
+            id_key = self._find_stable_id_key(py[0])
+            if id_key:
+                return diffs + self._diff_list_by_id(py, rs, path, id_key)
+
+        # No stable ID or non-dict items → flag length mismatch + positional comparison
+        if len(py) != len(rs):
+            diffs.append(Diff(f"{path}.length", "VALUE_MISMATCH", len(py), len(rs)))
+
+        for i in range(min(len(py), len(rs))):
+            diffs += self.diff(py[i], rs[i], f"{path}[{i}]")
+
+        return diffs
+
+    def _diff_list_by_id(self, py: list, rs: list, path: str, id_key: str) -> list[Diff]:
+        """Match list items by stable ID key and full-diff each matched pair."""
+        diffs: list[Diff] = []
+
+        # Build Rust lookup
+        rs_by_id: dict[Any, dict] = {}
+        for item in rs:
+            if isinstance(item, dict) and id_key in item:
+                rs_by_id[item[id_key]] = item
+
+        # Diff each Python item against its Rust match
+        py_ids: set[Any] = set()
+        for py_item in py:
+            if not isinstance(py_item, dict):
+                continue
+            py_id = py_item.get(id_key)
+            if py_id is None:
+                continue
+            py_ids.add(py_id)
+            item_path = f"{path}[{id_key}={_short(py_id)}]"
+            if py_id in rs_by_id:
+                diffs += self.diff(py_item, rs_by_id[py_id], item_path)
+            else:
+                diffs.append(Diff(item_path, "MISSING_IN_RUST", py_item, None))
+
+        # Flag extra items in Rust
+        for rs_item in rs:
+            if isinstance(rs_item, dict):
+                rs_id = rs_item.get(id_key)
+                if rs_id is not None and rs_id not in py_ids:
+                    diffs.append(Diff(
+                        f"{path}[{id_key}={_short(rs_id)}]",
+                        "EXTRA_IN_RUST", None, rs_item,
+                    ))
+
+        return diffs
+
     def diff_paginated(self, py: dict, rs: dict, path: str) -> list[Diff]:
-        """Compare paginated list responses.
+        """Compare paginated list responses fully.
 
-        Tries to match results[0] from Python to a corresponding item in the Rust
-        results by a stable ID key (safeTxHash, txHash, etc.). If a match is found,
-        does a full value diff against that item. Falls back to schema-only comparison
-        if no stable ID is found.
-
-        Empty results on one side are skipped — may just mean not indexed yet.
+        Compares count, then matches ALL results by stable ID and does
+        full value diff on each matched pair. Flags unmatched items on either side.
         """
+        diffs: list[Diff] = []
+
+        # Compare count
+        py_count = py.get("count")
+        rs_count = rs.get("count")
+        if py_count is not None and rs_count is not None and py_count != rs_count:
+            diffs.append(Diff(f"{path}.count", "VALUE_MISMATCH", py_count, rs_count))
+
         py_results = py.get("results", [])
         rs_results = rs.get("results", [])
-        if not py_results or not rs_results:
-            return []
-        py_first = py_results[0]
-        rs_match = self._find_matching_item(py_first, rs_results)
-        if rs_match:
-            return self.diff(py_first, rs_match, f"{path}.results[matched]")
-        # No stable ID found — fall back to schema-only comparison
-        return self.diff_schema(py_first, rs_results[0], f"{path}.results[0]")
 
-    def diff_schema(self, py: Any, rs: Any, path: str) -> list[Diff]:
-        """Compare only field presence + types (not values). Used for list items that
-        may be different objects on each service."""
-        diffs: list[Diff] = []
-        if not isinstance(py, dict) or not isinstance(rs, dict):
-            if type(py) != type(rs):
-                diffs.append(Diff(path, "TYPE_MISMATCH", py, rs))
-            return diffs
-        for key in py:
-            sub_path = f"{path}.{key}"
-            if key in SKIP_FIELDS:
-                continue
-            if key not in rs:
-                diffs.append(Diff(sub_path, "MISSING_IN_RUST", py[key], None))
-            else:
-                diffs += self.diff_schema(py[key], rs[key], sub_path)
-        for key in rs:
-            if key not in py and key not in SKIP_FIELDS:
-                diffs.append(Diff(f"{path}.{key}", "EXTRA_IN_RUST", None, rs[key]))
+        diffs += self._diff_list(py_results, rs_results, f"{path}.results")
+
         return diffs
 
     # ── Endpoint checks ───────────────────────────────────────────────────────
@@ -296,15 +341,20 @@ class ParityChecker:
     def check_singletons(self):
         label = "GET /api/v1/about/singletons/"
         py, rs = self.fetch_both("/api/v1/about/singletons/")
-        if not py or not rs:
-            diffs = [Diff(label, "MISSING_IN_RUST", py, rs)]
+        if py is None and rs is None:
+            diffs = [Diff(label, "MISSING_IN_RUST", "no response", "no response")]
             self.results[label] = diffs
             return diffs
-        # Both return lists of singletons; the sets may differ (different chains/config).
-        # Only compare the *schema* of a single item, not the actual addresses/values.
-        diffs = []
-        if py and rs:
-            diffs += self.diff_schema(py[0], rs[0], f"{label}[0]")
+        if py is None:
+            diffs = [Diff(label, "MISSING_IN_RUST", None, rs)]
+            self.results[label] = diffs
+            return diffs
+        if rs is None:
+            diffs = [Diff(label, "MISSING_IN_RUST", py, None)]
+            self.results[label] = diffs
+            return diffs
+        # Full list comparison — match by address
+        diffs = self._diff_list(py, rs, label)
         self.results[label] = diffs
         return diffs
 
