@@ -368,7 +368,7 @@ impl TxDecoder {
 
             results.push(MultisendDecoded {
                 operation: operation as u8,
-                to: format!("0x{}", hex::encode(to)),
+                to: checksum_addr(to),
                 value,
                 data: data_hex,
                 data_decoded,
@@ -398,6 +398,16 @@ pub struct MultisendDecoded {
     pub data_decoded: Option<DataDecoded>,
 }
 
+/// Convert 20-byte address to EIP-55 checksummed hex string.
+fn checksum_addr(bytes: &[u8]) -> String {
+    if bytes.len() == 20 {
+        let addr = alloy_primitives::Address::from_slice(bytes);
+        addr.to_checksum(None)
+    } else {
+        format!("0x{}", hex::encode(bytes))
+    }
+}
+
 /// Compute the 4-byte function selector from an alloy Function.
 fn compute_selector(func: &Function) -> Selector {
     let sig = func.signature();
@@ -421,7 +431,7 @@ fn dyn_sol_value_to_json(value: &DynSolValue) -> serde_json::Value {
             serde_json::Value::String(format!("0x{}", hex::encode(b.as_slice())))
         }
         DynSolValue::Address(a) => {
-            serde_json::Value::String(format!("{a}"))
+            serde_json::Value::String(a.to_checksum(None))
         }
         DynSolValue::Function(f) => {
             serde_json::Value::String(format!("0x{}", hex::encode(f.as_slice())))
