@@ -257,7 +257,7 @@ pub async fn index_erc20_events(
 
         let mut config = BlockRangeConfig {
             block_process_limit: state.config.eth_erc20_block_process_limit,
-            block_process_limit_max: state.config.eth_events_block_process_limit_max,
+            block_process_limit_max: state.config.eth_erc20_block_process_limit_max,
             confirmations: state.config.eth_reorg_blocks,
             blocks_to_reindex_again: state.config.eth_events_blocks_to_reindex_again,
             updated_blocks_behind: state.config.eth_events_updated_block_behind,

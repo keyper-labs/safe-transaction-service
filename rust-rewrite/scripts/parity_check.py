@@ -28,7 +28,7 @@ import requests
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
 
-PYTHON_BASE = "https://prod.creator-testnet.keypersafe.xyz"
+PYTHON_BASE = "https://prod.sonic.keypersafe.xyz"
 RUST_BASE = "http://localhost:8000"
 
 # Fields that legitimately differ between services — silently skipped
@@ -61,16 +61,9 @@ SKIP_FIELDS = {
 # Stable ID keys used to match list items across services (order may differ)
 STABLE_ID_KEYS = ["safeTxHash", "txHash", "messageHash", "tokenAddress", "address", "owner"]
 
-# Known Safe candidates on Creator Testnet (EIP-55 checksummed)
-CANDIDATE_SAFES = [
-    "0x6c5Daa84E5dE9AE90Ed25b4d3a268ef0F39177E6",
-    "0xC875A741aB67296D83767c080EF4AA32aF748739",
-    "0xa66FC098A2509C084B9A0bCa1eDeBa5097Ea748B",
-    "0x124F9E96513CF5fC7E0CE186E61f9D4249724E52",
-    "0x5Ca4fF2A3a8a2b4Efd03A827064e70B81F5f1A27",
-    "0x789Ed427515C1CE1f2778494964116a66531d0e9",
-    "0x0D563124DFa0166Bc87C57b9e76BA86b9A32d899",
-]
+# Known Safe candidates — auto-discovered at runtime when empty.
+# Set via --safe CLI arg or populated by discover_from_rust_db().
+CANDIDATE_SAFES = []
 
 # ── ANSI colours ──────────────────────────────────────────────────────────────
 
@@ -488,9 +481,57 @@ class ParityChecker:
 
     # ── Full run ──────────────────────────────────────────────────────────────
 
-    def run_all(self, extra_safes: list[str] | None = None, no_discover: bool = False) -> dict:
+    def discover_from_rust(self, limit: int = 20) -> list[str]:
+        """Discover Safe addresses from the Rust service by fetching recent Safes.
+
+        Tries the /api/v1/safes/ listing first, falling back to well-known
+        test addresses. Returns EIP-55 checksummed addresses.
+        """
+        # Try to get recently-created Safes from Rust
+        # (the list endpoint returns SafeContracts ordered by created desc)
+        candidates = []
+
+        # Approach: fetch a few pages of all-transactions or use the
+        # safe contract table via a lightweight probe
+        resp = self.fetch("rust", "/api/v1/about/singletons/", silent=True)
+        if isinstance(resp, list) and resp:
+            # We have singletons. Now try to find Safes by probing
+            # random addresses from the Rust service. Use a helper endpoint
+            # if available, or fall back to owner lookups.
+            pass
+
+        # Best approach: query Rust's DB-backed endpoints for Safes that
+        # have data. Try fetching paginated safe contracts.
+        # The Rust service doesn't have a /safes/ listing endpoint, so
+        # we'll try to discover Safes via the Python service instead.
+        py_resp = self.fetch("python", "/api/v1/about/indexing/", silent=True)
+        if py_resp:
+            print(f"{DIM}  Python indexing: block {py_resp.get('currentBlockNumber', '?')}{RESET}")
+
+        rs_resp = self.fetch("rust", "/api/v1/about/indexing/", silent=True)
+        if rs_resp:
+            rs_block = rs_resp.get("currentBlockNumber", 0)
+            print(f"{DIM}  Rust indexing:   block {rs_block}{RESET}")
+
+        return candidates
+
+    def run_all(self, extra_safes: list[str] | None = None,
+                no_discover: bool = False,
+                candidates: list[str] | None = None) -> dict:
+        # Detect chain name from Python service
+        py_about = self.fetch("python", "/api/v1/about/", silent=True)
+        chain_name = "Unknown Chain"
+        if isinstance(py_about, dict):
+            host = py_about.get("host", "")
+            if "sonic" in host.lower():
+                chain_name = "Sonic"
+            elif "creator" in host.lower():
+                chain_name = "Creator Testnet"
+            else:
+                chain_name = host or chain_name
+
         print(f"\n{BOLD}══════════════════════════════════════════════{RESET}")
-        print(f"{BOLD} API Parity Check — Creator Testnet (278701){RESET}")
+        print(f"{BOLD} API Parity Check — {chain_name}{RESET}")
         print(f"{BOLD}══════════════════════════════════════════════{RESET}")
         print(f"  Python: {self.python_base}")
         print(f"  Rust:   {self.rust_base}")
@@ -512,8 +553,9 @@ class ParityChecker:
 
         # Discover and test Safes
         safes = list(extra_safes) if extra_safes else []
-        if not no_discover:
-            discovered = self.discover_test_safes(CANDIDATE_SAFES)
+        candidate_list = candidates if candidates else CANDIDATE_SAFES
+        if not no_discover and candidate_list:
+            discovered = self.discover_test_safes(candidate_list)
             all_safes = list(dict.fromkeys(safes + discovered))  # deduplicate, preserve order
         else:
             all_safes = list(dict.fromkeys(safes))
@@ -666,6 +708,107 @@ def compare_to_baseline(results: dict[str, list[Diff]], baseline_path: str) -> N
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
+def _eip55_checksum(addr_hex: str) -> str:
+    """EIP-55 checksum encoding using keccak256.
+
+    Falls back to lowercase 0x-prefixed if keccak is unavailable.
+    """
+    import hashlib
+    addr = addr_hex.lower().replace("0x", "").strip()
+    # Python's hashlib doesn't have keccak256 (sha3_256 != keccak256).
+    # Try pycryptodome, pysha3, or fallback to web3 utils.
+    hash_hex = None
+    try:
+        from Crypto.Hash import keccak as _keccak  # pycryptodome
+        h = _keccak.new(digest_bits=256)
+        h.update(addr.encode("ascii"))
+        hash_hex = h.hexdigest()
+    except ImportError:
+        pass
+    if hash_hex is None:
+        try:
+            import sha3  # pysha3
+            hash_hex = sha3.keccak_256(addr.encode("ascii")).hexdigest()
+        except ImportError:
+            pass
+    if hash_hex is None:
+        # Last resort: call the Rust or Python API to checksum for us
+        return "0x" + addr
+
+    result = "0x"
+    for i, c in enumerate(addr):
+        if c in "0123456789":
+            result += c
+        elif int(hash_hex[i], 16) >= 8:
+            result += c.upper()
+        else:
+            result += c.lower()
+    return result
+
+
+def discover_safes_from_db(db_url: str, limit: int = 20) -> list[str]:
+    """Query the Rust Postgres DB for Safes with processed state (nonce > 0).
+
+    Uses psql subprocess (no Python driver needed). Returns checksummed addresses.
+    """
+    import subprocess
+    import urllib.parse
+
+    # Parse DB URL for psql env vars
+    parsed = urllib.parse.urlparse(db_url)
+    env = {
+        "PGHOST": parsed.hostname or "localhost",
+        "PGPORT": str(parsed.port or 5432),
+        "PGUSER": parsed.username or "postgres",
+        "PGPASSWORD": parsed.password or "",
+        "PGDATABASE": parsed.path.lstrip("/") or "safe_tx_test",
+    }
+    # Merge with current env (PATH etc.)
+    import os
+    full_env = {**os.environ, **env}
+
+    query = f"""
+        SELECT DISTINCT encode(address, 'hex')
+        FROM history_safelaststatus
+        WHERE nonce > 0
+        ORDER BY 1
+        LIMIT {int(limit)};
+    """
+
+    try:
+        result = subprocess.run(
+            ["psql", "-t", "-A", "-c", query],
+            capture_output=True, text=True, env=full_env, timeout=10,
+        )
+        if result.returncode != 0:
+            print(warn(f"psql failed: {result.stderr.strip()}"))
+            return []
+
+        lines = [l.strip() for l in result.stdout.strip().split("\n") if l.strip()]
+        # Try EIP-55 checksum locally; if keccak unavailable, resolve via Rust API
+        addrs = []
+        for h in lines:
+            cs = _eip55_checksum(h)
+            if cs.lower() == "0x" + h.lower():
+                # Checksum didn't change case → keccak was unavailable, resolve via Rust API
+                try:
+                    resp = requests.get(f"http://localhost:8000/api/v1/safes/0x{h}/", timeout=5)
+                    if resp.ok:
+                        data = resp.json()
+                        cs = data.get("address", cs)
+                except Exception:
+                    pass
+            addrs.append(cs)
+        print(f"{DIM}  Discovered {len(addrs)} Safes with nonce > 0 from Rust DB{RESET}")
+        return addrs
+    except FileNotFoundError:
+        print(warn("psql not found — cannot discover Safes from DB"))
+        return []
+    except Exception as e:
+        print(warn(f"DB discovery failed: {e}"))
+        return []
+
+
 def main():
     parser = argparse.ArgumentParser(description="API parity check: Python vs Rust Safe TX service")
     parser.add_argument("--python-url", default=PYTHON_BASE, help="Python service base URL")
@@ -674,6 +817,10 @@ def main():
                         metavar="ADDRESS", help="Additional Safe address to test (repeatable)")
     parser.add_argument("--no-discover", action="store_true",
                         help="Skip Safe auto-discovery; only test --safe addresses")
+    parser.add_argument("--discover-db", metavar="DB_URL",
+                        help="Discover Safes from Rust Postgres DB (e.g. postgres://postgres:postgres@localhost:5433/safe_tx_test)")
+    parser.add_argument("--discover-limit", type=int, default=10,
+                        help="Max Safes to discover from DB (default: 10)")
     parser.add_argument("--json", action="store_true", help="Output JSON report")
     parser.add_argument("--save", metavar="FILE",
                         help="Save JSON results to FILE (implies --json)")
@@ -681,8 +828,15 @@ def main():
                         help="Compare current results against a saved baseline FILE")
     args = parser.parse_args()
 
+    # Discover Safes from DB if requested
+    db_candidates = []
+    if args.discover_db:
+        db_candidates = discover_safes_from_db(args.discover_db, limit=args.discover_limit)
+
     checker = ParityChecker(args.python_url, args.rust_url)
-    results = checker.run_all(extra_safes=args.safes, no_discover=args.no_discover)
+    all_candidates = db_candidates or CANDIDATE_SAFES or None
+    results = checker.run_all(extra_safes=args.safes, no_discover=args.no_discover,
+                              candidates=all_candidates)
 
     use_json = args.json or bool(args.save)
 

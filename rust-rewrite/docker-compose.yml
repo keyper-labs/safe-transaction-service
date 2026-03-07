@@ -80,6 +80,11 @@ services:
       ETHEREUM_NODE_URL: https://rpc.soniclabs.com
       ETH_L2_NETWORK: "true"
       ETH_REORG_BLOCKS: "200"
+      # Batch sizes tuned for Sonic Mainnet (high log density)
+      ETH_EVENTS_BLOCK_PROCESS_LIMIT: "50000"
+      ETH_ERC20_BLOCK_PROCESS_LIMIT: "5000"
+      ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX: "10000"
+      ETH_PROXY_BLOCK_PROCESS_LIMIT: "200000"
       RUST_LOG: "info,indexer::tx_processor=debug,worker::jobs::processing=debug,common::repositories::internal_tx_decoded=debug"
     depends_on:
       migrate:

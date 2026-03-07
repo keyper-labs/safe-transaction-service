@@ -20,7 +20,7 @@ fn adaptive_limit_increases_on_fast_scan() {
         block_process_limit: 100,
         ..Default::default()
     };
-    // elapsed < 2 000 ms → limit doubles
+    // elapsed < 5 000 ms → limit doubles
     cfg.adjust_limit(1_000);
     assert_eq!(cfg.block_process_limit, 200);
 }
@@ -31,8 +31,8 @@ fn adaptive_limit_decreases_on_slow_scan() {
         block_process_limit: 100,
         ..Default::default()
     };
-    // elapsed > 30 000 ms → limit halves
-    cfg.adjust_limit(35_000);
+    // elapsed > 120 000 ms → limit halves
+    cfg.adjust_limit(130_000);
     assert_eq!(cfg.block_process_limit, 50);
 }
 

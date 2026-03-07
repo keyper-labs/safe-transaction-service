@@ -31,25 +31,30 @@ impl Default for BlockRangeConfig {
 impl BlockRangeConfig {
     /// Adjust the scan limit based on how long the last scan took (in ms).
     ///
-    /// Python logic:
-    ///   > 30 000 ms  → limit = max(limit / 2, 1)
-    ///   > 10 000 ms  → limit = max(limit − 20, 1)
-    ///   < 2 000 ms   → limit = limit * 2
-    ///   < 5 000 ms   → limit = limit + 20
-    ///   (2 000–10 000 ms: unchanged)
+    /// Tuned for blockchain indexing where per-cycle overhead (RPC setup, DB
+    /// queries) is significant. Larger batches with 15-60s cycles give the
+    /// best throughput — empirically ~1,000 blk/s for safe events (50k/50s)
+    /// vs ~490 blk/s with the original Python thresholds (11k/23s).
+    ///
+    /// Sweet spot: 15–60s cycles.
+    ///   > 120 000 ms → limit = limit / 2          (dangerously slow, RPC timeout risk)
+    ///   > 60 000 ms  → limit = limit * 3/4        (too slow, shrink moderately)
+    ///   < 5 000 ms   → limit = limit * 2          (very fast, double it)
+    ///   < 15 000 ms  → limit = limit * 3/2        (fast, grow 50%)
+    ///   (15 000–60 000 ms: sweet spot, no change)
     ///
     /// The result is capped at `block_process_limit_max` when that is > 0.
     pub fn adjust_limit(&mut self, elapsed_ms: u64) {
-        let new_limit = if elapsed_ms > 30_000 {
+        let new_limit = if elapsed_ms > 120_000 {
             (self.block_process_limit / 2).max(1)
-        } else if elapsed_ms > 10_000 {
-            self.block_process_limit.saturating_sub(20).max(1)
-        } else if elapsed_ms < 2_000 {
-            self.block_process_limit.saturating_mul(2)
+        } else if elapsed_ms > 60_000 {
+            (self.block_process_limit * 3 / 4).max(1)
         } else if elapsed_ms < 5_000 {
-            self.block_process_limit + 20
+            self.block_process_limit.saturating_mul(2)
+        } else if elapsed_ms < 15_000 {
+            self.block_process_limit.saturating_mul(3) / 2
         } else {
-            // 5 000–10 000 ms: no change
+            // 15 000–60 000 ms: sweet spot, no change
             self.block_process_limit
         };
 
@@ -148,47 +153,47 @@ mod tests {
     // ── adjust_limit tests ────────────────────────────────────────────────
 
     #[test]
-    fn test_adaptive_limit_increases_on_fast_scan() {
+    fn test_adaptive_limit_doubles_on_very_fast_scan() {
         let mut cfg = BlockRangeConfig {
             block_process_limit: 100,
             ..Default::default()
         };
-        // elapsed < 2 000 ms → limit doubles
+        // elapsed < 5 000 ms → limit doubles
         cfg.adjust_limit(1000);
         assert_eq!(cfg.block_process_limit, 200);
     }
 
     #[test]
-    fn test_adaptive_limit_decreases_on_slow_scan() {
+    fn test_adaptive_limit_halves_on_dangerously_slow_scan() {
         let mut cfg = BlockRangeConfig {
             block_process_limit: 100,
             ..Default::default()
         };
-        // elapsed > 30 000 ms → limit halves
-        cfg.adjust_limit(35_000);
+        // elapsed > 120 000 ms → limit halves
+        cfg.adjust_limit(130_000);
         assert_eq!(cfg.block_process_limit, 50);
     }
 
     #[test]
-    fn test_adaptive_limit_moderately_fast() {
+    fn test_adaptive_limit_grows_50pct_on_fast_scan() {
         let mut cfg = BlockRangeConfig {
             block_process_limit: 100,
             ..Default::default()
         };
-        // 2 000 ms ≤ elapsed < 5 000 ms → limit += 20
-        cfg.adjust_limit(3_000);
-        assert_eq!(cfg.block_process_limit, 120);
+        // 5 000 ms ≤ elapsed < 15 000 ms → limit * 3/2
+        cfg.adjust_limit(10_000);
+        assert_eq!(cfg.block_process_limit, 150);
     }
 
     #[test]
-    fn test_adaptive_limit_moderately_slow() {
+    fn test_adaptive_limit_shrinks_25pct_on_slow_scan() {
         let mut cfg = BlockRangeConfig {
             block_process_limit: 100,
             ..Default::default()
         };
-        // 10 000 ms < elapsed ≤ 30 000 ms → limit -= 20
-        cfg.adjust_limit(20_000);
-        assert_eq!(cfg.block_process_limit, 80);
+        // 60 000 ms < elapsed ≤ 120 000 ms → limit * 3/4
+        cfg.adjust_limit(90_000);
+        assert_eq!(cfg.block_process_limit, 75);
     }
 
     #[test]
@@ -198,19 +203,19 @@ mod tests {
             block_process_limit_max: 150,
             ..Default::default()
         };
-        // elapsed < 2 000 ms → wants 200, but capped at 150
+        // elapsed < 5 000 ms → wants 200, but capped at 150
         cfg.adjust_limit(500);
         assert_eq!(cfg.block_process_limit, 150);
     }
 
     #[test]
-    fn test_adaptive_limit_no_change_in_middle_range() {
+    fn test_adaptive_limit_no_change_in_sweet_spot() {
         let mut cfg = BlockRangeConfig {
             block_process_limit: 500,
             ..Default::default()
         };
-        // 5 000–10 000 ms: no change
-        cfg.adjust_limit(7_500);
+        // 15 000–60 000 ms: sweet spot, no change
+        cfg.adjust_limit(30_000);
         assert_eq!(cfg.block_process_limit, 500);
     }
 
@@ -315,46 +320,45 @@ mod tests {
 
     // ── Ported from Python test_auto_adjust_block_limit ──────────────────
 
-    /// Port of Python test_auto_adjust_block_limit — step-by-step progression
-    /// with max cap.  Verifies:
-    /// 1. limit=1, fast scan → doubles to 2
-    /// 2. limit=2, fast scan → doubles to 4
-    /// 3. limit=4, fast scan → doubles to 8, but capped at max=5
-    /// 4. limit=5, fast scan → doubles to 10, but capped at max=5
+    /// Step-by-step progression with max cap.  Verifies:
+    /// 1. limit=1, very fast scan → doubles to 2
+    /// 2. limit=2, very fast scan → doubles to 4
+    /// 3. limit=4, very fast scan → doubles to 8, but capped at max=5
+    /// 4. limit=5, very fast scan → doubles to 10, but capped at max=5
     #[test]
-    fn test_auto_adjust_block_limit_python_progression() {
+    fn test_auto_adjust_block_limit_progression() {
         let mut cfg = BlockRangeConfig {
             block_process_limit: 1,
             block_process_limit_max: 5,
             ..Default::default()
         };
 
-        // Fast scan: 100..100 → elapsed < 2000ms → limit doubles (1 → 2)
+        // Very fast scan: elapsed < 5000ms → limit doubles (1 → 2)
         cfg.adjust_limit(0);
         assert_eq!(cfg.block_process_limit, 2);
 
-        // Fast scan again: limit doubles (2 → 4)
+        // Very fast scan again: limit doubles (2 → 4)
         cfg.adjust_limit(0);
         assert_eq!(cfg.block_process_limit, 4);
 
-        // Fast scan again: limit wants 8, capped at 5
+        // Very fast scan again: limit wants 8, capped at 5
         cfg.adjust_limit(0);
         assert_eq!(cfg.block_process_limit, 5);
 
-        // Fast scan again: limit wants 10, still capped at 5
+        // Very fast scan again: limit wants 10, still capped at 5
         cfg.adjust_limit(0);
         assert_eq!(cfg.block_process_limit, 5);
     }
 
-    /// Port: verify min floor of 1 on slow scan.
+    /// Verify min floor of 1 on dangerously slow scan.
     #[test]
     fn test_auto_adjust_block_limit_min_floor() {
         let mut cfg = BlockRangeConfig {
             block_process_limit: 1,
             ..Default::default()
         };
-        // Very slow scan → limit halves: 1/2 = 0, but floor is 1
-        cfg.adjust_limit(35_000);
+        // Dangerously slow scan → limit halves: 1/2 = 0, but floor is 1
+        cfg.adjust_limit(130_000);
         assert_eq!(cfg.block_process_limit, 1);
     }
 

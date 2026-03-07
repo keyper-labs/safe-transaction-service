@@ -30,6 +30,9 @@ pub struct AppConfig {
     /// Initial block batch for ERC20/721 Transfer events.
     /// Custom (not in Django — Django uses `ETH_EVENTS_BLOCK_PROCESS_LIMIT` for all).
     pub eth_erc20_block_process_limit: u64,
+    /// Max block batch for ERC20/721; 0 = unlimited.
+    /// Separate from safe events because Transfer events are much denser.
+    pub eth_erc20_block_process_limit_max: u64,
     /// Initial block batch for ProxyFactory events.
     /// Custom (not in Django).
     pub eth_proxy_block_process_limit: u64,
@@ -157,6 +160,7 @@ impl AppConfig {
         let eth_events_block_process_limit = parse_env_u64("ETH_EVENTS_BLOCK_PROCESS_LIMIT", 50_000);
         let eth_events_block_process_limit_max = parse_env_u64("ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX", 0);
         let eth_erc20_block_process_limit = parse_env_u64("ETH_ERC20_BLOCK_PROCESS_LIMIT", 5_000);
+        let eth_erc20_block_process_limit_max = parse_env_u64("ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX", 10_000);
         let eth_proxy_block_process_limit = parse_env_u64("ETH_PROXY_BLOCK_PROCESS_LIMIT", 200_000);
         let eth_internal_txs_block_process_limit = parse_env_u64("ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT", 50_000);
         let eth_internal_txs_block_process_limit_max = parse_env_u64("ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT_MAX", 0);
@@ -194,6 +198,7 @@ impl AppConfig {
             eth_events_block_process_limit,
             eth_events_block_process_limit_max,
             eth_erc20_block_process_limit,
+            eth_erc20_block_process_limit_max,
             eth_proxy_block_process_limit,
             eth_internal_txs_block_process_limit,
             eth_internal_txs_block_process_limit_max,
@@ -232,6 +237,7 @@ impl AppConfig {
             eth_events_block_process_limit: 50_000,
             eth_events_block_process_limit_max: 0,
             eth_erc20_block_process_limit: 5_000,
+            eth_erc20_block_process_limit_max: 10_000,
             eth_proxy_block_process_limit: 200_000,
             eth_internal_txs_block_process_limit: 50_000,
             eth_internal_txs_block_process_limit_max: 0,

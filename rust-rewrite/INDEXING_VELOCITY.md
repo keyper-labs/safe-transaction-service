@@ -52,22 +52,45 @@
 | Safe Events | 50k | 35–90s | **~395 blk/s** | 3.9M→5.4M in 62 min, 250-470 logs/batch |
 | ERC20 Events | 5k | 25–40s | **~44 blk/s** | 1.6M→1.8M in 62 min, batch insert <1s |
 
-### ETA to Full Sync (updated 02:16 UTC — after double-scan fix)
+### Run 4 velocities (Phase 8.5 complete — caches + adaptive limits + concurrent logs)
+
+| Indexer | Batch | Cycle Time | Throughput | Notes |
+|---------|-------|-----------|------------|-------|
+| Proxy Factory | ∞ (adaptive) | ~0.2s | — | At chain head, limit=u64::MAX |
+| Safe Events | ~11,280 (adaptive↓) | 20–25s | **~490 blk/s** | Limit shrinking (> 10s penalty); 12M→16M in 85 min |
+| ERC20 Events | ~1,715 (adaptive↓) | 8–18s | **~170 blk/s** | Stabilized in 5-10s zone; 3.3M→4.0M in 85 min |
+
+### Run 6 velocities (tuned thresholds + ERC20 max cap at 10k)
+
+| Indexer | Batch | Cycle Time | Throughput | Notes |
+|---------|-------|-----------|------------|-------|
+| Proxy Factory | ∞ (adaptive) | ~0.2s | — | At chain head |
+| Safe Events | 25,000 (adaptive↓ from 50k) | 24–61s | **~610 blk/s** | First cycle 50k/135s (halved), then stable at 25k |
+| ERC20 Events | 10,000 (capped) | 10–33s | **~385 blk/s** | Ramped 5k→7.5k→10k (cap), stable in sweet spot |
+
+### ETA to Full Sync (updated 17:29 UTC — Run 6, 9 min in)
 
 | Indexer | Blocks Remaining | Velocity (blk/s) | ETA |
 |---------|-----------------|-------------------|-----|
 | Proxy Factory | 0 | — | **DONE** |
-| Safe Events | 57,705,584 | ~925 | **~17.3 hours** |
-| ERC20 Events | 62,580,489 | ~192 | **~3.8 days** |
+| Safe Events | 44,949,234 | ~610 | **~20.5 hours** |
+| ERC20 Events | 59,778,980 | ~385 | **~43 hours** |
 
-**Analysis**: Double-scan bug was detected and fixed (see Bug 10 in INDEXER_BUGS_AND_FIXES.md). After the duplicates stopped naturally (~02:00), safe events throughput effectively doubled from ~395 to ~925 blk/s, cutting the ETA from 42h to **17h**. ERC20 is also faster than earlier measurements at ~192 blk/s (was ~44), bringing ETA from 16 days to **~3.8 days**.
+**Analysis**: Tuned thresholds + ERC20 max cap restored healthy throughput:
+- Safe events: 25k/41s avg = ~610 blk/s (vs Run 4's 490, Run 3's ~925 at 50k fixed)
+- ERC20: 10k/26s avg = ~385 blk/s (vs Run 4's 170, Run 3's ~250 at 5k fixed)
+- ERC20 cap at 10k prevents the Sonic RPC hang that killed Run 5 when batch grew to 25k
+- Safe events still slower than Run 3 (610 vs 925) because adaptive halved 50k→25k on the first 135s cycle
+- One 61s safe events cycle triggered another shrink to 18.75k — may need to raise the >60s threshold
+
+**Recommendation**: Raise the "slow" threshold from 10s to 30-60s, or set higher `block_process_limit_max` floors. The caches (8.5B) and concurrent fetching (8.5D) are working, but the aggressive batch shrinking (8.5C) is counterproductive for these indexers.
 
 **Next optimizations to consider**:
-1. Apply batch RPC to Safe Events indexer (same 8.5A pattern) — would cut its ETA significantly
-2. Increase ERC20 batch from 5k to 10-20k — inserts are fast, larger batches amortize `eth_getLogs` overhead
+1. **Tune adaptive limit thresholds**: Raise the > 10s penalty threshold to 30-60s so batches stay larger
+2. Apply batch RPC to Safe Events indexer (same 8.5A pattern)
 3. Use a faster/dedicated RPC node — the public Sonic RPC is the bottleneck
 
-## Data Indexed So Far (02:16 UTC)
+## Data Indexed So Far (14:22 UTC)
 
 | Entity | Count |
 |--------|-------|
@@ -87,6 +110,11 @@
 | 2026-03-06 | Per-indexer batch sizes: ERC20 50k→5k, proxy 50k→200k | ERC20: avoid 111k log spikes; proxy: 4x faster |
 | 2026-03-07 | Phase 8.5A: Batch RPC + DB-first lookups for ERC20 indexer | Expected ~30-60x speedup on RPC-bound cycles |
 | 2026-03-07 | Bug 10 fix: `SELECT FOR UPDATE` re-check in safe events handler | Prevents duplicate block range processing |
+| 2026-03-07 | Phase 8.5B: SafeAddressCache, BlockTimestampCache, ProcessedLogCache | Eliminate redundant DB/RPC queries |
+| 2026-03-07 | Phase 8.5C: Adaptive block limits with Redis persistence | Auto-tune batch sizes based on cycle time |
+| 2026-03-07 | Phase 8.5D: `get_logs_chunked()` with 20-worker Semaphore concurrency | Parallel log fetching for large address sets |
+| 2026-03-07 | Tuned `adjust_limit` thresholds: sweet spot 15-60s (was 5-10s) | Restored Run 3 throughput; safe events ~900 blk/s |
+| 2026-03-07 | Added `ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX=10000` | Caps ERC20 adaptive growth, prevents Sonic RPC hang on >25k block batches |
 
 ## Potential Optimizations (Not Yet Applied)
 1. **Parallel batch workers**: Spawn multiple indexer instances scanning non-overlapping block ranges
@@ -137,3 +165,70 @@
 - **Updated velocities (02:16 UTC)**: Safe Events ~925 blk/s (ETA ~17h), ERC20 ~192 blk/s (ETA ~3.8 days)
 - **Positions (02:16 UTC)**: safe=6.87M (10.6%), erc20=1.995M (3.1%), proxy=CAUGHT UP
 - **Data (02:16 UTC)**: 6,544 Safes, 31,959 txs, 25,448 internal txs, 3,528 ERC20 transfers
+- **Final positions (13:04 UTC)**: safe=12.02M (18.6%), erc20=3.31M (5.1%), proxy=CAUGHT UP
+- **Data (13:04 UTC)**: 6,546 Safes, 96,742 txs, 65,839 internal txs, 48,971 ERC20 transfers
+- **Duration**: ~13 hours (00:06–13:04 UTC)
+- **Stopped for**: Phase 8.5B/C/D — caches, adaptive limits, concurrent log fetching
+
+### Run 4 — 2026-03-07 13:05 UTC (continue from Run 3, Phase 8.5 complete)
+- **Config**: Phase 8.5 complete (8.5A batch RPC + 8.5B caches + 8.5C adaptive limits + 8.5D concurrent log fetching)
+- **Start positions**: proxy=CAUGHT UP, safe=12.02M, erc20=3.31M
+- **Changes**:
+  - 8.5B: SafeAddressCache, BlockTimestampCache, ProcessedLogCache
+  - 8.5C: Adaptive block limits with Redis persistence + timing instrumentation
+  - 8.5D: `get_logs_chunked()` with Semaphore-bounded concurrency (20 workers, 1000 addr/chunk)
+- **Expected impact**: ~130 sequential RPCs → 2-3 batch RPCs per cycle, auto-tuning batch sizes, concurrent log fetching for large address sets. ERC20 ~210→~1500-2000 blk/s
+- **Result**: Adaptive limits shrank batches too aggressively (safe 50k→5k, ERC20 5k→1.7k). Throughput **regressed** vs Run 3 fixed batches:
+  - Safe events: ~490 blk/s (vs Run 3 ~925 blk/s) — 2x regression
+  - ERC20: ~170 blk/s (vs Run 3 ~250 blk/s) — 1.5x regression
+- **Root cause**: `adjust_limit` "slow" threshold at 10s was too aggressive for blockchain indexing. Per-cycle overhead is better amortized with larger batches and 15-60s cycles.
+- **Final positions (14:30 UTC)**: safe=17.23M (26.7%), erc20=4.37M (6.8%), proxy=CAUGHT UP
+- **Data (14:30 UTC)**: 6,546 Safes, 123,909 txs, 80,619 internal txs, 80,723 ERC20 transfers
+- **Duration**: ~1.5 hours (13:05–14:30 UTC)
+- **Stopped for**: Tune adaptive limit thresholds (sweet spot 15-60s instead of 5-10s)
+
+### Run 5 — 2026-03-07 14:30 UTC (continue from Run 4, tuned adaptive thresholds)
+- **Config**: Phase 8.5 + tuned `adjust_limit` thresholds
+- **Start positions**: proxy=CAUGHT UP, safe=17.23M, erc20=4.37M
+- **Changes**: `block_range.rs` thresholds widened for blockchain indexing:
+  - `> 120s → halve` (was > 30s): only shrink on RPC timeout risk
+  - `> 60s → shrink 25%` (was > 10s → shrink by 20): much less aggressive
+  - `15-60s → no change` (was 5-10s): wider sweet spot matching Run 3 peak throughput
+  - `5-15s → grow 50%` (was 2-5s → grow by 20): faster ramp-up with proportional steps
+  - `< 5s → double` (was < 2s): faster ramp-up
+- **docker-compose.yml**: explicit `ETH_EVENTS_BLOCK_PROCESS_LIMIT=50000`, `ETH_ERC20_BLOCK_PROCESS_LIMIT=5000`, `ETH_PROXY_BLOCK_PROCESS_LIMIT=200000`
+- **Expected impact**: Batches should stay near 50k/5k instead of shrinking, restoring Run 3 throughput (~925/~250 blk/s) while benefiting from 8.5B/C/D caches and concurrency
+- **Observation**: Safe events stabilized at ~31k blocks/35s = **~900 blk/s** — matching Run 3 peak with caches
+- **ERC20 hung**: Adaptive limit grew ERC20 batch to 25k blocks (was 5k start). At 25k blocks `eth_getLogs` returns ~80k Transfer events — Sonic public RPC hangs indefinitely (no error, silent stall for 15+ min)
+- **Fix applied**: Added `ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX` config var (default 10,000) to cap ERC20 adaptive growth. Also wired `block_process_limit_max` in ERC20 handler to use this separate var instead of the shared `eth_events_block_process_limit_max`
+- **docker-compose.yml updated**: `ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX=10000`
+- **Requires image rebuild** before next run
+- **Final positions**: safe=19.42M (30.1%), erc20=4.70M (7.3%), proxy=CAUGHT UP
+- **Data**: 6,546 Safes, ~140k txs, ~93k internal txs, ~94k ERC20 transfers
+- **Stopped for**: Image rebuild with `ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX`
+
+### Run 6 — 2026-03-07 17:20 UTC (continue from Run 5, ERC20 max cap)
+- **Config**: Phase 8.5 + tuned thresholds + `ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX=10000`
+- **Start positions**: proxy=CAUGHT UP, safe=19.42M, erc20=4.70M
+- **Changes**:
+  - Added `ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX` config var (separate from safe events max)
+  - ERC20 handler in `indexing.rs` now uses `eth_erc20_block_process_limit_max` (was using shared `eth_events_block_process_limit_max`)
+  - docker-compose.yml: `ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX=10000`
+- **Result**: Both indexers healthy and stable
+  - Safe events: 50k first cycle (135s → halved to 25k), then 25k/24-56s avg ~41s = ~610 blk/s
+  - ERC20: ramped 5k→7.5k→10k (cap), then 10k/10-33s avg ~26s = ~385 blk/s
+  - One safe events cycle hit 61s → limit shrank to 18.75k (>60s threshold)
+- **Positions (17:29 UTC, 9 min in)**: safe=19.67M (30.4%), erc20=4.84M (7.5%), proxy=CAUGHT UP
+- **Data (17:29 UTC)**: 6,546 Safes, 142,155 txs, 93,983 internal txs, 96,021 ERC20 transfers
+- **ETA**: safe ~20.5h, erc20 ~43h (optimistic — see RPC hangs below)
+- **RPC hangs discovered (21:10 UTC, 3h50m in)**:
+  - Sonic public RPC intermittently hangs for **30–64 minutes**: gaps at 17:39→18:04 (24m), 18:04→19:08 (64m), 19:08→20:03 (55m), 20:08→20:26 (18m), 20:27→20:55 (28m)
+  - 67 safe events cycles × ~30s avg = ~33 min of real work in 234 min total — **86% time lost to RPC hangs**
+  - Per-cycle throughput is healthy: 15k blocks/20s = ~750 blk/s when active
+  - Effective throughput: 890k blocks / 234 min = **~63 blk/s** (dragged down by hangs)
+  - Safe events adaptive limit shrank 25k→18.7k→15k→10k→5.2k during slow RPC cycles, then recovering
+  - Root cause: Sonic public RPC (`rpc.soniclabs.com`) rate-limits or drops connections under sustained load
+  - **Fix**: Dedicated/self-hosted Sonic RPC node is required for production indexing
+- **Updated positions (21:14 UTC)**: safe=20.33M (31.5%), erc20=5.28M (8.2%), proxy=CAUGHT UP
+- **Data (21:14 UTC)**: 6,548 Safes, 157,126 txs, 100,930 internal txs, 114,388 ERC20 transfers
+- **Revised ETAs**: At effective ~63/~42 blk/s: safe ~**8 days**, erc20 ~**16 days** (with RPC hangs)
