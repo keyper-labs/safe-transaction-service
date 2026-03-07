@@ -18,14 +18,15 @@ pub async fn process_decoded_txs(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "process_decoded_txs",
-        Duration::from_secs(300),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
         let processor = TxProcessorService::new(state.pool.clone());
+        let batch_limit = state.config.eth_internal_tx_decoded_process_batch;
 
         // Fetch distinct Safe addresses that have unprocessed decoded transactions.
         let pending_safes: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT DISTINCT safe_address FROM history_internaltxdecoded WHERE processed = FALSE LIMIT 500",
+            &format!("SELECT DISTINCT safe_address FROM history_internaltxdecoded WHERE processed = FALSE LIMIT {batch_limit}"),
         )
         .fetch_all(&state.pool)
         .await

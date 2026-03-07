@@ -94,7 +94,7 @@ pub async fn index_safe_events(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "index_safe_events",
-        Duration::from_secs(300),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
         if !state.config.eth_l2_network {
@@ -127,9 +127,11 @@ pub async fn index_safe_events(
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             config: BlockRangeConfig {
-                block_process_limit: 50_000,
+                block_process_limit: state.config.eth_events_block_process_limit,
+                block_process_limit_max: state.config.eth_events_block_process_limit_max,
                 confirmations: state.config.eth_reorg_blocks,
-                ..Default::default()
+                blocks_to_reindex_again: state.config.eth_events_blocks_to_reindex_again,
+                updated_blocks_behind: state.config.eth_events_updated_block_behind,
             },
         };
 
@@ -159,6 +161,19 @@ pub async fn index_safe_events(
         // that process_decoded_txs never sees a partial set of events.
         let mut tx = state.pool.begin().await
             .map_err(|e| format!("failed to begin transaction: {e}"))?;
+
+        // Defensive: re-check progress inside the transaction with a row lock
+        // to prevent duplicate processing if two cron ticks race.
+        let db_block: Option<i32> = sqlx::query_scalar(
+            "SELECT block_number FROM history_indexingstatus WHERE indexing_type = 1 FOR UPDATE",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("failed to re-check safe events block: {e}"))?;
+        if db_block.unwrap_or(0) as u64 >= from {
+            tracing::warn!(from, to, db_block, "index_safe_events: range already processed, skipping duplicate");
+            return Ok(());
+        }
 
         // Fetch block timestamps per unique block number to avoid redundant RPC calls
         let mut block_timestamps = HashMap::new();
@@ -213,7 +228,7 @@ pub async fn index_erc20_events(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "index_erc20_events",
-        Duration::from_secs(300),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
         let Some(ref rpc) = state.rpc else {
@@ -225,9 +240,11 @@ pub async fn index_erc20_events(
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             config: BlockRangeConfig {
-                block_process_limit: 5_000, // Small batches: Transfer events are very dense on Sonic (~111k logs per 50k blocks)
+                block_process_limit: state.config.eth_erc20_block_process_limit,
+                block_process_limit_max: state.config.eth_events_block_process_limit_max,
                 confirmations: state.config.eth_reorg_blocks,
-                ..Default::default()
+                blocks_to_reindex_again: state.config.eth_events_blocks_to_reindex_again,
+                updated_blocks_behind: state.config.eth_events_updated_block_behind,
             },
         };
 
@@ -277,7 +294,7 @@ pub async fn index_new_proxies(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "index_new_proxies",
-        Duration::from_secs(300),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
         let Some(ref rpc) = state.rpc else {
@@ -306,7 +323,7 @@ pub async fn index_new_proxies(
             pool: state.pool.clone(),
             addresses: factory_addresses,
             config: BlockRangeConfig {
-                block_process_limit: 200_000, // Large batches: ProxyCreated events are sparse, RPC finishes in <1s
+                block_process_limit: state.config.eth_proxy_block_process_limit,
                 confirmations: state.config.eth_reorg_blocks,
                 ..Default::default()
             },
@@ -360,7 +377,7 @@ pub async fn check_reorgs(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "check_reorgs",
-        Duration::from_secs(600),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
         let Some(ref rpc) = state.rpc else {
@@ -372,7 +389,7 @@ pub async fn check_reorgs(
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             eth_reorg_blocks: state.config.eth_reorg_blocks,
-            eth_reorg_rewind_blocks: 10,
+            eth_reorg_rewind_blocks: state.config.eth_reorg_blocks_batch,
         };
 
         match service.run().await {
@@ -408,7 +425,7 @@ pub async fn index_internal_txs(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "index_internal_txs",
-        Duration::from_secs(300),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
         if state.config.eth_l2_network {
@@ -425,8 +442,10 @@ pub async fn index_internal_txs(
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             config: BlockRangeConfig {
-                block_process_limit: 50_000,
+                block_process_limit: state.config.eth_internal_txs_block_process_limit,
+                block_process_limit_max: state.config.eth_internal_txs_block_process_limit_max,
                 confirmations: state.config.eth_reorg_blocks,
+                blocks_to_reindex_again: state.config.eth_internal_txs_blocks_to_reindex_again,
                 ..Default::default()
             },
         };
@@ -573,7 +592,7 @@ pub async fn reindex_mastercopies_last_hours(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "reindex_mastercopies_last_hours",
-        Duration::from_secs(3600),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
         let Some(ref rpc) = state.rpc else {
@@ -582,8 +601,8 @@ pub async fn reindex_mastercopies_last_hours(
         };
 
         let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
-        // ~2 hours of blocks (assuming ~12s block time = 300 blocks/hour)
-        let reindex_block = current_block.saturating_sub(2 * 300);
+        // Reindex ~2 hours of blocks. The reorg_blocks_batch controls how far back to go.
+        let reindex_block = current_block.saturating_sub(state.config.eth_reorg_blocks_batch * 2);
 
         // Reset proxy factory scan progress
         let pf_result = sqlx::query(
@@ -629,7 +648,7 @@ pub async fn reindex_erc20_last_hours(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "reindex_erc20_last_hours",
-        Duration::from_secs(3600),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
         let Some(ref rpc) = state.rpc else {
@@ -638,7 +657,7 @@ pub async fn reindex_erc20_last_hours(
         };
 
         let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
-        let reindex_block = current_block.saturating_sub(2 * 300);
+        let reindex_block = current_block.saturating_sub(state.config.eth_reorg_blocks_batch * 2);
 
         // Reset ERC20/721 indexing status (indexing_type = 0)
         let result = sqlx::query(

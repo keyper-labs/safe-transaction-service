@@ -37,22 +37,10 @@ async fn test_pool() -> PgPool {
 fn test_config() -> AppConfig {
     AppConfig {
         database_url: std::env::var("DATABASE_URL").unwrap_or_else(|_| DB_URL.into()),
-        ethereum_node_url: None,
-        ethereum_tracing_node_url: None,
-        eth_l2_network: true,
-        eth_reorg_blocks: 10,
-        celery_broker_url: None,
-        events_queue_url: None,
-        events_queue_exchange_name: "amq.fanout".to_string(),
         redis_url: std::env::var("REDIS_URL")
             .unwrap_or_else(|_| "redis://localhost:6380".to_string()),
-        db_min_conns: 1,
-        db_max_conns: 5,
-        db_statement_timeout_ms: 60000,
         debug: true,
-        tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
-        chain_id: "1".to_string(),
-        enable_analytics: false,
+        ..AppConfig::test_default()
     }
 }
 

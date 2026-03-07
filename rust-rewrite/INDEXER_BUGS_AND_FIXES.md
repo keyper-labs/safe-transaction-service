@@ -465,6 +465,51 @@ If ERC20 remains the bottleneck at higher block numbers, consider:
 
 ---
 
+## Bug 10: Safe Events Double-Scanning — Duplicate Block Range Processing
+
+**Severity:** Medium (correctness preserved by upserts, but 50% throughput waste)
+**Affected file:** `crates/worker/src/jobs/indexing.rs`
+
+### Symptom
+
+During Sonic Mainnet indexing (Run 3), every safe events scan appeared TWICE in logs with identical `from=` and `to=` values, ~4-35 seconds apart:
+
+```
+01:58:11 index_safe_events: completed scan from=5920145 to=5970144 logs=323
+01:58:15 index_safe_events: completed scan from=5920145 to=5970144 logs=323  ← DUPLICATE
+```
+
+This persisted for ~2 hours, halving effective safe events throughput (~200 blk/s instead of ~400 blk/s). ERC20 and proxy factory indexers were NOT affected.
+
+### Root Cause
+
+Apalis 0.7 `CronStream` fires every 5s and the default worker concurrency is 25. When a scan takes 30-40s, multiple cron ticks accumulate. The Redis distributed lock (`SET NX PX`) correctly prevents concurrent execution, but a race condition during lock handoff (release → re-acquire) allowed two sequential executions to read the same `last_scanned` value from `history_indexingstatus` before either committed the update.
+
+The issue resolved itself after ~2 hours, likely due to timing alignment changes as the scan density shifted.
+
+**Why only safe events?** Safe events uses a SQL transaction that wraps both log inserts and progress updates. The transaction commit happens just before lock release. While PostgreSQL guarantees visibility after COMMIT, the narrow window between commit and lock release, combined with apalis dispatching buffered ticks, created a race where the next execution read a stale value.
+
+### Fix
+
+Added a defensive re-check inside the SQL transaction using `SELECT ... FOR UPDATE` to lock the indexing status row and verify the range hasn't already been processed:
+
+```rust
+// Inside the SQL transaction, before processing logs:
+let db_block: Option<i32> = sqlx::query_scalar(
+    "SELECT block_number FROM history_indexingstatus WHERE indexing_type = 1 FOR UPDATE",
+)
+.fetch_optional(&mut *tx)
+.await?;
+if db_block.unwrap_or(0) as u64 >= from {
+    tracing::warn!("index_safe_events: range already processed, skipping duplicate");
+    return Ok(());
+}
+```
+
+This ensures that even if two executions slip past the Redis lock with the same `last_scanned` value, the second one will block on the row lock until the first commits, then see the updated value and skip.
+
+---
+
 ## Summary Table
 
 | # | Bug | Severity | Root Cause | Files Changed |
@@ -478,6 +523,7 @@ If ERC20 remains the bottleneck at higher block numbers, consider:
 | 7 | No setup guard | High | State applied without initial setup | `tx_processor.rs` |
 | 8 | Proxy scan not persisted | Medium | Progress never written to DB | `indexing.rs` |
 | 9 | Nonce not decoded | Medium | additionalInfo not parsed | `safe_events.rs` |
+| 10 | Safe events double-scanning | Medium | Apalis concurrency + lock race | `indexing.rs` |
 | — | Stale local workers | Critical | Host processes competing with Docker | Operational (not a code fix) |
 | — | Slow proxy sync | Low | Small batch + long interval | `worker.rs`, `indexing.rs` |
 | — | ERC20 batch too large | High | Uniform 50k batch; 111k logs/batch on Sonic | `indexing.rs` |

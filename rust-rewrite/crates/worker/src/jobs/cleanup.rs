@@ -24,7 +24,7 @@ pub async fn remove_not_trusted_txs(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "remove_not_trusted_txs",
-        Duration::from_secs(1800),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
         let result = sqlx::query(
@@ -64,7 +64,7 @@ pub async fn delete_expired_delegates(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "delete_expired_delegates",
-        Duration::from_secs(1800),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
         let result = sqlx::query(

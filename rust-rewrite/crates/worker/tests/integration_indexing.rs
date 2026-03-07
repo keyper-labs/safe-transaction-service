@@ -44,20 +44,11 @@ fn test_config(l2: bool) -> AppConfig {
     AppConfig {
         database_url: std::env::var("DATABASE_URL").unwrap_or_else(|_| DB_URL.into()),
         ethereum_node_url: std::env::var("ETHEREUM_NODE_URL").ok().or_else(|| Some(RPC_URL.into())),
-        ethereum_tracing_node_url: None,
         eth_l2_network: l2,
         eth_reorg_blocks: if l2 { 200 } else { 10 },
-        celery_broker_url: None,
-        events_queue_url: None,
-        events_queue_exchange_name: "amq.fanout".to_string(),
-        redis_url: "redis://localhost:6379".to_string(),
-        db_min_conns: 1,
         db_max_conns: 3,
-        db_statement_timeout_ms: 60000,
         debug: true,
-        tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
-        chain_id: "1".to_string(),
-        enable_analytics: false,
+        ..AppConfig::test_default()
     }
 }
 

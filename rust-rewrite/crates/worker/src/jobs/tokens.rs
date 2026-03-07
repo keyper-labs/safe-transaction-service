@@ -100,7 +100,7 @@ pub async fn update_token_info_from_list(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "update_token_info_from_list",
-        Duration::from_secs(1800),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock
         .run_exclusive(|| async {
@@ -241,7 +241,7 @@ pub async fn fix_pool_tokens(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "fix_pool_tokens",
-        Duration::from_secs(1800),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock
         .run_exclusive(|| async {
@@ -319,7 +319,7 @@ pub async fn retry_get_metadata(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "retry_get_metadata",
-        Duration::from_secs(1800),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock
         .run_exclusive(|| async {

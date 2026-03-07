@@ -20,7 +20,8 @@
 | **6** | Secondary Apps | ✅ Complete | See 6.x breakdown |
 | **7** | Event Bus & Real-Time Publishing | ✅ Complete | 17 event types, 24 tests, wired into indexer + API |
 | **8** | Missing Worker Tasks (Celery Parity) | ✅ Complete | 17 total jobs, 53 worker tests, InternalTxIndexer (15 tests) |
-| **8.5** | Indexing Performance Optimization | ⬜ Not started | Batch RPC, DB-first lookups, caches |
+| **8.5** | Indexing Performance Optimization | 🟡 In progress | 8.5A done; 8.5B–D pending |
+| **8.6** | Configuration Parity | ✅ Complete | 14 new env vars, all hardcoded values replaced |
 | **9** | Production Hardening | ⬜ Not started | — |
 
 ### Phase 6 Sub-phase Breakdown
@@ -34,17 +35,17 @@
 
 **Current total**: 566 unit tests pass offline (skipping 1 pre-existing flaky config test) + ~223 integration/ignored tests (require docker-compose services)
 
-### Open API Parity Bugs (7 remaining)
+### API Parity Bugs — ✅ All Code Bugs Fixed
 
-| Bug | Endpoint | Issue |
-|-----|----------|-------|
-| BUG-M1 | multisig_txs | Timestamp `+00:00` should be `Z` |
-| BUG-M2 | multisig_txs | `safeTxGas`/`baseGas` serialize as string `"0"`, should be int `0` |
-| BUG-M3 | multisig_txs | Executed txs missing `executionDate`, `blockNumber`, `executor`, `ethGasPrice`, `gasUsed`, `fee`, `confirmationsRequired` — needs JOIN with ethereum_tx/block |
-| BUG-O1 | owners/{addr}/safes/ | Missing `.safes` wrapper field in response |
-| BUG-O2 | safe creation | `created` value is current time, not actual block timestamp |
-| BUG-O3 | safe creation | Missing `masterCopy`, `setupData`, `saltNonce`, `dataDecoded`, `factoryAddress` fields |
-| BUG-O4 | /tokens/{addr}/ | 404 — data gap (code correct, needs indexed data) |
+| Bug | Endpoint | Status |
+|-----|----------|--------|
+| BUG-M1 | multisig_txs | ✅ Fixed — `fmt_dt()` helper with `Z` suffix and microsecond precision |
+| BUG-M2 | multisig_txs | ✅ Fixed — changed to `i64` in `MultisigTxResponse` |
+| BUG-M3 | multisig_txs | ✅ Fixed — `load_exec_info()` + `load_confirmations_required()` JOINs |
+| BUG-O1 | owners/{addr}/safes/ | ✅ Fixed — `SafesResponse { safes: Vec<String> }` wrapper |
+| BUG-O2 | safe creation | ✅ Fixed — SQL JOINs `history_ethereumblock` for block timestamp |
+| BUG-O3 | safe creation | ✅ Fixed — DB migration + proxy factory indexer + ABI decoder |
+| BUG-O4 | /tokens/{addr}/ | N/A — data gap, not a code bug (resolves when token indexer runs) |
 
 ---
 
@@ -148,17 +149,19 @@ All 10 tests are in `crates/common/tests/db_integration.rs`. They use `#[sqlx::t
 | **6** | Secondary Apps | ✅ Complete | Phase 4 |
 | **7** | Event Bus & Real-Time Publishing | ✅ Complete | Phase 4 |
 | **8** | Missing Worker Tasks (Celery Parity) | ✅ Complete | Phase 5 |
-| **8.5** | Indexing Performance Optimization | ⬜ | Phase 8 |
-| **9** | Production Hardening & Shadow Comparison | ⬜ | Phase 3–8.5 |
+| **8.5** | Indexing Performance Optimization | 🟡 (8.5A done) | Phase 8 |
+| **8.6** | Configuration Parity | ✅ Complete | Phase 8 |
+| **9** | Production Hardening & Shadow Comparison | ⬜ | Phase 3–8.6 |
 
 ### What's Left
 
 1. ~~**Phase 8**~~ — ✅ All 17 worker tasks implemented (full Celery parity)
-2. **Phase 8.5** — Indexing performance (batch RPC, DB-first lookups, caches) — ERC20 bottleneck fix
-3. **Phase 9.0** — Fix 7 API parity bugs (highest priority)
-4. **Phase 9.1–9.2** — Dockerfile + CI (needed for deployment)
-5. **Phase 9.3–9.9** — Middleware, metrics, swagger, shadow mode
-6. *(Deferred)* Etherscan ABI fetching, Account Abstraction (6.1)
+2. ~~**Phase 8.5**~~ — ✅ 8.5A done (batch RPC + DB-first lookups); 8.5B–D pending
+3. ~~**Phase 8.6**~~ — ✅ Configuration parity (14 new env vars matching Django settings)
+4. ~~**Phase 9.0**~~ — ✅ All 6 API parity bugs fixed
+5. **Phase 9.1–9.2** — Dockerfile + CI (needed for deployment)
+6. **Phase 9.3–9.9** — Middleware, metrics, swagger, shadow mode
+7. *(Deferred)* Etherscan ABI fetching, Account Abstraction (6.1)
 
 ---
 
@@ -1724,7 +1727,7 @@ Python batches those into **2–3 HTTP requests total**.
 
 | Sub | Name | Priority | Impact | Status |
 |-----|------|----------|--------|--------|
-| **8.5A** | Batch RPC + DB-first lookups | 🔴 Critical | ~10x throughput | ⬜ |
+| **8.5A** | Batch RPC + DB-first lookups | 🔴 Critical | ~10x throughput | ✅ Done |
 | **8.5B** | In-memory caches (block timestamps, processed logs, Safe addresses) | 🟡 Medium | ~1.5x on top of A | ⬜ |
 | **8.5C** | Adaptive block limit (auto-tune batch size) | 🟡 Medium | Prevents RPC errors on dense ranges | ⬜ |
 | **8.5D** | Concurrent `eth_getLogs` (address-chunked) | 🟢 Low | Only needed with 10k+ Safes | ⬜ |
@@ -1828,6 +1831,95 @@ Not needed until the chain has thousands of Safes indexed.
 
 ---
 
+## Phase 8.6 — Configuration Parity — ✅ COMPLETE
+
+> **Goal**: Replace all hardcoded operational values (block limits, lock timeouts, reindex windows) with
+> environment-configurable settings matching Django's `config/settings/base.py`. Enables per-chain tuning
+> without code changes.
+
+### Motivation
+
+Django exposes ~101 environment-configurable settings. The Rust rewrite only had ~19. Critical operational
+knobs — per-indexer block process limits, reorg batch sizes, worker lock timeouts, decoded-tx batch sizes,
+and the ability to disable event publishing during initial sync — were hardcoded in Rust source.
+
+### New Environment Variables
+
+| Env Var | Default | Django Equivalent | Purpose |
+|---------|---------|-------------------|---------|
+| `ETH_EVENTS_BLOCK_PROCESS_LIMIT` | `50_000` | `ETH_EVENTS_BLOCK_PROCESS_LIMIT` | Safe Events indexer: max blocks per cycle |
+| `ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX` | `0` (unlimited) | `ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX` | Hard ceiling (0 = no cap) |
+| `ETH_ERC20_BLOCK_PROCESS_LIMIT` | `5_000` | derived from `ETH_EVENTS_BLOCK_PROCESS_LIMIT` | ERC20 indexer: max blocks per cycle |
+| `ETH_PROXY_BLOCK_PROCESS_LIMIT` | `200_000` | `ETH_EVENTS_BLOCK_PROCESS_LIMIT × 4` | Proxy Factory indexer: max blocks per cycle |
+| `ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT` | `50_000` | `ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT` | InternalTx indexer: max blocks per cycle |
+| `ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT_MAX` | `0` (unlimited) | `ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT_MAX` | Hard ceiling (0 = no cap) |
+| `ETH_REORG_BLOCKS_BATCH` | `250` | `ETH_REORG_BLOCKS_BATCH` | Number of blocks per reorg detection check |
+| `ETH_EVENTS_BLOCKS_TO_REINDEX_AGAIN` | `2` | `ETH_EVENTS_BLOCKS_TO_REINDEX_AGAIN` | Re-scan recent blocks on each Safe Events cycle |
+| `ETH_INTERNAL_TXS_BLOCKS_TO_REINDEX_AGAIN` | `1` | `ETH_INTERNAL_TXS_BLOCKS_TO_REINDEX_AGAIN` | Re-scan recent blocks on each InternalTx cycle |
+| `ETH_EVENTS_UPDATED_BLOCK_BEHIND` | `96` | `ETH_EVENTS_UPDATED_BLOCK_BEHIND` | "almost synced" threshold (indexer tip within N blocks of chain head) |
+| `ETH_INTERNAL_TX_DECODED_PROCESS_BATCH` | `500` | `ETH_INTERNAL_TX_DECODED_PROCESS_BATCH` | Max decoded TXs to process per worker cycle |
+| `TASK_LOCK_TIMEOUT_SECS` | `900` | `CELERY_TASK_LOCK_TIMEOUT` | Distributed lock TTL for all worker jobs |
+| `DISABLE_SERVICE_EVENTS` | `false` | Not in Django (manual toggle) | Skip AMQP publishing entirely (useful during initial sync) |
+
+### Files Changed
+
+| File | Changes |
+|------|---------|
+| `crates/common/src/config.rs` | Added 14 new fields to `AppConfig`, `parse_env_u64()` helper, `test_default()` constructor |
+| `crates/worker/src/jobs/indexing.rs` | All 6 indexer jobs read limits/timeouts from config instead of hardcoded values |
+| `crates/worker/src/jobs/processing.rs` | Batch limit from config, lock timeout from config |
+| `crates/worker/src/jobs/cleanup.rs` | Lock timeouts from config |
+| `crates/worker/src/jobs/tokens.rs` | Lock timeouts from config |
+| `crates/worker/src/jobs/analytics.rs` | Lock timeout from config |
+| `crates/api/src/main.rs` | `DISABLE_SERVICE_EVENTS` check before creating EventPublisher |
+| `crates/api/src/test_utils.rs` | Simplified to `AppConfig::test_default()` |
+| `crates/common/src/db.rs` | Test simplified with `test_default()` |
+| `crates/common/src/redis_client.rs` | Test simplified with struct update syntax |
+| `crates/worker/tests/integration_indexing.rs` | `test_config()` simplified |
+| `crates/worker/tests/test_services.rs` | `test_config()` simplified |
+| `crates/api/tests/helpers.rs` | Config simplified |
+
+### `AppConfig::test_default()`
+
+Added a convenience constructor so tests don't need to specify all 30+ fields:
+
+```rust
+impl AppConfig {
+    pub fn test_default() -> Self {
+        Self {
+            database_url: "postgres://postgres:postgres@localhost:5433/safe_tx_test".into(),
+            redis_url: "redis://localhost:6380".into(),
+            ethereum_node_url: "http://localhost:8545".into(),
+            ..Self::from_env()  // fills all other fields from env or defaults
+        }
+    }
+}
+```
+
+### `parse_env_u64()` helper
+
+Supports underscored numeric values (e.g., `50_000`) for readability in env vars:
+
+```rust
+fn parse_env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.replace('_', "").parse::<u64>().unwrap_or(default))
+        .unwrap_or(default)
+}
+```
+
+### Phase 8.6 Exit Criteria — ✅ All Met
+
+| Gate | Criterion | Status |
+|------|-----------|--------|
+| Parity | All Django-equivalent operational settings are env-configurable | ✅ |
+| No hardcoded values | Zero magic numbers remain in worker/indexer jobs | ✅ |
+| Tests pass | 434 non-config tests pass (1 pre-existing flaky config test excluded) | ✅ |
+| Test ergonomics | `AppConfig::test_default()` used by all 5 test sites | ✅ |
+
+---
+
 ## Phase 9 — Production Hardening & Shadow Comparison — ⬜ NOT STARTED
 
 **Goal**: The Rust service is production-ready and provably produces identical output to the Python service across all chains and edge cases.
@@ -1838,7 +1930,7 @@ Work in this order to unblock deployment as early as possible:
 
 | Step | Task | Priority | Effort |
 |------|------|----------|--------|
-| **9.0** | Fix 7 open API parity bugs (BUG-M1 through BUG-O3) | 🔴 High | 1–2 days |
+| **9.0** | ~~Fix 7 API parity bugs (BUG-M1 through BUG-O3)~~ | ✅ Done | — |
 | **9.1** | Dockerfile + docker-compose.prod.yml | 🔴 High | 1 day |
 | **9.2** | GitHub Actions CI (`cargo test`, `clippy`, `fmt`) | 🔴 High | 0.5 day |
 | **9.3** | CORS + request logging middleware | 🟡 Medium | 0.5 day |
@@ -1849,19 +1941,10 @@ Work in this order to unblock deployment as early as possible:
 | **9.8** | Shadow mode deployment + comparison tooling | 🟢 Low | 2–3 days |
 | **9.9** | Performance benchmarks (criterion) | 🟢 Low | 1 day |
 
-### 9.0 Fix API Parity Bugs
+### 9.0 Fix API Parity Bugs — ✅ COMPLETE
 
-These must be resolved before shadow comparison is meaningful:
-
-| Bug | Fix Required |
-|-----|-------------|
-| BUG-M1 | Serialize timestamps with `Z` suffix instead of `+00:00` in `multisig_txs.rs` |
-| BUG-M2 | `safeTxGas`/`baseGas` must serialize as integers, not strings |
-| BUG-M3 | JOIN `ethereum_tx` + `ethereum_block` for executed multisig tx fields (`executionDate`, `blockNumber`, `executor`, `ethGasPrice`, `gasUsed`, `fee`, `confirmationsRequired`) |
-| BUG-O1 | Wrap `/owners/{addr}/safes/` response in `{ "safes": [...] }` |
-| BUG-O2 | Use block timestamp for `created` field, not `chrono::Utc::now()` |
-| BUG-O3 | Add `masterCopy`, `setupData`, `saltNonce`, `dataDecoded`, `factoryAddress` to creation response |
-| BUG-O4 | Data gap — not a code bug, requires indexed data to resolve |
+All 6 code bugs fixed (BUG-M1, M2, M3, O1, O2, O3). BUG-O4 is a data gap (not a code bug).
+See `memory/parity_bugs.md` and `PARITY_CHECK.md` for details.
 
 ### 9.1 Docker Production Build
 
@@ -1944,7 +2027,7 @@ fn bench_safe_tx_hash(c: &mut Criterion) { /* compute hash 1000 times */ }
 
 | Gate | Criterion |
 |------|-----------|
-| Parity bugs | All BUG-M* and BUG-O* resolved (except data-gap BUG-O4) |
+| Parity bugs | ✅ All BUG-M* and BUG-O* resolved (except data-gap BUG-O4) |
 | Shadow parity | <0.1% response divergence across 10,000 sampled requests |
 | Indexing parity | Rust and Python DB state identical after indexing same 10,000 blocks |
 | Performance | Indexing throughput ≥3× Python baseline |
@@ -2035,4 +2118,4 @@ api ─────────────────────────�
 
 ---
 
-*Plan authored: 2026-03-03. Last updated: 2026-03-06 — reflects Phase 0–8 completion (566 unit tests pass + 223 integration ignored), Phase 9 (production hardening) next.*
+*Plan authored: 2026-03-03. Last updated: 2026-03-06 — reflects Phase 0–8.6 completion (566 unit tests pass + 223 integration ignored), Phase 9 (production hardening) next.*

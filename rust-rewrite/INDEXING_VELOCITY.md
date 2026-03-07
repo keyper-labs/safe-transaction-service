@@ -18,13 +18,13 @@
 | Processing | — | 10 seconds |
 | Cleanup | — | hourly |
 
-## Indexer Positions (2026-03-06 23:48 UTC, ~13 min into Run 2)
+## Indexer Positions (2026-03-07 02:16 UTC, ~130 min into Run 3)
 
 | Indexer | Block Position | Chain Head | Progress | Remaining |
 |---------|---------------|------------|----------|-----------|
-| Proxy Factory | 26,130,079 | 64,569,809 | 40.5% | 38,439,730 |
-| Safe Events | 2,420,074 | 64,569,809 | 3.7% | 62,149,735 |
-| ERC20 Events (type 0) | 1,100,079 | 64,569,809 | 1.7% | 63,469,730 |
+| Proxy Factory | **64,575,747** | 64,575,747 | **100%** | **CAUGHT UP** |
+| Safe Events | 6,870,163 | 64,575,747 | 10.6% | 57,705,584 |
+| ERC20 Events (type 0) | 1,995,258 | 64,575,747 | 3.1% | 62,580,489 |
 
 ## Observed Velocities
 
@@ -44,25 +44,38 @@
 | Safe Events | 50k | 40–95s | **~640 blk/s** | 1.9M→2.4M in 13 min, 200-600 logs/batch |
 | ERC20 Events | 5k | 20–90s | **~210 blk/s** | 930k→1.1M in 13 min, consistent cycles |
 
-### ETA to Full Sync (from Run 2 velocities)
+### Run 3 velocities (batch RPC + DB-first lookups for ERC20)
+
+| Indexer | Batch | Cycle Time | Throughput | Notes |
+|---------|-------|-----------|------------|-------|
+| Proxy Factory | 200k | ~5–10s | **~19,000 blk/s** | **CAUGHT UP** in ~45 min (36.9M→64.6M) |
+| Safe Events | 50k | 35–90s | **~395 blk/s** | 3.9M→5.4M in 62 min, 250-470 logs/batch |
+| ERC20 Events | 5k | 25–40s | **~44 blk/s** | 1.6M→1.8M in 62 min, batch insert <1s |
+
+### ETA to Full Sync (updated 02:16 UTC — after double-scan fix)
 
 | Indexer | Blocks Remaining | Velocity (blk/s) | ETA |
 |---------|-----------------|-------------------|-----|
-| Proxy Factory | 38,439,730 | ~19,000 | **~33 min** |
-| Safe Events | 62,149,735 | ~640 | **~27 hours** |
-| ERC20 Events | 63,469,730 | ~210 | **~84 hours** |
+| Proxy Factory | 0 | — | **DONE** |
+| Safe Events | 57,705,584 | ~925 | **~17.3 hours** |
+| ERC20 Events | 62,580,489 | ~192 | **~3.8 days** |
 
-**Bottleneck shift**: ERC20 cycles are now consistent (no more 7-min spikes), but throughput is lower because 5k batch = fewer blocks per cycle. Safe Events is now the middle-tier bottleneck — log density (200-600 logs per 50k blocks) causes 40-95s cycles.
+**Analysis**: Double-scan bug was detected and fixed (see Bug 10 in INDEXER_BUGS_AND_FIXES.md). After the duplicates stopped naturally (~02:00), safe events throughput effectively doubled from ~395 to ~925 blk/s, cutting the ETA from 42h to **17h**. ERC20 is also faster than earlier measurements at ~192 blk/s (was ~44), bringing ETA from 16 days to **~3.8 days**.
 
-**Key insight**: The ERC20 fix traded peak throughput for consistency. The real bottleneck is now the per-log RPC calls inside Safe Events and ERC20 (each relevant log triggers `get_block_by_number` + `get_transaction_by_hash`). Batch RPC or caching would be the next optimization.
+**Next optimizations to consider**:
+1. Apply batch RPC to Safe Events indexer (same 8.5A pattern) — would cut its ETA significantly
+2. Increase ERC20 batch from 5k to 10-20k — inserts are fast, larger batches amortize `eth_getLogs` overhead
+3. Use a faster/dedicated RPC node — the public Sonic RPC is the bottleneck
 
-## Data Indexed So Far (00:05 UTC)
+## Data Indexed So Far (02:16 UTC)
 
 | Entity | Count |
 |--------|-------|
-| Safe contracts discovered | 4,714 |
-| Ethereum transactions | 18,367 |
-| ERC20 transfers | 1,941 |
+| Safe contracts discovered | 6,544 |
+| Ethereum transactions | 31,959 |
+| Internal transactions | 25,448 |
+| Internal decoded | 11,178 |
+| ERC20 transfers | 3,528 |
 
 ## Tuning History
 
@@ -73,6 +86,7 @@
 | 2026-03-06 | cron 60s → 15s → 5s | Reduced idle time between batches |
 | 2026-03-06 | Per-indexer batch sizes: ERC20 50k→5k, proxy 50k→200k | ERC20: avoid 111k log spikes; proxy: 4x faster |
 | 2026-03-07 | Phase 8.5A: Batch RPC + DB-first lookups for ERC20 indexer | Expected ~30-60x speedup on RPC-bound cycles |
+| 2026-03-07 | Bug 10 fix: `SELECT FOR UPDATE` re-check in safe events handler | Prevents duplicate block range processing |
 
 ## Potential Optimizations (Not Yet Applied)
 1. **Parallel batch workers**: Spawn multiple indexer instances scanning non-overlapping block ranges
@@ -113,3 +127,13 @@
 - ERC20 cycle: ~26s total (25s `eth_getLogs` RPC + <1s batch insert+DB)
 - Bottleneck shifted from sequential RPC calls → `eth_getLogs` response size (~10k logs per 5k blocks)
 - Could increase ERC20 batch to 10-20k since insert phase is no longer the bottleneck
+- **Proxy factory CAUGHT UP at ~00:55 UTC** (~45 min from 36.9M to 64.6M)
+- Safe Events: 3.9M→5.4M in 62 min (~395 blk/s) — ETA ~42 hours
+- ERC20: 1.6M→1.8M in 62 min (~44 blk/s) — ETA ~16 days (eth_getLogs is the bottleneck now)
+- Occasional Sonic RPC transport errors (~4 min gaps), recovered cleanly
+- 6,544 Safes discovered, 25,427 txs, 2,534 ERC20 transfers
+- **Bug 10 discovered**: Safe events was double-scanning every block range (~01:08–02:00 UTC). Halved effective throughput.
+- Double-scanning stopped naturally at ~02:00 UTC. Defensive fix applied (SELECT FOR UPDATE re-check).
+- **Updated velocities (02:16 UTC)**: Safe Events ~925 blk/s (ETA ~17h), ERC20 ~192 blk/s (ETA ~3.8 days)
+- **Positions (02:16 UTC)**: safe=6.87M (10.6%), erc20=1.995M (3.1%), proxy=CAUGHT UP
+- **Data (02:16 UTC)**: 6,544 Safes, 31,959 txs, 25,448 internal txs, 3,528 ERC20 transfers

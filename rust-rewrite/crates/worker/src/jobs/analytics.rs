@@ -48,7 +48,7 @@ pub async fn transactions_per_safe_app(
     let lock = DistributedLock::new(
         state.redis.clone(),
         "transactions_per_safe_app",
-        Duration::from_secs(1800),
+        Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock
         .run_exclusive(|| async {

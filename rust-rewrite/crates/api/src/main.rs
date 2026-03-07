@@ -26,11 +26,16 @@ async fn main() -> anyhow::Result<()> {
 
     let db = common::db::create_pool(&config).await?;
 
-    let event_publisher = EventPublisher::new(
-        config.events_queue_url.as_deref(),
-        config.events_queue_exchange_name.clone(),
-    )
-    .await?;
+    let event_publisher = if config.disable_service_events {
+        tracing::info!("Event publishing disabled (DISABLE_SERVICE_EVENTS=true)");
+        EventPublisher::disabled()
+    } else {
+        EventPublisher::new(
+            config.events_queue_url.as_deref(),
+            config.events_queue_exchange_name.clone(),
+        )
+        .await?
+    };
 
     let app_state = state::AppState::new(db, config, event_publisher);
 

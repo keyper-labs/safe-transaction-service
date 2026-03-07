@@ -60,24 +60,7 @@ pub async fn seed_db(pool: &PgPool) {
 
 /// Build a Router wired to the given pool, ready for `oneshot`.
 pub async fn test_app(pool: PgPool) -> Router {
-    let config = AppConfig {
-        database_url: String::new(),
-        ethereum_node_url: None,
-        ethereum_tracing_node_url: None,
-        eth_l2_network: true,
-        eth_reorg_blocks: 10,
-        celery_broker_url: None,
-        events_queue_url: None,
-        events_queue_exchange_name: "safe-transactions".into(),
-        redis_url: "redis://localhost:6380".into(),
-        db_min_conns: 1,
-        db_max_conns: 5,
-        db_statement_timeout_ms: 60000,
-        debug: false,
-        tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
-        chain_id: "1".to_string(),
-        enable_analytics: false,
-    };
+    let config = AppConfig::test_default();
     let state = api::state::AppState::new(pool, config, EventPublisher::disabled());
     api::routes::router().with_state(state)
 }

@@ -6,28 +6,94 @@ use crate::errors::AppError;
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    // ── Database & Redis ─────────────────────────────────────────────────
     pub database_url: String,
-    pub ethereum_node_url: Option<String>,
-    pub ethereum_tracing_node_url: Option<String>,
-    pub eth_l2_network: bool,
-    pub eth_reorg_blocks: u64,
-    pub celery_broker_url: Option<String>,
-    pub events_queue_url: Option<String>,
-    pub events_queue_exchange_name: String,
     pub redis_url: String,
     pub db_min_conns: u32,
     pub db_max_conns: u32,
     pub db_statement_timeout_ms: i64,
-    pub debug: bool,
-    pub tokens_logo_base_uri: String,
+
+    // ── Blockchain / RPC ─────────────────────────────────────────────────
+    pub ethereum_node_url: Option<String>,
+    pub ethereum_tracing_node_url: Option<String>,
+    pub eth_l2_network: bool,
     /// Chain ID for event publishing (e.g. "1" for mainnet).
     pub chain_id: String,
-    /// Enable analytics endpoints and background jobs (from `ENABLE_ANALYTICS`).
+
+    // ── Indexing — block process limits ───────────────────────────────────
+    /// Initial block batch for Safe events indexer (L2 mode).
+    /// Django: `ETH_EVENTS_BLOCK_PROCESS_LIMIT` (default 50).
+    pub eth_events_block_process_limit: u64,
+    /// Max block batch for events; 0 = unlimited.
+    /// Django: `ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX` (default 0).
+    pub eth_events_block_process_limit_max: u64,
+    /// Initial block batch for ERC20/721 Transfer events.
+    /// Custom (not in Django — Django uses `ETH_EVENTS_BLOCK_PROCESS_LIMIT` for all).
+    pub eth_erc20_block_process_limit: u64,
+    /// Initial block batch for ProxyFactory events.
+    /// Custom (not in Django).
+    pub eth_proxy_block_process_limit: u64,
+    /// Initial block batch for internal tx indexer (L1 tracing mode).
+    /// Django: `ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT` (default 10_000).
+    pub eth_internal_txs_block_process_limit: u64,
+    /// Max block batch for internal tx; 0 = unlimited.
+    /// Django: `ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT_MAX` (default 0).
+    pub eth_internal_txs_block_process_limit_max: u64,
+
+    // ── Indexing — reorg & safety ────────────────────────────────────────
+    /// Confirmations before a block is considered final.
+    /// Django: `ETH_REORG_BLOCKS` (default 200 L2, 10 L1).
+    pub eth_reorg_blocks: u64,
+    /// Blocks checked per reorg detection batch.
+    /// Django: `ETH_REORG_BLOCKS_BATCH` (default 250).
+    pub eth_reorg_blocks_batch: u64,
+    /// Blocks to re-scan when near chain head (events indexer).
+    /// Django: `ETH_EVENTS_BLOCKS_TO_REINDEX_AGAIN` (default 2).
+    pub eth_events_blocks_to_reindex_again: u64,
+    /// Blocks to re-scan when near chain head (internal tx indexer).
+    /// Django: `ETH_INTERNAL_TXS_BLOCKS_TO_REINDEX_AGAIN` (default 1).
+    pub eth_internal_txs_blocks_to_reindex_again: u64,
+    /// Block distance considered "almost synced".
+    /// Django: `ETH_EVENTS_UPDATED_BLOCK_BEHIND` (default 96).
+    pub eth_events_updated_block_behind: u64,
+
+    // ── Processing ───────────────────────────────────────────────────────
+    /// Batch size for decoded transaction processing.
+    /// Django: `ETH_INTERNAL_TX_DECODED_PROCESS_BATCH` (default 500).
+    pub eth_internal_tx_decoded_process_batch: i64,
+
+    // ── Worker — lock & timing ───────────────────────────────────────────
+    /// Default lock timeout for worker tasks (seconds).
+    /// Django: `CELERY_TASK_LOCK_TIMEOUT` (default 900).
+    pub task_lock_timeout_secs: u64,
+
+    // ── Events / messaging ───────────────────────────────────────────────
+    pub celery_broker_url: Option<String>,
+    pub events_queue_url: Option<String>,
+    pub events_queue_exchange_name: String,
+    /// Disable AMQP event publishing (useful during initial sync).
+    /// Django: `DISABLE_SERVICE_EVENTS` (default false).
+    pub disable_service_events: bool,
+
+    // ── Token metadata ───────────────────────────────────────────────────
+    pub tokens_logo_base_uri: String,
+
+    // ── Feature flags ────────────────────────────────────────────────────
+    pub debug: bool,
+    /// Enable analytics endpoints and background jobs.
+    /// Django: `ENABLE_ANALYTICS` (default false).
     pub enable_analytics: bool,
 }
 
 fn parse_bool(val: &str) -> bool {
     matches!(val.to_lowercase().as_str(), "1" | "true" | "yes")
+}
+
+fn parse_env_u64(key: &str, default: u64) -> u64 {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.replace('_', "").parse().ok())
+        .unwrap_or(default)
 }
 
 impl AppConfig {
@@ -87,24 +153,103 @@ impl AppConfig {
             .map(|v| parse_bool(&v))
             .unwrap_or(false);
 
+        // ── Indexing — block process limits ──────────────────────────────
+        let eth_events_block_process_limit = parse_env_u64("ETH_EVENTS_BLOCK_PROCESS_LIMIT", 50_000);
+        let eth_events_block_process_limit_max = parse_env_u64("ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX", 0);
+        let eth_erc20_block_process_limit = parse_env_u64("ETH_ERC20_BLOCK_PROCESS_LIMIT", 5_000);
+        let eth_proxy_block_process_limit = parse_env_u64("ETH_PROXY_BLOCK_PROCESS_LIMIT", 200_000);
+        let eth_internal_txs_block_process_limit = parse_env_u64("ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT", 50_000);
+        let eth_internal_txs_block_process_limit_max = parse_env_u64("ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT_MAX", 0);
+
+        // ── Indexing — reorg & safety ────────────────────────────────────
+        let eth_reorg_blocks_batch = parse_env_u64("ETH_REORG_BLOCKS_BATCH", 250);
+        let eth_events_blocks_to_reindex_again = parse_env_u64("ETH_EVENTS_BLOCKS_TO_REINDEX_AGAIN", 2);
+        let eth_internal_txs_blocks_to_reindex_again = parse_env_u64("ETH_INTERNAL_TXS_BLOCKS_TO_REINDEX_AGAIN", 1);
+        let eth_events_updated_block_behind = parse_env_u64("ETH_EVENTS_UPDATED_BLOCK_BEHIND", 96);
+
+        // ── Processing ───────────────────────────────────────────────────
+        let eth_internal_tx_decoded_process_batch = env::var("ETH_INTERNAL_TX_DECODED_PROCESS_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(500i64);
+
+        // ── Worker lock timeout ──────────────────────────────────────────
+        let task_lock_timeout_secs = parse_env_u64("CELERY_TASK_LOCK_TIMEOUT", 900);
+
+        // ── Events ───────────────────────────────────────────────────────
+        let disable_service_events = env::var("DISABLE_SERVICE_EVENTS")
+            .map(|v| parse_bool(&v))
+            .unwrap_or(false);
+
         Ok(Self {
             database_url,
-            ethereum_node_url,
-            ethereum_tracing_node_url,
-            eth_l2_network,
-            eth_reorg_blocks,
-            celery_broker_url,
-            events_queue_url,
-            events_queue_exchange_name,
             redis_url,
             db_min_conns,
             db_max_conns,
             db_statement_timeout_ms,
-            debug,
-            tokens_logo_base_uri,
+            ethereum_node_url,
+            ethereum_tracing_node_url,
+            eth_l2_network,
             chain_id,
+            eth_events_block_process_limit,
+            eth_events_block_process_limit_max,
+            eth_erc20_block_process_limit,
+            eth_proxy_block_process_limit,
+            eth_internal_txs_block_process_limit,
+            eth_internal_txs_block_process_limit_max,
+            eth_reorg_blocks,
+            eth_reorg_blocks_batch,
+            eth_events_blocks_to_reindex_again,
+            eth_internal_txs_blocks_to_reindex_again,
+            eth_events_updated_block_behind,
+            eth_internal_tx_decoded_process_batch,
+            task_lock_timeout_secs,
+            celery_broker_url,
+            events_queue_url,
+            events_queue_exchange_name,
+            disable_service_events,
+            tokens_logo_base_uri,
+            debug,
             enable_analytics,
         })
+    }
+}
+
+impl AppConfig {
+    /// Sensible defaults for tests. Callers can override individual fields
+    /// using struct update syntax: `AppConfig { debug: true, ..AppConfig::test_default() }`.
+    pub fn test_default() -> Self {
+        Self {
+            database_url: "postgres://postgres:postgres@localhost:5433/safe_tx_test".to_string(),
+            redis_url: "redis://localhost:6380".to_string(),
+            db_min_conns: 1,
+            db_max_conns: 5,
+            db_statement_timeout_ms: 60000,
+            ethereum_node_url: None,
+            ethereum_tracing_node_url: None,
+            eth_l2_network: true,
+            chain_id: "1".to_string(),
+            eth_events_block_process_limit: 50_000,
+            eth_events_block_process_limit_max: 0,
+            eth_erc20_block_process_limit: 5_000,
+            eth_proxy_block_process_limit: 200_000,
+            eth_internal_txs_block_process_limit: 50_000,
+            eth_internal_txs_block_process_limit_max: 0,
+            eth_reorg_blocks: 10,
+            eth_reorg_blocks_batch: 250,
+            eth_events_blocks_to_reindex_again: 2,
+            eth_internal_txs_blocks_to_reindex_again: 1,
+            eth_events_updated_block_behind: 96,
+            eth_internal_tx_decoded_process_batch: 500,
+            task_lock_timeout_secs: 900,
+            celery_broker_url: None,
+            events_queue_url: None,
+            events_queue_exchange_name: "amq.fanout".to_string(),
+            disable_service_events: false,
+            tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
+            debug: false,
+            enable_analytics: false,
+        }
     }
 }
 
