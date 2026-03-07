@@ -23,16 +23,18 @@ use common::repositories::{
 
 // ── Transfer response ────────────────────────────────────────────────────────
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferResponse {
     #[serde(rename = "type")]
+    #[schema(rename = "type")]
     pub transfer_type: String,
     pub execution_date: String,
     pub block_number: i32,
     pub transaction_hash: String,
     pub to: Option<String>,
     #[serde(rename = "from")]
+    #[schema(rename = "from")]
     pub from: String,
     pub value: Option<String>,
     pub token_id: Option<String>,
@@ -81,6 +83,20 @@ fn transfer_row_to_response(
 
 // ── Transfer handlers ────────────────────────────────────────────────────────
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/safes/{address}/transfers/",
+    tag = "transfers",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated transfer list", body = Object),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn list_transfers(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -110,6 +126,20 @@ pub async fn list_transfers(
     (StatusCode::OK, Json(page)).into_response()
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/safes/{address}/incoming-transfers/",
+    tag = "transfers",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated incoming transfer list", body = Object),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn list_incoming_transfers(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -144,7 +174,7 @@ pub async fn list_incoming_transfers(
 
 // ── Module transactions ───────────────────────────────────────────────────────
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ModuleTransactionResponse {
     pub safe: String,
@@ -159,6 +189,20 @@ pub struct ModuleTransactionResponse {
     pub modified: String,
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/safes/{address}/module-transactions/",
+    tag = "transactions",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated module transaction list", body = Object),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn list_module_txs(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -269,6 +313,20 @@ pub enum AllTxItem {
     Ethereum(EthereumTxWithTransfersResponse),
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/safes/{address}/all-transactions/",
+    tag = "transactions",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated list of all transaction types", body = Object),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn all_transactions(
     State(state): State<AppState>,
     Path(address): Path<String>,

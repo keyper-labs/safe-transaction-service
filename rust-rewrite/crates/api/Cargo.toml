@@ -28,6 +28,10 @@ hex              = { workspace = true }
 k256             = { workspace = true }
 chrono           = { workspace = true }
 indexer          = { path = "../indexer" }
+metrics          = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+utoipa            = { workspace = true }
+utoipa-swagger-ui = { workspace = true }
 
 [dev-dependencies]
 tower       = { workspace = true }

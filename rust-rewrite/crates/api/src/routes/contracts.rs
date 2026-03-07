@@ -16,15 +16,16 @@ use common::repositories::contract::{ContractAbiRepo, ContractRepo};
 
 // ─── Response types ──────────────────────────────────────────────────────────
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ContractAbiResponse {
+    #[schema(value_type = Object)]
     pub abi: serde_json::Value,
     pub description: String,
     pub relevance: i16,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ContractResponse {
     pub address: String,
@@ -71,6 +72,20 @@ pub struct ContractListParams {
 // ─── Handlers ────────────────────────────────────────────────────────────────
 
 /// GET /api/v1/contracts/ — paginated contract list
+#[utoipa::path(
+    get,
+    path = "/api/v1/contracts/",
+    tag = "contracts",
+    params(
+        ("trustedForDelegateCall" = Option<bool>, Query, description = "Filter by trusted for delegate call"),
+        ("ordering" = Option<String>, Query, description = "Ordering field (address, name, -address, -name)"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated contract list", body = Object)
+    )
+)]
 pub async fn list_contracts(
     State(state): State<AppState>,
     pagination: LimitOffset,
@@ -115,6 +130,19 @@ pub async fn list_contracts(
 }
 
 /// GET /api/v1/contracts/{address}/ — single contract detail
+#[utoipa::path(
+    get,
+    path = "/api/v1/contracts/{address}/",
+    tag = "contracts",
+    params(
+        ("address" = String, Path, description = "Contract address"),
+    ),
+    responses(
+        (status = 200, description = "Contract detail", body = ContractResponse),
+        (status = 404, description = "Contract not found"),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn get_contract(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -150,7 +178,7 @@ pub async fn get_contract(
 
 // ─── Data Decoder ────────────────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct DataDecoderRequest {
     pub data: String,
     #[serde(default)]
@@ -158,6 +186,17 @@ pub struct DataDecoderRequest {
 }
 
 /// POST /api/v1/data-decoder/ — decode transaction calldata
+#[utoipa::path(
+    post,
+    path = "/api/v1/data-decoder/",
+    tag = "contracts",
+    request_body = DataDecoderRequest,
+    responses(
+        (status = 200, description = "Decoded data", body = Object),
+        (status = 404, description = "Cannot decode data"),
+        (status = 422, description = "Invalid data format"),
+    )
+)]
 pub async fn data_decoder(
     State(state): State<AppState>,
     Json(body): Json<DataDecoderRequest>,

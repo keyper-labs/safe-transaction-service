@@ -1,9 +1,24 @@
+use std::sync::OnceLock;
+
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use sqlx::postgres::PgPoolOptions;
 
 use common::events::EventPublisher;
 use common::AppConfig;
 
 use crate::state::AppState;
+
+static TEST_METRICS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+
+fn get_test_metrics_handle() -> PrometheusHandle {
+    TEST_METRICS_HANDLE
+        .get_or_init(|| {
+            PrometheusBuilder::new()
+                .install_recorder()
+                .expect("failed to install test Prometheus recorder")
+        })
+        .clone()
+}
 
 /// Build an `AppState` suitable for tests that do not touch the database.
 ///
@@ -24,5 +39,5 @@ pub fn test_state() -> AppState {
         .connect_lazy(&config.database_url)
         .unwrap();
 
-    AppState::new(pool, config, EventPublisher::disabled())
+    AppState::new(pool, config, EventPublisher::disabled(), get_test_metrics_handle())
 }

@@ -9,9 +9,13 @@ pub mod safes;
 pub mod tokens;
 pub mod transactions;
 
+use axum::middleware as axum_mw;
 use axum::routing::{delete, get, post};
 use axum::Router;
+use utoipa::OpenApi;
+use utoipa_swagger_ui::SwaggerUi;
 
+use crate::openapi::ApiDoc;
 use crate::state::AppState;
 
 pub fn v1_router() -> Router<AppState> {
@@ -141,7 +145,26 @@ pub fn v1_router() -> Router<AppState> {
 }
 
 pub fn router() -> Router<AppState> {
+    let metrics_route = Router::new().route(
+        "/metrics",
+        get(|state: axum::extract::State<AppState>| async move {
+            state.metrics_handle.render()
+        }),
+    );
+
     Router::new()
+        .merge({
+            let swagger: Router<AppState> = SwaggerUi::new("/swagger-ui")
+                .url("/api-docs/openapi.json", ApiDoc::openapi())
+                .into();
+            swagger
+        })
         .route("/check/", get(health::health_check))
         .nest("/api/v1", v1_router())
+        .merge(metrics_route)
+        .layer(axum_mw::from_fn(
+            crate::middleware::metrics::track_metrics,
+        ))
+        .layer(crate::middleware::cors_layer())
+        .layer(crate::middleware::request_logging_layer())
 }

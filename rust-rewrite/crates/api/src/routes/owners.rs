@@ -18,11 +18,23 @@ use common::repositories::{delegate::DelegateRepo, safe_last_status::SafeLastSta
 
 // ── Safes by owner/module ────────────────────────────────────────────────────
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct SafesResponse {
     pub safes: Vec<String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/owners/{address}/safes/",
+    tag = "owners",
+    params(
+        ("address" = String, Path, description = "Owner address"),
+    ),
+    responses(
+        (status = 200, description = "List of Safe addresses owned by this address", body = SafesResponse),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn safes_by_owner(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -51,6 +63,18 @@ pub async fn safes_by_owner(
     (StatusCode::OK, Json(response)).into_response()
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/modules/{address}/safes/",
+    tag = "owners",
+    params(
+        ("address" = String, Path, description = "Module address"),
+    ),
+    responses(
+        (status = 200, description = "List of Safe addresses using this module", body = SafesResponse),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn safes_by_module(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -89,7 +113,7 @@ pub struct DelegateFilters {
     pub offset: Option<i64>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegateResponse {
     pub safe: Option<String>,
@@ -99,6 +123,20 @@ pub struct DelegateResponse {
     pub expiry_date: Option<String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/delegates/",
+    tag = "delegates",
+    params(
+        ("safe" = Option<String>, Query, description = "Filter by Safe address"),
+        ("delegate" = Option<String>, Query, description = "Filter by delegate address"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated delegate list", body = Object)
+    )
+)]
 pub async fn list_delegates(
     State(state): State<AppState>,
     Query(filters): Query<DelegateFilters>,
@@ -143,7 +181,7 @@ pub async fn list_delegates(
     (StatusCode::OK, Json(page)).into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateDelegateBody {
     pub safe: Option<String>,
@@ -153,6 +191,16 @@ pub struct CreateDelegateBody {
     pub signature: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/delegates/",
+    tag = "delegates",
+    request_body = CreateDelegateBody,
+    responses(
+        (status = 201, description = "Delegate created"),
+        (status = 422, description = "Invalid address or signature"),
+    )
+)]
 pub async fn create_delegate(
     State(state): State<AppState>,
     Json(body): Json<CreateDelegateBody>,
@@ -262,7 +310,7 @@ pub async fn create_delegate(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteDelegateBody {
     pub safe: Option<String>,
@@ -270,6 +318,20 @@ pub struct DeleteDelegateBody {
     pub signature: String,
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/delegates/{delegate_address}/",
+    tag = "delegates",
+    params(
+        ("delegate_address" = String, Path, description = "Delegate address"),
+    ),
+    request_body = DeleteDelegateBody,
+    responses(
+        (status = 204, description = "Delegate deleted"),
+        (status = 404, description = "Delegate not found"),
+        (status = 422, description = "Invalid address or signature"),
+    )
+)]
 pub async fn delete_delegate(
     State(state): State<AppState>,
     Path(delegate_address): Path<String>,

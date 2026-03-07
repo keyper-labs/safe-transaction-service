@@ -18,7 +18,7 @@ use common::repositories::{
     token::TokenRepo,
 };
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SafeInfoResponse {
     pub address: String,
@@ -32,6 +32,19 @@ pub struct SafeInfoResponse {
     pub version: Option<String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/safes/{address}/",
+    tag = "safes",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+    ),
+    responses(
+        (status = 200, description = "Safe info", body = SafeInfoResponse),
+        (status = 404, description = "Safe not found"),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn safe_info(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -113,7 +126,7 @@ pub async fn safe_info(
     (StatusCode::OK, Json(response)).into_response()
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SafeCreationResponse {
     pub created: Option<String>,
@@ -123,7 +136,9 @@ pub struct SafeCreationResponse {
     pub master_copy: Option<String>,
     pub setup_data: Option<String>,
     pub salt_nonce: Option<String>,
+    #[schema(value_type = Object)]
     pub data_decoded: Option<serde_json::Value>,
+    #[schema(value_type = Object)]
     pub user_operation: Option<serde_json::Value>,
 }
 
@@ -225,6 +240,19 @@ fn decode_bytes_value(args: &[u8], offset: usize) -> String {
     format!("0x{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/safes/{address}/creation/",
+    tag = "safes",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+    ),
+    responses(
+        (status = 200, description = "Safe creation info", body = SafeCreationResponse),
+        (status = 404, description = "Safe not found"),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn safe_creation(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -282,7 +310,7 @@ pub async fn safe_creation(
 
 // ── Balance types and handler ────────────────────────────────────────────────
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BalanceTokenInfo {
     pub name: String,
@@ -291,7 +319,7 @@ pub struct BalanceTokenInfo {
     pub logo_uri: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BalanceResponse {
     pub token_address: Option<String>,
@@ -300,6 +328,19 @@ pub struct BalanceResponse {
 }
 
 /// GET /api/v1/safes/{address}/balances/ — ERC-20 balances for a Safe
+#[utoipa::path(
+    get,
+    path = "/api/v1/safes/{address}/balances/",
+    tag = "safes",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+    ),
+    responses(
+        (status = 200, description = "Token balances for this Safe", body = Vec<BalanceResponse>),
+        (status = 404, description = "Safe not found"),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn safe_balances(
     State(state): State<AppState>,
     Path(address): Path<String>,

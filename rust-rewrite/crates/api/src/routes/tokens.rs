@@ -14,10 +14,11 @@ use crate::{
 };
 use common::repositories::token::{TokenFilter, TokenRepo};
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenResponse {
     #[serde(rename = "type")]
+    #[schema(rename = "type")]
     pub token_type: String,
     pub address: String,
     pub name: String,
@@ -69,6 +70,23 @@ impl TokenListParams {
 }
 
 /// GET /api/v1/tokens/ — paginated token list with filtering/search/ordering
+#[utoipa::path(
+    get,
+    path = "/api/v1/tokens/",
+    tag = "tokens",
+    params(
+        ("name" = Option<String>, Query, description = "Filter by token name"),
+        ("address" = Option<String>, Query, description = "Filter by token address"),
+        ("symbol" = Option<String>, Query, description = "Filter by token symbol"),
+        ("search" = Option<String>, Query, description = "Search tokens"),
+        ("ordering" = Option<String>, Query, description = "Ordering field"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated token list", body = Object)
+    )
+)]
 pub async fn list_tokens(
     State(state): State<AppState>,
     pagination: LimitOffset,
@@ -102,6 +120,19 @@ pub async fn list_tokens(
 }
 
 /// GET /api/v1/tokens/{address}/ — single token detail
+#[utoipa::path(
+    get,
+    path = "/api/v1/tokens/{address}/",
+    tag = "tokens",
+    params(
+        ("address" = String, Path, description = "Token address"),
+    ),
+    responses(
+        (status = 200, description = "Token detail", body = TokenResponse),
+        (status = 404, description = "Token not found"),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn get_token(
     State(state): State<AppState>,
     Path(address): Path<String>,

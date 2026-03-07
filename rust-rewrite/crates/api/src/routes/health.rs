@@ -1,6 +1,14 @@
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
+#[utoipa::path(
+    get,
+    path = "/check/",
+    tag = "health",
+    responses(
+        (status = 200, description = "Health check OK")
+    )
+)]
 pub async fn health_check() -> impl IntoResponse {
     (StatusCode::OK, "Ok")
 }

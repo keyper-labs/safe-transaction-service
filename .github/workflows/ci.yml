@@ -1,0 +1,41 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main, "claude/*"]
+    paths: ["rust-rewrite/**"]
+  pull_request:
+    branches: [main]
+    paths: ["rust-rewrite/**"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Lint & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.87"
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust-rewrite -> target"
+
+      - name: Check formatting
+        working-directory: rust-rewrite
+        run: cargo fmt -- --check
+
+      - name: Clippy
+        working-directory: rust-rewrite
+        run: cargo clippy --workspace -- -D warnings
+
+      - name: Run tests
+        working-directory: rust-rewrite
+        run: cargo test --workspace

@@ -23,7 +23,7 @@ use common::repositories::{
 
 // ── Response types ───────────────────────────────────────────────────────────
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmationResponse {
     pub owner: String,
@@ -33,7 +33,7 @@ pub struct ConfirmationResponse {
     pub signature_type: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MultisigTxResponse {
     pub safe: String,
@@ -64,6 +64,7 @@ pub struct MultisigTxResponse {
     pub gas_used: Option<u64>,
     pub fee: Option<String>,
     pub origin: String,
+    #[schema(value_type = Object)]
     pub data_decoded: Option<serde_json::Value>,
     pub confirmations_required: Option<u64>,
     pub trusted: bool,
@@ -306,6 +307,23 @@ pub fn build_multisig_response(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/safes/{address}/multisig-transactions/",
+    tag = "multisig-transactions",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+        ("trusted" = Option<bool>, Query, description = "Filter by trusted status"),
+        ("executed" = Option<bool>, Query, description = "Filter by execution status"),
+        ("ordering" = Option<String>, Query, description = "Ordering field"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated multisig transaction list", body = Object),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn list_multisig_txs(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -363,6 +381,19 @@ pub async fn list_multisig_txs(
     (StatusCode::OK, Json(page)).into_response()
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/multisig-transactions/{safe_tx_hash}/",
+    tag = "multisig-transactions",
+    params(
+        ("safe_tx_hash" = String, Path, description = "Safe transaction hash"),
+    ),
+    responses(
+        (status = 200, description = "Multisig transaction detail", body = MultisigTxResponse),
+        (status = 404, description = "Transaction not found"),
+        (status = 422, description = "Invalid hash"),
+    )
+)]
 pub async fn get_multisig_tx(
     State(state): State<AppState>,
     Path(safe_tx_hash): Path<String>,
@@ -401,6 +432,20 @@ pub async fn get_multisig_tx(
     (StatusCode::OK, Json(response)).into_response()
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/multisig-transactions/{safe_tx_hash}/confirmations/",
+    tag = "multisig-transactions",
+    params(
+        ("safe_tx_hash" = String, Path, description = "Safe transaction hash"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated confirmation list", body = Object),
+        (status = 422, description = "Invalid hash"),
+    )
+)]
 pub async fn list_confirmations(
     State(state): State<AppState>,
     Path(safe_tx_hash): Path<String>,
@@ -444,7 +489,7 @@ pub async fn list_confirmations(
     (StatusCode::OK, Json(page)).into_response()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProposeMultisigTxBody {
     pub to: Option<String>,
@@ -460,9 +505,23 @@ pub struct ProposeMultisigTxBody {
     pub safe_tx_hash: String,
     pub sender: String,
     pub signature: Option<String>,
+    #[schema(value_type = Object)]
     pub origin: Option<serde_json::Value>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/safes/{address}/multisig-transactions/",
+    tag = "multisig-transactions",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+    ),
+    request_body = ProposeMultisigTxBody,
+    responses(
+        (status = 201, description = "Transaction proposed"),
+        (status = 422, description = "Invalid input"),
+    )
+)]
 pub async fn propose_multisig_tx(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -579,12 +638,25 @@ pub async fn propose_multisig_tx(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AddConfirmationBody {
     pub signature: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/multisig-transactions/{safe_tx_hash}/confirmations/",
+    tag = "multisig-transactions",
+    params(
+        ("safe_tx_hash" = String, Path, description = "Safe transaction hash"),
+    ),
+    request_body = AddConfirmationBody,
+    responses(
+        (status = 201, description = "Confirmation added"),
+        (status = 422, description = "Invalid input"),
+    )
+)]
 pub async fn add_confirmation(
     State(state): State<AppState>,
     Path(safe_tx_hash): Path<String>,
@@ -633,13 +705,28 @@ pub async fn add_confirmation(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteTxBody {
     pub sender: String,
     pub signature: String,
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/multisig-transactions/{safe_tx_hash}/",
+    tag = "multisig-transactions",
+    params(
+        ("safe_tx_hash" = String, Path, description = "Safe transaction hash"),
+    ),
+    request_body = DeleteTxBody,
+    responses(
+        (status = 204, description = "Transaction deleted"),
+        (status = 400, description = "Cannot delete executed transaction"),
+        (status = 403, description = "Only proposer can delete"),
+        (status = 404, description = "Transaction not found"),
+    )
+)]
 pub async fn delete_multisig_tx(
     State(state): State<AppState>,
     Path(safe_tx_hash): Path<String>,

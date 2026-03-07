@@ -1,12 +1,27 @@
+use std::sync::OnceLock;
+
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tower::ServiceExt; // for `oneshot`
 
 use common::events::EventPublisher;
 use common::AppConfig;
+
+static TEST_METRICS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+
+fn get_test_metrics_handle() -> PrometheusHandle {
+    TEST_METRICS_HANDLE
+        .get_or_init(|| {
+            PrometheusBuilder::new()
+                .install_recorder()
+                .expect("failed to install test Prometheus recorder")
+        })
+        .clone()
+}
 
 /// Build a real PgPool pointing at the Docker-Compose test database.
 pub async fn test_pool() -> PgPool {
@@ -61,7 +76,7 @@ pub async fn seed_db(pool: &PgPool) {
 /// Build a Router wired to the given pool, ready for `oneshot`.
 pub async fn test_app(pool: PgPool) -> Router {
     let config = AppConfig::test_default();
-    let state = api::state::AppState::new(pool, config, EventPublisher::disabled());
+    let state = api::state::AppState::new(pool, config, EventPublisher::disabled(), get_test_metrics_handle());
     api::routes::router().with_state(state)
 }
 

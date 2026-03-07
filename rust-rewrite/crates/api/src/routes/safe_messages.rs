@@ -53,7 +53,7 @@ fn parse_hash(s: &str) -> Option<Vec<u8>> {
     hex_decode(h)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SafeMessageConfirmationResponse {
     pub created: String,
@@ -63,13 +63,14 @@ pub struct SafeMessageConfirmationResponse {
     pub signature_type: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SafeMessageResponse {
     pub created: String,
     pub modified: String,
     pub safe: String,
     pub message_hash: String,
+    #[schema(value_type = Object)]
     pub message: serde_json::Value,
     pub proposed_by: String,
     pub safe_app_id: Option<i32>,
@@ -136,16 +137,17 @@ fn build_message_response(
 
 // ── Request types ────────────────────────────────────────────────────────────
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSafeMessageBody {
+    #[schema(value_type = Object)]
     pub message: serde_json::Value,
     pub signature: String,
     pub safe_app_id: Option<i32>,
     pub origin: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AddSignatureBody {
     pub signature: String,
@@ -162,6 +164,21 @@ pub struct MessageListParams {
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
 /// GET /api/v1/safes/{address}/messages/
+#[utoipa::path(
+    get,
+    path = "/api/v1/safes/{address}/messages/",
+    tag = "safe-messages",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+        ("ordering" = Option<String>, Query, description = "Ordering field"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated Safe messages", body = Object),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn list_messages(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -207,6 +224,20 @@ pub async fn list_messages(
 }
 
 /// POST /api/v1/safes/{address}/messages/
+#[utoipa::path(
+    post,
+    path = "/api/v1/safes/{address}/messages/",
+    tag = "safe-messages",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+    ),
+    request_body = CreateSafeMessageBody,
+    responses(
+        (status = 201, description = "Message created"),
+        (status = 400, description = "Invalid signature or duplicate message"),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn create_message(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -336,6 +367,18 @@ pub async fn create_message(
 }
 
 /// GET /api/v1/messages/{message_hash}/
+#[utoipa::path(
+    get,
+    path = "/api/v1/messages/{message_hash}/",
+    tag = "safe-messages",
+    params(
+        ("message_hash" = String, Path, description = "Message hash"),
+    ),
+    responses(
+        (status = 200, description = "Safe message detail", body = SafeMessageResponse),
+        (status = 404, description = "Message not found"),
+    )
+)]
 pub async fn get_message(
     State(state): State<AppState>,
     Path(message_hash): Path<String>,
@@ -367,6 +410,20 @@ pub async fn get_message(
 }
 
 /// POST /api/v1/messages/{message_hash}/signatures/
+#[utoipa::path(
+    post,
+    path = "/api/v1/messages/{message_hash}/signatures/",
+    tag = "safe-messages",
+    params(
+        ("message_hash" = String, Path, description = "Message hash"),
+    ),
+    request_body = AddSignatureBody,
+    responses(
+        (status = 201, description = "Signature added"),
+        (status = 400, description = "Invalid signature"),
+        (status = 404, description = "Message not found"),
+    )
+)]
 pub async fn add_signature(
     State(state): State<AppState>,
     Path(message_hash): Path<String>,

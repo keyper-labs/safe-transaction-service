@@ -5,6 +5,7 @@ use apalis::prelude::Data;
 use common::config::AppConfig;
 use common::db::create_pool;
 use indexer::provider::RpcClient;
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use worker::jobs::indexing::{
@@ -12,6 +13,29 @@ use worker::jobs::indexing::{
     WorkerState,
 };
 use worker::worker::build_monitor;
+
+async fn shutdown_signal() -> Result<(), std::io::Error> {
+    let ctrl_c = tokio::signal::ctrl_c();
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        result = ctrl_c => { result?; },
+        _ = terminate => {},
+    }
+
+    info!("received shutdown signal, shutting down gracefully...");
+    Ok(())
+}
 
 /// Simple CLI argument parser for reindex subcommands.
 enum CliCommand {
@@ -95,11 +119,7 @@ async fn main() -> anyhow::Result<()> {
 
             // Run until ctrl-c or SIGTERM
             monitor
-                .run_with_signal(async {
-                    tokio::signal::ctrl_c()
-                        .await
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-                })
+                .run_with_signal(shutdown_signal())
                 .await?;
 
             tracing::info!("worker shut down");

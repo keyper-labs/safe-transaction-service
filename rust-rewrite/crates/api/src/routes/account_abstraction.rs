@@ -28,7 +28,7 @@ fn bd_to_string(bd: &sqlx::types::BigDecimal) -> String {
     bd.to_plain_string()
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SafeOperationConfirmationResponse {
     pub created: String,
@@ -52,7 +52,7 @@ fn confirmation_to_response(
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UserOperationResponse {
     pub ethereum_tx_hash: Option<String>,
@@ -94,7 +94,7 @@ fn user_op_to_response(
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SafeOperationResponse {
     pub created: String,
@@ -167,7 +167,7 @@ fn build_prepared_signature(
     Some(to_hex(&sig_bytes))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SafeOperationWithUserOperationResponse {
     #[serde(flatten)]
@@ -175,7 +175,7 @@ pub struct SafeOperationWithUserOperationResponse {
     pub user_operation: Option<UserOperationResponse>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UserOperationWithSafeOperationResponse {
     #[serde(flatten)]
@@ -203,6 +203,19 @@ impl SafeOperationListParams {
 // ─── Handlers ────────────────────────────────────────────────────────────────
 
 /// GET /api/v1/account-abstraction/safe-operations/{hash}/ — single SafeOperation
+#[utoipa::path(
+    get,
+    path = "/api/v1/account-abstraction/safe-operations/{hash}/",
+    tag = "account-abstraction",
+    params(
+        ("hash" = String, Path, description = "Safe operation hash"),
+    ),
+    responses(
+        (status = 200, description = "Safe operation detail", body = SafeOperationWithUserOperationResponse),
+        (status = 404, description = "Safe operation not found"),
+        (status = 422, description = "Invalid hash"),
+    )
+)]
 pub async fn get_safe_operation(
     State(state): State<AppState>,
     Path(hash): Path<String>,
@@ -245,6 +258,22 @@ pub async fn get_safe_operation(
 }
 
 /// GET /api/v1/account-abstraction/safes/{address}/safe-operations/ — paginated list
+#[utoipa::path(
+    get,
+    path = "/api/v1/account-abstraction/safes/{address}/safe-operations/",
+    tag = "account-abstraction",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+        ("executed" = Option<bool>, Query, description = "Filter by execution status"),
+        ("has_confirmations" = Option<bool>, Query, description = "Filter by confirmation presence"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated safe operations list", body = Object),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn list_safe_operations(
     State(state): State<AppState>,
     Path(address): Path<String>,
@@ -313,6 +342,21 @@ pub async fn list_safe_operations(
 }
 
 /// GET /api/v1/account-abstraction/safe-operations/{hash}/confirmations/ — list confirmations
+#[utoipa::path(
+    get,
+    path = "/api/v1/account-abstraction/safe-operations/{hash}/confirmations/",
+    tag = "account-abstraction",
+    params(
+        ("hash" = String, Path, description = "Safe operation hash"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated confirmation list", body = Object),
+        (status = 404, description = "Safe operation not found"),
+        (status = 422, description = "Invalid hash"),
+    )
+)]
 pub async fn list_safe_operation_confirmations(
     State(state): State<AppState>,
     Path(hash): Path<String>,
@@ -365,6 +409,19 @@ pub async fn list_safe_operation_confirmations(
 }
 
 /// GET /api/v1/account-abstraction/user-operations/{hash}/ — single UserOperation
+#[utoipa::path(
+    get,
+    path = "/api/v1/account-abstraction/user-operations/{hash}/",
+    tag = "account-abstraction",
+    params(
+        ("hash" = String, Path, description = "User operation hash"),
+    ),
+    responses(
+        (status = 200, description = "User operation detail", body = UserOperationWithSafeOperationResponse),
+        (status = 404, description = "User operation not found"),
+        (status = 422, description = "Invalid hash"),
+    )
+)]
 pub async fn get_user_operation(
     State(state): State<AppState>,
     Path(hash): Path<String>,
@@ -409,6 +466,20 @@ pub async fn get_user_operation(
 }
 
 /// GET /api/v1/account-abstraction/safes/{address}/user-operations/ — paginated list
+#[utoipa::path(
+    get,
+    path = "/api/v1/account-abstraction/safes/{address}/user-operations/",
+    tag = "account-abstraction",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("offset" = Option<i64>, Query, description = "Pagination offset"),
+    ),
+    responses(
+        (status = 200, description = "Paginated user operations list", body = Object),
+        (status = 422, description = "Invalid address"),
+    )
+)]
 pub async fn list_user_operations(
     State(state): State<AppState>,
     Path(address): Path<String>,

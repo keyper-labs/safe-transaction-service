@@ -8,7 +8,7 @@ use crate::errors::ApiError;
 use crate::state::AppState;
 use common::repositories::indexing::IndexingRepo;
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AboutResponse {
     pub name: String,
@@ -18,13 +18,21 @@ pub struct AboutResponse {
     pub settings: AboutSettings,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AboutSettings {
     pub eth_l2_network: bool,
     pub eth_reorg_blocks: u64,
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/about/",
+    tag = "about",
+    responses(
+        (status = 200, description = "Service info", body = AboutResponse)
+    )
+)]
 pub async fn about(State(state): State<AppState>) -> Json<AboutResponse> {
     Json(AboutResponse {
         name: "Safe Transaction Service".to_string(),
@@ -38,7 +46,7 @@ pub async fn about(State(state): State<AppState>) -> Json<AboutResponse> {
     })
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexingStatusResponse {
     pub current_block_number: Option<i64>,
@@ -47,6 +55,14 @@ pub struct IndexingStatusResponse {
     pub synced: bool,
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/about/indexing/",
+    tag = "about",
+    responses(
+        (status = 200, description = "Indexing status", body = IndexingStatusResponse)
+    )
+)]
 pub async fn indexing_status(State(state): State<AppState>) -> impl IntoResponse {
     let repo = IndexingRepo { pool: &state.db };
     match repo.get_status().await {
@@ -63,7 +79,7 @@ pub async fn indexing_status(State(state): State<AppState>) -> impl IntoResponse
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SingletonResponse {
     pub address: String,
@@ -74,6 +90,14 @@ pub struct SingletonResponse {
     pub l2: bool,
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/about/singletons/",
+    tag = "about",
+    responses(
+        (status = 200, description = "List of master copy singletons", body = Vec<SingletonResponse>)
+    )
+)]
 pub async fn singletons(State(state): State<AppState>) -> impl IntoResponse {
     let query = if state.config.eth_l2_network {
         "SELECT * FROM history_safemastercopy WHERE l2 = true ORDER BY version"
