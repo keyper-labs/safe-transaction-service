@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use sqlx::types::BigDecimal;
@@ -63,9 +63,13 @@ impl Erc20EventsIndexer {
         Ok(rows.into_iter().collect())
     }
 
-    /// Process a batch of Transfer logs:
+    /// Process a batch of Transfer logs using **batch RPC** and **DB-first lookups**:
+    ///
     /// 1. Filter to transfers involving a known Safe.
-    /// 2. Upsert `EthereumBlock`, `EthereumTx`, `ERC20Transfer`, and
+    /// 2. Collect unique block numbers and tx hashes.
+    /// 3. Check DB for already-known blocks/txs — skip RPC for those.
+    /// 4. Batch-fetch unknown blocks and txs in 1–2 RPC calls.
+    /// 5. Insert `EthereumBlock`, `EthereumTx`, `ERC20Transfer`, and
     ///    `SafeRelevantTransaction` rows.
     ///
     /// Returns the number of ERC20Transfer rows inserted.
@@ -104,32 +108,82 @@ impl Erc20EventsIndexer {
             "Erc20EventsIndexer: filtering Transfer events"
         );
 
-        // Dedup block/tx upserts.
+        // ── Step 1: Collect unique block numbers and tx hashes ──
+        let mut needed_blocks: Vec<u64> = Vec::new();
+        let mut needed_tx_hashes: Vec<String> = Vec::new();
         let mut seen_blocks: HashSet<u64> = HashSet::new();
         let mut seen_txs: HashSet<String> = HashSet::new();
 
         for log in &relevant_logs {
             let block_num = parse_hex_u64(&log.block_number).unwrap_or(0);
-
-            // ── Upsert EthereumBlock ──
             if seen_blocks.insert(block_num) {
-                if let Err(e) = self.upsert_block(block_num).await {
-                    warn!(block = block_num, error = %e, "failed to upsert EthereumBlock");
-                }
+                needed_blocks.push(block_num);
             }
-
-            // ── Upsert EthereumTx ──
             if seen_txs.insert(log.transaction_hash.clone()) {
-                if let Err(e) = self.upsert_tx(log, block_num).await {
-                    warn!(tx = %log.transaction_hash, error = %e, "failed to upsert EthereumTx");
+                needed_tx_hashes.push(log.transaction_hash.clone());
+            }
+        }
+
+        // ── Step 2: DB-first lookup — skip RPC for already-known data ──
+        let known_blocks = self.find_known_blocks(&needed_blocks).await?;
+        let known_txs = self.find_known_tx_hashes(&needed_tx_hashes).await?;
+
+        let unknown_blocks: Vec<u64> = needed_blocks
+            .iter()
+            .filter(|b| !known_blocks.contains(b))
+            .copied()
+            .collect();
+        let unknown_tx_hashes: Vec<String> = needed_tx_hashes
+            .iter()
+            .filter(|h| !known_txs.contains(h.as_str()))
+            .cloned()
+            .collect();
+
+        debug!(
+            total_blocks = needed_blocks.len(),
+            known_blocks = known_blocks.len(),
+            to_fetch_blocks = unknown_blocks.len(),
+            total_txs = needed_tx_hashes.len(),
+            known_txs = known_txs.len(),
+            to_fetch_txs = unknown_tx_hashes.len(),
+            "Erc20EventsIndexer: DB-first lookup results"
+        );
+
+        // ── Step 3: Batch-fetch unknown blocks (single RPC call) ──
+        let mut block_timestamps: HashMap<u64, chrono::DateTime<chrono::Utc>> = HashMap::new();
+
+        if !unknown_blocks.is_empty() {
+            let fetched_blocks = self.client.get_blocks_batch(&unknown_blocks).await?;
+            for (block_num, blk) in &fetched_blocks {
+                let ts = self.parse_and_insert_block(*block_num, blk).await;
+                block_timestamps.insert(*block_num, ts);
+            }
+        }
+
+        // Load timestamps for already-known blocks from DB.
+        for &block_num in &known_blocks {
+            if !block_timestamps.contains_key(&block_num) {
+                let ts = self.get_block_timestamp(block_num).await;
+                block_timestamps.insert(block_num, ts);
+            }
+        }
+
+        // ── Step 4: Batch-fetch unknown transactions (single RPC call) ──
+        if !unknown_tx_hashes.is_empty() {
+            let hash_refs: Vec<&str> = unknown_tx_hashes.iter().map(|s| s.as_str()).collect();
+            let fetched_txs = self.client.get_transactions_batch(&hash_refs).await?;
+            for tx in &fetched_txs {
+                if let Err(e) = self.insert_ethereum_tx(tx).await {
+                    warn!(tx = %tx.hash, error = %e, "failed to insert EthereumTx");
                 }
             }
         }
 
-        // ── Insert ERC20Transfer + SafeRelevantTransaction rows ──
+        // ── Step 5: Insert ERC20Transfer + SafeRelevantTransaction rows ──
         let mut inserted = 0usize;
         for log in &relevant_logs {
-            let block_num = parse_hex_u64(&log.block_number).unwrap_or(0) as i32;
+            let block_num = parse_hex_u64(&log.block_number).unwrap_or(0);
+            let block_num_i32 = block_num as i32;
             let log_index = parse_hex_u64(&log.log_index).unwrap_or(0) as i32;
 
             let tx_hash_bytes = hex_to_bytes_or_default(&log.transaction_hash, 32);
@@ -138,8 +192,10 @@ impl Erc20EventsIndexer {
             let to_bytes = address_from_topic(&log.topics[2]);
             let value = parse_uint256_from_data(&log.data);
 
-            // Fetch the block timestamp for the transfer row.
-            let timestamp = self.get_block_timestamp(block_num as u64).await;
+            let timestamp = block_timestamps
+                .get(&block_num)
+                .copied()
+                .unwrap_or_else(chrono::Utc::now);
 
             // ── ERC20Transfer ──
             let result = sqlx::query(
@@ -152,7 +208,7 @@ impl Erc20EventsIndexer {
             )
             .bind(&tx_hash_bytes)
             .bind(timestamp)
-            .bind(block_num)
+            .bind(block_num_i32)
             .bind(&token_addr_bytes)
             .bind(&from_bytes)
             .bind(&to_bytes)
@@ -228,10 +284,59 @@ impl Erc20EventsIndexer {
         Ok(())
     }
 
-    // ── Private helpers ──────────────────────────────────────────────────────
+    // ── Batch helpers (Phase 8.5A) ─────────────────────────────────────────
 
-    async fn upsert_block(&self, block_num: u64) -> Result<(), IndexerError> {
-        let blk = self.client.get_block_by_number(block_num).await?;
+    /// Query DB for block numbers that already exist in `history_ethereumblock`.
+    /// Returns a `HashSet` of known block numbers for fast membership testing.
+    async fn find_known_blocks(&self, block_numbers: &[u64]) -> Result<HashSet<u64>, IndexerError> {
+        if block_numbers.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let nums_i32: Vec<i32> = block_numbers.iter().map(|&n| n as i32).collect();
+        let rows: Vec<i32> = sqlx::query_scalar(
+            "SELECT number FROM history_ethereumblock WHERE number = ANY($1)",
+        )
+        .bind(&nums_i32)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+        Ok(rows.into_iter().map(|n| n as u64).collect())
+    }
+
+    /// Query DB for tx hashes that already exist in `history_ethereumtx`.
+    /// Accepts "0x..." hex strings, returns a `HashSet` of those that exist.
+    async fn find_known_tx_hashes(
+        &self,
+        tx_hashes: &[String],
+    ) -> Result<HashSet<String>, IndexerError> {
+        if tx_hashes.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let hash_bytes: Vec<Vec<u8>> = tx_hashes
+            .iter()
+            .map(|h| hex_to_bytes_or_default(h, 32))
+            .collect();
+        let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT tx_hash FROM history_ethereumtx WHERE tx_hash = ANY($1)",
+        )
+        .bind(&hash_bytes)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+        // Convert back to "0x..." hex for set membership against the original hashes.
+        Ok(rows
+            .into_iter()
+            .map(|b| format!("0x{}", b.iter().map(|byte| format!("{byte:02x}")).collect::<String>()))
+            .collect())
+    }
+
+    /// Parse a batch-fetched `EthBlock` and insert it into `history_ethereumblock`.
+    /// Returns the block timestamp.
+    async fn parse_and_insert_block(
+        &self,
+        block_num: u64,
+        blk: &crate::provider::EthBlock,
+    ) -> chrono::DateTime<chrono::Utc> {
         let hash_bytes = hex_to_bytes_or_default(&blk.hash, 32);
         let parent_bytes = hex_to_bytes_or_default(&blk.parent_hash, 32);
         let ts_secs = u64::from_str_radix(
@@ -243,7 +348,7 @@ impl Erc20EventsIndexer {
         let gas_limit = hex_to_bigdecimal(&blk.gas_limit);
         let gas_used = hex_to_bigdecimal(&blk.gas_used);
 
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             INSERT INTO history_ethereumblock
                 (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
@@ -258,25 +363,26 @@ impl Erc20EventsIndexer {
         .bind(&hash_bytes)
         .bind(&parent_bytes)
         .execute(&self.pool)
-        .await
-        .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+        .await;
 
-        debug!(block = block_num, "upserted EthereumBlock");
-        Ok(())
+        if let Err(e) = result {
+            warn!(block = block_num, error = %e, "failed to insert EthereumBlock");
+        }
+
+        ts
     }
 
-    async fn upsert_tx(&self, log: &EthLog, block_num: u64) -> Result<(), IndexerError> {
-        let tx = self
-            .client
-            .get_transaction_by_hash(&log.transaction_hash)
-            .await?;
-
+    /// Insert a batch-fetched `EthTransaction` into `history_ethereumtx`.
+    async fn insert_ethereum_tx(
+        &self,
+        tx: &crate::provider::EthTransaction,
+    ) -> Result<(), IndexerError> {
         let tx_hash_bytes = hex_to_bytes_or_default(&tx.hash, 32);
         let from_bytes = hex_to_bytes_or_default(&tx.from, 20);
         let to_bytes: Option<Vec<u8>> = tx.to.as_deref().map(|s| hex_to_bytes_or_default(s, 20));
         let data_bytes = hex_to_raw_bytes(&tx.input);
         let tx_block = i32::from_str_radix(tx.block_number.trim_start_matches("0x"), 16)
-            .unwrap_or(block_num as i32);
+            .unwrap_or(0);
         let gas = hex_to_bigdecimal(&tx.gas);
         let nonce = hex_to_bigdecimal(&tx.nonce);
         let value = hex_to_bigdecimal(&tx.value);
@@ -330,11 +436,10 @@ impl Erc20EventsIndexer {
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
-        debug!(tx = %log.transaction_hash, "upserted EthereumTx");
         Ok(())
     }
 
-    /// Fetch the block timestamp from the DB (it was already upserted).
+    /// Fetch the block timestamp from the DB (it was already inserted).
     async fn get_block_timestamp(&self, block_num: u64) -> chrono::DateTime<chrono::Utc> {
         let ts: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
             "SELECT timestamp FROM history_ethereumblock WHERE number = $1",

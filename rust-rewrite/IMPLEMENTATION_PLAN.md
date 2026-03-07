@@ -20,6 +20,7 @@
 | **6** | Secondary Apps | ✅ Complete | See 6.x breakdown |
 | **7** | Event Bus & Real-Time Publishing | ✅ Complete | 17 event types, 24 tests, wired into indexer + API |
 | **8** | Missing Worker Tasks (Celery Parity) | ✅ Complete | 17 total jobs, 53 worker tests, InternalTxIndexer (15 tests) |
+| **8.5** | Indexing Performance Optimization | ⬜ Not started | Batch RPC, DB-first lookups, caches |
 | **9** | Production Hardening | ⬜ Not started | — |
 
 ### Phase 6 Sub-phase Breakdown
@@ -147,15 +148,17 @@ All 10 tests are in `crates/common/tests/db_integration.rs`. They use `#[sqlx::t
 | **6** | Secondary Apps | ✅ Complete | Phase 4 |
 | **7** | Event Bus & Real-Time Publishing | ✅ Complete | Phase 4 |
 | **8** | Missing Worker Tasks (Celery Parity) | ✅ Complete | Phase 5 |
-| **9** | Production Hardening & Shadow Comparison | ⬜ | Phase 3–8 |
+| **8.5** | Indexing Performance Optimization | ⬜ | Phase 8 |
+| **9** | Production Hardening & Shadow Comparison | ⬜ | Phase 3–8.5 |
 
 ### What's Left
 
 1. ~~**Phase 8**~~ — ✅ All 17 worker tasks implemented (full Celery parity)
-2. **Phase 9.0** — Fix 7 API parity bugs (highest priority)
-3. **Phase 9.1–9.2** — Dockerfile + CI (needed for deployment)
-4. **Phase 9.3–9.9** — Middleware, metrics, swagger, shadow mode
-5. *(Deferred)* Etherscan ABI fetching, Account Abstraction (6.1)
+2. **Phase 8.5** — Indexing performance (batch RPC, DB-first lookups, caches) — ERC20 bottleneck fix
+3. **Phase 9.0** — Fix 7 API parity bugs (highest priority)
+4. **Phase 9.1–9.2** — Dockerfile + CI (needed for deployment)
+5. **Phase 9.3–9.9** — Middleware, metrics, swagger, shadow mode
+6. *(Deferred)* Etherscan ABI fetching, Account Abstraction (6.1)
 
 ---
 
@@ -1692,6 +1695,136 @@ Every job uses `DistributedLock` (Redis `SET NX PX`) to prevent parallel executi
 | CLI | `--reindex-master-copies` and `--reindex-erc20` CLI subcommands work | ✅ |
 | Tests | 53 worker tests + 15 InternalTxIndexer tests + 6 analytics tests + 13 token tests | ✅ |
 | Lock safety | All jobs use `DistributedLock` to prevent parallel execution | ✅ |
+
+---
+
+## Phase 8.5 — Indexing Performance Optimization — ⬜ NOT STARTED
+
+> **Motivation**: Live Sonic Mainnet indexing (see `INDEXING_VELOCITY.md`) revealed that the ERC20 indexer
+> is the bottleneck at ~210 blk/s (84-hour ETA to full sync). Root cause: per-log sequential RPC calls.
+> Python achieves much higher throughput by batching RPC calls and caching DB lookups.
+
+**Goal**: Bring ERC20 (and Safe Events) indexing throughput to ≥1,500 blk/s by porting Python's batch-RPC
+and caching patterns, reducing 64M-block Sonic sync from ~84 hours to ~12 hours.
+
+### Problem: Per-Log Sequential RPC Calls
+
+| Operation | Rust (current) | Python |
+|-----------|---------------|--------|
+| `get_block_by_number` | 1 RPC call per unique block (sequential) | 1 batch RPC call for all blocks |
+| `get_transaction_by_hash` | 1 RPC call per unique tx (sequential) | 1 batch RPC call for all txs |
+| `eth_getLogs` | 1 call | 1 call + concurrent via gevent pool (20 workers) |
+| DB check before RPC | None — always calls RPC | DB lookup first — skip RPC if tx already in DB |
+
+With 5,000-block batches on Sonic, ~100 relevant logs across ~50 blocks and ~80 txs means
+**~130 sequential HTTP round-trips** (~100ms each) = **13 seconds of pure RPC latency**.
+Python batches those into **2–3 HTTP requests total**.
+
+### Sub-phases
+
+| Sub | Name | Priority | Impact | Status |
+|-----|------|----------|--------|--------|
+| **8.5A** | Batch RPC + DB-first lookups | 🔴 Critical | ~10x throughput | ⬜ |
+| **8.5B** | In-memory caches (block timestamps, processed logs, Safe addresses) | 🟡 Medium | ~1.5x on top of A | ⬜ |
+| **8.5C** | Adaptive block limit (auto-tune batch size) | 🟡 Medium | Prevents RPC errors on dense ranges | ⬜ |
+| **8.5D** | Concurrent `eth_getLogs` (address-chunked) | 🟢 Low | Only needed with 10k+ Safes | ⬜ |
+
+### 8.5A — Batch RPC + DB-First Lookups
+
+**Files**: `crates/indexer/src/provider.rs`, `crates/indexer/src/indexers/erc20.rs`
+
+**Changes to `RpcClient`** (`provider.rs`):
+
+1. Add `call_raw_batch()` — sends a JSON-RPC batch request (array of calls in single HTTP POST):
+   ```rust
+   pub async fn call_raw_batch(
+       &self,
+       calls: &[(&str, serde_json::Value)],
+   ) -> Result<Vec<serde_json::Value>, IndexerError>
+   ```
+2. Add `get_blocks_batch(block_numbers: &[u64])` — fetches multiple blocks in one HTTP request
+3. Add `get_transactions_batch(tx_hashes: &[&str])` — fetches multiple txs in one HTTP request
+
+**Changes to `Erc20EventsIndexer`** (`erc20.rs`):
+
+Current flow (per-log sequential):
+```
+for each relevant log:
+    upsert_block(block_num)       // 1 RPC: get_block_by_number
+    upsert_tx(tx_hash)            // 1 RPC: get_transaction_by_hash
+    get_block_timestamp(block_num) // 1 DB query
+    INSERT erc20transfer           // 1 DB write
+```
+
+New flow (batch):
+```
+1. Collect unique block_numbers and tx_hashes from all relevant logs
+2. DB check: SELECT tx_hash FROM history_ethereumtx WHERE tx_hash = ANY($1)
+   → filter out already-known txs (skip RPC for these)
+3. DB check: SELECT number FROM history_ethereumblock WHERE number = ANY($1)
+   → filter out already-known blocks
+4. Single batch RPC: get_blocks_batch(unknown_blocks)
+   → INSERT all blocks in one DB transaction
+5. Single batch RPC: get_transactions_batch(unknown_txs)
+   → INSERT all txs in one DB transaction
+6. Build HashMap<block_number, timestamp> from fetched blocks
+7. Bulk INSERT erc20transfer rows (all in one DB transaction)
+```
+
+**Expected impact**: ~130 sequential RPCs → 2–3 batch RPCs per cycle. Cycle time: 20–90s → 3–5s.
+
+### 8.5B — In-Memory Caches
+
+**Block timestamp cache**: `HashMap<u64, DateTime<Utc>>` populated from batch block fetch — eliminates
+per-log `SELECT timestamp FROM history_ethereumblock` queries.
+
+**Processed log cache**: `HashSet<(Vec<u8>, i32)>` keyed on `(tx_hash_bytes, log_index)` with bounded
+size (~40,000 entries, matching Python's `FixedSizeDict`). Skip already-processed logs across cycles.
+
+**Safe address cache**: Cache `HashSet<Vec<u8>>` across cycles with `last_checked` timestamp.
+Only reload new Safes since last check via `SELECT address FROM history_safecontract WHERE created >= $1`.
+
+### 8.5C — Adaptive Block Limit
+
+Port Python's auto-adjustment from `ethereum_indexer.py`:
+
+```
+measure cycle_time:
+    if cycle_time > 30s: batch_size /= 2
+    elif cycle_time > 10s: batch_size -= 20
+    elif cycle_time < 2s: batch_size *= 2
+    elif cycle_time < 5s: batch_size += 20
+on RPC error: batch_size = 1  (minimum safety)
+```
+
+This allows the ERC20 indexer to start with conservative 5k batches and grow to 50k+ on sparse ranges,
+automatically shrinking when log density increases.
+
+### 8.5D — Concurrent `eth_getLogs`
+
+When >1,000 monitored Safes exist, split addresses into chunks and fire concurrent `eth_getLogs` calls
+using `tokio::task::JoinSet`. Equivalent to Python's gevent pool (20 workers, 1,000 addresses/chunk).
+
+Not needed until the chain has thousands of Safes indexed.
+
+### Expected Performance Gains
+
+| Metric | Current | After 8.5A | After 8.5A+B+C |
+|--------|---------|------------|----------------|
+| RPC calls per cycle | ~130 | ~3 | ~3 |
+| Cycle time (5k blocks) | 20–90s | 3–5s | 2–4s |
+| Throughput | ~210 blk/s | ~1,500 blk/s | ~2,000 blk/s |
+| Sonic 64M blocks ETA | ~84 hours | ~12 hours | ~9 hours |
+
+### Phase 8.5 Exit Criteria
+
+| Gate | Criterion |
+|------|-----------|
+| Batch RPC | `call_raw_batch()` sends array of JSON-RPC calls in single HTTP POST |
+| DB-first | ERC20 indexer skips RPC for blocks/txs already in DB |
+| Throughput | ≥1,000 blk/s sustained on Sonic Mainnet ERC20 indexer |
+| Tests | Batch RPC unit tests + updated ERC20 integration tests |
+| No regression | Safe Events and Proxy Factory indexers unaffected |
 
 ---
 

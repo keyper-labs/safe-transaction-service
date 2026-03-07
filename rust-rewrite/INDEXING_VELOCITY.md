@@ -56,14 +56,13 @@
 
 **Key insight**: The ERC20 fix traded peak throughput for consistency. The real bottleneck is now the per-log RPC calls inside Safe Events and ERC20 (each relevant log triggers `get_block_by_number` + `get_transaction_by_hash`). Batch RPC or caching would be the next optimization.
 
-## Data Indexed So Far (23:48 UTC)
+## Data Indexed So Far (00:05 UTC)
 
 | Entity | Count |
 |--------|-------|
-| Safe contracts discovered | 1,552 |
-| Ethereum transactions | 8,529 |
-| Internal transactions | 7,176 |
-| ERC20 transfers | 911 |
+| Safe contracts discovered | 4,714 |
+| Ethereum transactions | 18,367 |
+| ERC20 transfers | 1,941 |
 
 ## Tuning History
 
@@ -73,13 +72,13 @@
 | 2026-03-06 | batch 10,000 → 50,000 | ~5x faster all indexers |
 | 2026-03-06 | cron 60s → 15s → 5s | Reduced idle time between batches |
 | 2026-03-06 | Per-indexer batch sizes: ERC20 50k→5k, proxy 50k→200k | ERC20: avoid 111k log spikes; proxy: 4x faster |
+| 2026-03-07 | Phase 8.5A: Batch RPC + DB-first lookups for ERC20 indexer | Expected ~30-60x speedup on RPC-bound cycles |
 
 ## Potential Optimizations (Not Yet Applied)
 1. **Parallel batch workers**: Spawn multiple indexer instances scanning non-overlapping block ranges
-2. **Larger batches**: 50k → 100k or 200k (risk: RPC timeouts on dense blocks)
-3. **RPC batch requests**: Bundle multiple `eth_getLogs` calls into JSON-RPC batch
-4. **ERC20 skip-ahead**: Skip block ranges with zero known Safes (requires pre-scan)
-5. **Dedicated RPC**: Self-hosted node eliminates rate limits
+2. **ERC20 skip-ahead**: Skip block ranges with zero known Safes (requires pre-scan)
+3. **Dedicated RPC**: Self-hosted node eliminates rate limits
+4. **Batch RPC for Safe Events indexer**: Same pattern as ERC20 8.5A (DB-first + batch RPC)
 
 ---
 
@@ -102,3 +101,15 @@
 - ERC20 fix confirmed: consistent 20-90s cycles, no more 7-min spikes
 - Proxy factory 4x faster: ~19k blk/s vs ~5.8k blk/s before
 - New bottleneck: Safe Events (~27h ETA) and ERC20 (~84h ETA) — both limited by per-log RPC calls
+- **Final positions (00:05 UTC)**: proxy=36.9M (57%), safe=3.9M (6.1%), erc20=1.6M (2.4%)
+- **Data**: 4,714 Safes, 18,367 txs, 1,941 ERC20 transfers
+- **Stopped for**: Phase 8.5A — Batch RPC + DB-first lookups
+
+### Run 3 — 2026-03-07 00:06 UTC (continue from Run 2, batch RPC images)
+- **Config**: same batch sizes + Phase 8.5A (batch RPC + DB-first lookups for ERC20)
+- **Start positions**: proxy=36.9M, safe=3.9M, erc20=1.6M
+- **Changes**: `call_raw_batch()`, `get_blocks_batch()`, `get_transactions_batch()` in provider.rs; `find_known_blocks()`, `find_known_tx_hashes()` in erc20.rs; removed sequential `upsert_block()` / `upsert_tx()`
+- **Result**: Batch RPC confirmed working — insert phase dropped from 20-90s to **<1s**
+- ERC20 cycle: ~26s total (25s `eth_getLogs` RPC + <1s batch insert+DB)
+- Bottleneck shifted from sequential RPC calls → `eth_getLogs` response size (~10k logs per 5k blocks)
+- Could increase ERC20 batch to 10-20k since insert phase is no longer the bottleneck

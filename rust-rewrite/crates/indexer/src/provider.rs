@@ -247,6 +247,160 @@ impl RpcClient {
         Ok(traces)
     }
 
+    /// Send a JSON-RPC **batch** request (multiple calls in a single HTTP POST).
+    ///
+    /// Returns results in the same order as the input calls.
+    /// Individual call errors are returned as `serde_json::Value::Null` in the
+    /// results vector rather than failing the entire batch.
+    pub async fn call_raw_batch(
+        &self,
+        calls: &[(&str, serde_json::Value)],
+    ) -> Result<Vec<serde_json::Value>, IndexerError> {
+        if calls.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // Build array of JSON-RPC request objects.
+        let batch: Vec<serde_json::Value> = calls
+            .iter()
+            .map(|(method, params)| {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": method,
+                    "params": params,
+                    "id": self.id.fetch_add(1, Ordering::Relaxed),
+                })
+            })
+            .collect();
+
+        let resp: serde_json::Value = self
+            .http
+            .post(&self.url)
+            .json(&batch)
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        // The response is an array of results, but the order may not match.
+        // We need to correlate by `id`.
+        let arr = resp
+            .as_array()
+            .ok_or_else(|| IndexerError::Rpc("batch response is not an array".into()))?;
+
+        // Build id → result map.
+        let mut by_id: std::collections::HashMap<u64, serde_json::Value> =
+            std::collections::HashMap::with_capacity(arr.len());
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
+                if item.get("error").is_some() {
+                    by_id.insert(id, serde_json::Value::Null);
+                } else {
+                    by_id.insert(id, item["result"].clone());
+                }
+            }
+        }
+
+        // The IDs were assigned sequentially starting from base_id.
+        // Reconstruct the original order using the batch request IDs.
+        let results: Vec<serde_json::Value> = batch
+            .iter()
+            .map(|req| {
+                let id = req["id"].as_u64().unwrap_or(0);
+                by_id.remove(&id).unwrap_or(serde_json::Value::Null)
+            })
+            .collect();
+
+        Ok(results)
+    }
+
+    /// Fetch multiple blocks in a single batch RPC call.
+    ///
+    /// Returns results in the same order as `block_numbers`.
+    /// Missing/errored blocks are silently skipped (returned as `None`).
+    pub async fn get_blocks_batch(
+        &self,
+        block_numbers: &[u64],
+    ) -> Result<Vec<(u64, EthBlock)>, IndexerError> {
+        if block_numbers.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let calls: Vec<(&str, serde_json::Value)> = block_numbers
+            .iter()
+            .map(|&n| {
+                (
+                    "eth_getBlockByNumber",
+                    serde_json::json!([block_to_hex(n), false]),
+                )
+            })
+            .collect();
+
+        let results = self.call_raw_batch(&calls).await?;
+
+        let mut blocks = Vec::with_capacity(results.len());
+        for (i, result) in results.into_iter().enumerate() {
+            if result.is_null() {
+                continue;
+            }
+            match serde_json::from_value::<EthBlock>(result) {
+                Ok(block) => blocks.push((block_numbers[i], block)),
+                Err(e) => {
+                    tracing::warn!(
+                        block = block_numbers[i],
+                        error = %e,
+                        "batch: failed to parse block"
+                    );
+                }
+            }
+        }
+
+        Ok(blocks)
+    }
+
+    /// Fetch multiple transactions in a single batch RPC call.
+    ///
+    /// Returns successfully parsed transactions. Missing/errored txs are skipped.
+    pub async fn get_transactions_batch(
+        &self,
+        tx_hashes: &[&str],
+    ) -> Result<Vec<EthTransaction>, IndexerError> {
+        if tx_hashes.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let calls: Vec<(&str, serde_json::Value)> = tx_hashes
+            .iter()
+            .map(|hash| {
+                (
+                    "eth_getTransactionByHash",
+                    serde_json::json!([hash]),
+                )
+            })
+            .collect();
+
+        let results = self.call_raw_batch(&calls).await?;
+
+        let mut txs = Vec::with_capacity(results.len());
+        for (i, result) in results.into_iter().enumerate() {
+            if result.is_null() {
+                continue;
+            }
+            match serde_json::from_value::<EthTransaction>(result) {
+                Ok(tx) => txs.push(tx),
+                Err(e) => {
+                    tracing::warn!(
+                        tx = tx_hashes[i],
+                        error = %e,
+                        "batch: failed to parse transaction"
+                    );
+                }
+            }
+        }
+
+        Ok(txs)
+    }
+
     /// Read a storage slot from a contract.
     /// Returns the 32-byte hex value, e.g. "0x0000...0000abcdef...".
     pub async fn get_storage_at(
