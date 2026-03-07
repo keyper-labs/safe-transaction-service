@@ -20,7 +20,7 @@
 | **6** | Secondary Apps | ✅ Complete | See 6.x breakdown |
 | **7** | Event Bus & Real-Time Publishing | ✅ Complete | 17 event types, 24 tests, wired into indexer + API |
 | **8** | Missing Worker Tasks (Celery Parity) | ✅ Complete | 17 total jobs, 53 worker tests, InternalTxIndexer (15 tests) |
-| **8.5** | Indexing Performance Optimization | 🟡 In progress | 8.5A done; 8.5B–D pending |
+| **8.5** | Indexing Performance Optimization | ✅ Complete | Batch RPC, caches, adaptive limits, concurrent getLogs |
 | **8.6** | Configuration Parity | ✅ Complete | 14 new env vars, all hardcoded values replaced |
 | **9** | Production Hardening | 🟡 In progress | 9.0–9.6 done; 9.7–9.9 pending |
 
@@ -149,14 +149,14 @@ All 10 tests are in `crates/common/tests/db_integration.rs`. They use `#[sqlx::t
 | **6** | Secondary Apps | ✅ Complete | Phase 4 |
 | **7** | Event Bus & Real-Time Publishing | ✅ Complete | Phase 4 |
 | **8** | Missing Worker Tasks (Celery Parity) | ✅ Complete | Phase 5 |
-| **8.5** | Indexing Performance Optimization | 🟡 (8.5A done) | Phase 8 |
+| **8.5** | Indexing Performance Optimization | ✅ Complete | Phase 8 |
 | **8.6** | Configuration Parity | ✅ Complete | Phase 8 |
 | **9** | Production Hardening & Shadow Comparison | 🟡 (9.0–9.6 done) | Phase 3–8.6 |
 
 ### What's Left
 
 1. ~~**Phase 8**~~ — ✅ All 17 worker tasks implemented (full Celery parity)
-2. ~~**Phase 8.5**~~ — ✅ 8.5A done (batch RPC + DB-first lookups); 8.5B–D pending
+2. ~~**Phase 8.5**~~ — ✅ All sub-phases complete (batch RPC, caches, adaptive limits, concurrent getLogs)
 3. ~~**Phase 8.6**~~ — ✅ Configuration parity (14 new env vars matching Django settings)
 4. ~~**Phase 9.0**~~ — ✅ All 6 API parity bugs fixed
 5. ~~**Phase 9.1**~~ — ✅ Dockerfile already exists (multi-stage, builder + debian-slim runtime)
@@ -1708,7 +1708,7 @@ Every job uses `DistributedLock` (Redis `SET NX PX`) to prevent parallel executi
 
 ---
 
-## Phase 8.5 — Indexing Performance Optimization — ⬜ NOT STARTED
+## Phase 8.5 — Indexing Performance Optimization — ✅ COMPLETE
 
 > **Motivation**: Live Sonic Mainnet indexing (see `INDEXING_VELOCITY.md`) revealed that the ERC20 indexer
 > is the bottleneck at ~210 blk/s (84-hour ETA to full sync). Root cause: per-log sequential RPC calls.
@@ -1735,9 +1735,9 @@ Python batches those into **2–3 HTTP requests total**.
 | Sub | Name | Priority | Impact | Status |
 |-----|------|----------|--------|--------|
 | **8.5A** | Batch RPC + DB-first lookups | 🔴 Critical | ~10x throughput | ✅ Done |
-| **8.5B** | In-memory caches (block timestamps, processed logs, Safe addresses) | 🟡 Medium | ~1.5x on top of A | ⬜ |
-| **8.5C** | Adaptive block limit (auto-tune batch size) | 🟡 Medium | Prevents RPC errors on dense ranges | ⬜ |
-| **8.5D** | Concurrent `eth_getLogs` (address-chunked) | 🟢 Low | Only needed with 10k+ Safes | ⬜ |
+| **8.5B** | In-memory caches (block timestamps, processed logs, Safe addresses) | 🟡 Medium | ~1.5x on top of A | ✅ Done |
+| **8.5C** | Adaptive block limit (auto-tune batch size) | 🟡 Medium | Prevents RPC errors on dense ranges | ✅ Done |
+| **8.5D** | Concurrent `eth_getLogs` (address-chunked) | 🟢 Low | Only needed with 10k+ Safes | ✅ Done |
 
 ### 8.5A — Batch RPC + DB-First Lookups
 
@@ -2150,4 +2150,4 @@ api ─────────────────────────�
 
 ---
 
-*Plan authored: 2026-03-03. Last updated: 2026-03-07 — reflects Phase 0–9.6 completion (278+ unit tests pass + 223 integration ignored), Phase 9.7–9.9 remaining.*
+*Plan authored: 2026-03-03. Last updated: 2026-03-07 — reflects Phase 0–9.6 + 8.5 completion (all unit tests pass + 223 integration ignored), Phase 9.7–9.9 remaining.*
