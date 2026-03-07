@@ -2410,6 +2410,7 @@ dependencies = [
  "common",
  "hex",
  "num-bigint",
+ "redis",
  "reqwest",
  "safe-protocol",
  "serde",

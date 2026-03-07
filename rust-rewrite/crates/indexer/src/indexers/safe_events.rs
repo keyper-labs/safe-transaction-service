@@ -13,7 +13,7 @@ use crate::{
         hex_to_b256, hex_to_bytes, safe_event_topics, topic0_to_function_name,
         SafeMultiSigTransaction, SafeSetup,
     },
-    provider::{block_to_hex, EthLog, LogFilter, RpcClient},
+    provider::{block_to_hex, EthLog, RpcClient},
 };
 
 /// Indexes Safe L2 events (`SafeSetup`, `ExecutionSuccess`, owner changes, …)
@@ -48,20 +48,31 @@ impl SafeEventsIndexer {
             })
             .collect();
 
-        let filter = LogFilter {
-            from_block: block_to_hex(from_block),
-            to_block: block_to_hex(to_block),
-            address: safe_addresses.to_vec(),
-            topics: vec![serde_json::Value::Array(topic0_list)],
-        };
+        let from_hex = block_to_hex(from_block);
+        let to_hex = block_to_hex(to_block);
+        let topics = vec![serde_json::Value::Array(topic0_list)];
 
-        let logs = self.client.get_logs(&filter).await?;
+        // Use chunked concurrent requests for large address sets
+        // (matches Python's gevent pool: 20 workers, 1000 addresses/chunk)
+        let logs = self
+            .client
+            .get_logs_chunked(
+                &from_hex,
+                &to_hex,
+                &topics,
+                safe_addresses,
+                1000, // chunk_size
+                20,   // max_concurrent
+            )
+            .await?;
+
         debug!(
             indexer = "SafeEvents",
             from = from_block,
             to = to_block,
             safes = safe_addresses.len(),
             count = logs.len(),
+            chunks = (safe_addresses.len() + 999) / 1000,
             "fetched Safe event logs"
         );
         Ok(logs)

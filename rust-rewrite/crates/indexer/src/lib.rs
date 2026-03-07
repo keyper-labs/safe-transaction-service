@@ -1,6 +1,7 @@
 // indexer crate — blockchain scanning engine
 
 pub mod block_range;
+pub mod cache;
 pub mod errors;
 pub mod eth_call;
 pub mod indexers;

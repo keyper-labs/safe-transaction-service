@@ -4,6 +4,7 @@ use anyhow::Context;
 use apalis::prelude::Data;
 use common::config::AppConfig;
 use common::db::create_pool;
+use indexer::cache::{BlockTimestampCache, ProcessedLogCache, SafeAddressCache};
 use indexer::provider::RpcClient;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -104,6 +105,9 @@ async fn main() -> anyhow::Result<()> {
         config: Arc::new(config),
         rpc,
         redis,
+        safe_address_cache: SafeAddressCache::new(),
+        block_timestamp_cache: BlockTimestampCache::default(),
+        processed_log_cache: ProcessedLogCache::default(),
     };
 
     match command {

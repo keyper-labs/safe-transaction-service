@@ -1,4 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use tokio::sync::Semaphore;
 
 use crate::errors::IndexerError;
 
@@ -118,6 +121,16 @@ pub struct RpcClient {
     id: AtomicU64,
 }
 
+impl Clone for RpcClient {
+    fn clone(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            url: self.url.clone(),
+            id: AtomicU64::new(self.id.load(Ordering::Relaxed)),
+        }
+    }
+}
+
 impl RpcClient {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
@@ -172,6 +185,63 @@ impl RpcClient {
             .await?;
         let logs: Vec<EthLog> = serde_json::from_value(result)?;
         Ok(logs)
+    }
+
+    /// Fetch logs for a large address set by splitting into chunks and making
+    /// concurrent requests with bounded parallelism.
+    ///
+    /// When `addresses.len() <= chunk_size`, makes a single request.
+    /// Otherwise splits into chunks and runs up to `max_concurrent` requests in parallel.
+    pub async fn get_logs_chunked(
+        &self,
+        from_block: &str,
+        to_block: &str,
+        topics: &[serde_json::Value],
+        addresses: &[String],
+        chunk_size: usize,
+        max_concurrent: usize,
+    ) -> Result<Vec<EthLog>, IndexerError> {
+        // Single chunk — no concurrency needed
+        if addresses.len() <= chunk_size {
+            let filter = LogFilter {
+                from_block: from_block.to_string(),
+                to_block: to_block.to_string(),
+                address: addresses.to_vec(),
+                topics: topics.to_vec(),
+            };
+            return self.get_logs(&filter).await;
+        }
+
+        // Multiple chunks — concurrent requests
+        let semaphore = Arc::new(Semaphore::new(max_concurrent));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for chunk in addresses.chunks(chunk_size) {
+            let client = self.clone();
+            let sem = Arc::clone(&semaphore);
+            let filter = LogFilter {
+                from_block: from_block.to_string(),
+                to_block: to_block.to_string(),
+                address: chunk.to_vec(),
+                topics: topics.to_vec(),
+            };
+
+            join_set.spawn(async move {
+                let _permit = sem.acquire().await.unwrap();
+                client.get_logs(&filter).await
+            });
+        }
+
+        let mut all_logs = Vec::new();
+        while let Some(result) = join_set.join_next().await {
+            match result {
+                Ok(Ok(logs)) => all_logs.extend(logs),
+                Ok(Err(e)) => return Err(e),
+                Err(e) => return Err(IndexerError::Rpc(format!("task join error: {e}"))),
+            }
+        }
+
+        Ok(all_logs)
     }
 
     /// Fetches a block by number via `eth_getBlockByNumber` (header only, no txs).
@@ -527,6 +597,13 @@ mod tests {
         assert_eq!(trace.trace_address, vec![0, 1]);
         assert!(trace.error.is_none());
         assert_eq!(trace.subtraces, 2);
+    }
+
+    #[test]
+    fn rpc_client_is_clone() {
+        let client = RpcClient::new("http://localhost:8545");
+        let cloned = client.clone();
+        assert_eq!(cloned.url, "http://localhost:8545");
     }
 
     #[test]

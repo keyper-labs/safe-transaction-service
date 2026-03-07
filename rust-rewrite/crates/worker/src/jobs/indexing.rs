@@ -9,6 +9,7 @@ use apalis::prelude::Data;
 use common::config::AppConfig;
 use common::lock::DistributedLock;
 use indexer::block_range::BlockRangeConfig;
+use indexer::cache::{BlockTimestampCache, ProcessedLogCache, SafeAddressCache};
 use indexer::indexers::erc20::Erc20EventsIndexer;
 use indexer::indexers::internal_tx::InternalTxIndexer;
 use indexer::indexers::safe_events::SafeEventsIndexer;
@@ -24,6 +25,12 @@ pub struct WorkerState {
     pub rpc: Option<Arc<RpcClient>>,
     /// Redis client for distributed locking.
     pub redis: redis::Client,
+    /// Cached Safe addresses from `history_safecontract` (incremental refresh).
+    pub safe_address_cache: SafeAddressCache,
+    /// Cached block timestamps (bounded, evicts oldest half when full).
+    pub block_timestamp_cache: BlockTimestampCache,
+    /// Cached processed (tx_hash, log_index) pairs to skip duplicates.
+    pub processed_log_cache: ProcessedLogCache,
 }
 
 impl std::fmt::Debug for WorkerState {
@@ -107,32 +114,31 @@ pub async fn index_safe_events(
             return Ok(());
         };
 
-        // Query known Safe addresses from the database.
-        let addresses: Vec<String> = sqlx::query_scalar(
-            "SELECT encode(address, 'hex') FROM history_safecontract LIMIT 1000",
-        )
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|e| format!("failed to fetch Safe addresses: {e}"))?
-        .into_iter()
-        .map(|hex: String| format!("0x{hex}"))
-        .collect();
+        // Use the in-memory cache for Safe addresses (incremental refresh).
+        let addresses: Vec<String> = state
+            .safe_address_cache
+            .get_hex_addresses(&state.pool)
+            .await
+            .map_err(|e| format!("failed to fetch Safe addresses: {e}"))?;
 
         if addresses.is_empty() {
             tracing::debug!("index_safe_events: no Safe contracts to index");
             return Ok(());
         }
 
+        let mut config = BlockRangeConfig {
+            block_process_limit: state.config.eth_events_block_process_limit,
+            block_process_limit_max: state.config.eth_events_block_process_limit_max,
+            confirmations: state.config.eth_reorg_blocks,
+            blocks_to_reindex_again: state.config.eth_events_blocks_to_reindex_again,
+            updated_blocks_behind: state.config.eth_events_updated_block_behind,
+        };
+        config.load_adaptive_limit(&state.redis, "safe_events").await;
+
         let indexer = SafeEventsIndexer {
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
-            config: BlockRangeConfig {
-                block_process_limit: state.config.eth_events_block_process_limit,
-                block_process_limit_max: state.config.eth_events_block_process_limit_max,
-                confirmations: state.config.eth_reorg_blocks,
-                blocks_to_reindex_again: state.config.eth_events_blocks_to_reindex_again,
-                updated_blocks_behind: state.config.eth_events_updated_block_behind,
-            },
+            config: config.clone(),
         };
 
         // Determine the block range to scan.
@@ -147,10 +153,12 @@ pub async fn index_safe_events(
         .map_err(|e| format!("failed to query safe events last block: {e}"))?;
         let last_scanned = last_scanned.unwrap_or(0) as u64;
 
-        let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
+        let Some((from, to)) = config.next_range(last_scanned, current_block) else {
             tracing::debug!("index_safe_events: already up to date");
             return Ok(());
         };
+
+        let start = std::time::Instant::now();
 
         let logs = indexer
             .find_safe_logs(&addresses, from, to)
@@ -175,12 +183,19 @@ pub async fn index_safe_events(
             return Ok(());
         }
 
-        // Fetch block timestamps per unique block number to avoid redundant RPC calls
+        // Fetch block timestamps per unique block number, checking in-memory cache first.
         let mut block_timestamps = HashMap::new();
         for log in &logs {
             let bn = parse_hex_u64(&log.block_number).unwrap_or(0);
             if !block_timestamps.contains_key(&bn) {
-                block_timestamps.insert(bn, indexer.fetch_block_timestamp(bn).await);
+                let ts = if let Some(cached) = state.block_timestamp_cache.get(bn).await {
+                    cached
+                } else {
+                    let fetched = indexer.fetch_block_timestamp(bn).await;
+                    state.block_timestamp_cache.insert(bn, fetched).await;
+                    fetched
+                };
+                block_timestamps.insert(bn, ts);
             }
         }
 
@@ -209,7 +224,11 @@ pub async fn index_safe_events(
         tx.commit().await
             .map_err(|e| format!("failed to commit transaction: {e}"))?;
 
-        tracing::info!(from, to, logs = logs.len(), processed, "index_safe_events: completed scan");
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        config.adjust_limit(elapsed_ms);
+        config.save_adaptive_limit(&state.redis, "safe_events").await;
+
+        tracing::info!(from, to, logs = logs.len(), processed, elapsed_ms, new_limit = config.block_process_limit, "index_safe_events: completed scan");
         Ok(())
     }).await;
     match result {
@@ -236,16 +255,19 @@ pub async fn index_erc20_events(
             return Ok(());
         };
 
+        let mut config = BlockRangeConfig {
+            block_process_limit: state.config.eth_erc20_block_process_limit,
+            block_process_limit_max: state.config.eth_events_block_process_limit_max,
+            confirmations: state.config.eth_reorg_blocks,
+            blocks_to_reindex_again: state.config.eth_events_blocks_to_reindex_again,
+            updated_blocks_behind: state.config.eth_events_updated_block_behind,
+        };
+        config.load_adaptive_limit(&state.redis, "erc20_events").await;
+
         let indexer = Erc20EventsIndexer {
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
-            config: BlockRangeConfig {
-                block_process_limit: state.config.eth_erc20_block_process_limit,
-                block_process_limit_max: state.config.eth_events_block_process_limit_max,
-                confirmations: state.config.eth_reorg_blocks,
-                blocks_to_reindex_again: state.config.eth_events_blocks_to_reindex_again,
-                updated_blocks_behind: state.config.eth_events_updated_block_behind,
-            },
+            config: config.clone(),
         };
 
         let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
@@ -254,18 +276,32 @@ pub async fn index_erc20_events(
             .await
             .map_err(|e| e.to_string())?;
 
-        let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
+        let Some((from, to)) = config.next_range(last_scanned, current_block) else {
             tracing::debug!("index_erc20_events: already up to date");
             return Ok(());
         };
+
+        let start = std::time::Instant::now();
 
         let logs = indexer
             .find_transfer_logs(from, to)
             .await
             .map_err(|e| e.to_string())?;
 
+        // Use cached Safe addresses + block timestamps + processed log dedup.
+        let safe_addrs = state
+            .safe_address_cache
+            .get_addresses(&state.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+
         let inserted = indexer
-            .process_logs(logs)
+            .process_logs_cached(
+                logs,
+                &safe_addrs,
+                &state.block_timestamp_cache,
+                &state.processed_log_cache,
+            )
             .await
             .map_err(|e| e.to_string())?;
 
@@ -275,7 +311,11 @@ pub async fn index_erc20_events(
             .await
             .map_err(|e| e.to_string())?;
 
-        tracing::info!(from, to, inserted, "index_erc20_events: completed scan");
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        config.adjust_limit(elapsed_ms);
+        config.save_adaptive_limit(&state.redis, "erc20_events").await;
+
+        tracing::info!(from, to, inserted, elapsed_ms, new_limit = config.block_process_limit, "index_erc20_events: completed scan");
         Ok(())
     }).await;
     match result {
@@ -318,15 +358,18 @@ pub async fn index_new_proxies(
             return Ok(());
         }
 
+        let mut config = BlockRangeConfig {
+            block_process_limit: state.config.eth_proxy_block_process_limit,
+            confirmations: state.config.eth_reorg_blocks,
+            ..Default::default()
+        };
+        config.load_adaptive_limit(&state.redis, "proxy_factory").await;
+
         let indexer = ProxyFactoryIndexer {
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             addresses: factory_addresses,
-            config: BlockRangeConfig {
-                block_process_limit: state.config.eth_proxy_block_process_limit,
-                confirmations: state.config.eth_reorg_blocks,
-                ..Default::default()
-            },
+            config: config.clone(),
         };
 
         let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
@@ -341,10 +384,12 @@ pub async fn index_new_proxies(
         .map_err(|e| format!("failed to query proxy factory last block: {e}"))?;
         let last_scanned = last_scanned as u64;
 
-        let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
+        let Some((from, to)) = config.next_range(last_scanned, current_block) else {
             tracing::debug!("index_new_proxies: already up to date");
             return Ok(());
         };
+
+        let start = std::time::Instant::now();
 
         let logs = indexer.find_logs(from, to).await.map_err(|e| e.to_string())?;
         let processed = indexer.process_logs(logs).await.map_err(|e| e.to_string())?;
@@ -358,7 +403,11 @@ pub async fn index_new_proxies(
         .await
         .map_err(|e| format!("failed to update proxy factory scan progress: {e}"))?;
 
-        tracing::info!(from, to, processed, "index_new_proxies: completed scan");
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        config.adjust_limit(elapsed_ms);
+        config.save_adaptive_limit(&state.redis, "proxy_factory").await;
+
+        tracing::info!(from, to, processed, elapsed_ms, new_limit = config.block_process_limit, "index_new_proxies: completed scan");
         Ok(())
     }).await;
     match result {
@@ -438,16 +487,19 @@ pub async fn index_internal_txs(
             return Ok(());
         };
 
+        let mut config = BlockRangeConfig {
+            block_process_limit: state.config.eth_internal_txs_block_process_limit,
+            block_process_limit_max: state.config.eth_internal_txs_block_process_limit_max,
+            confirmations: state.config.eth_reorg_blocks,
+            blocks_to_reindex_again: state.config.eth_internal_txs_blocks_to_reindex_again,
+            ..Default::default()
+        };
+        config.load_adaptive_limit(&state.redis, "internal_txs").await;
+
         let indexer = InternalTxIndexer {
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
-            config: BlockRangeConfig {
-                block_process_limit: state.config.eth_internal_txs_block_process_limit,
-                block_process_limit_max: state.config.eth_internal_txs_block_process_limit_max,
-                confirmations: state.config.eth_reorg_blocks,
-                blocks_to_reindex_again: state.config.eth_internal_txs_blocks_to_reindex_again,
-                ..Default::default()
-            },
+            config: config.clone(),
         };
 
         let addresses = indexer
@@ -466,10 +518,12 @@ pub async fn index_internal_txs(
             .await
             .map_err(|e| e.to_string())?;
 
-        let Some((from, to)) = indexer.config.next_range(last_scanned, current_block) else {
+        let Some((from, to)) = config.next_range(last_scanned, current_block) else {
             tracing::debug!("index_internal_txs: already up to date");
             return Ok(());
         };
+
+        let start = std::time::Instant::now();
 
         let tx_hashes = indexer
             .find_relevant_tx_hashes(&addresses, from, to)
@@ -486,7 +540,11 @@ pub async fn index_internal_txs(
             .await
             .map_err(|e| e.to_string())?;
 
-        tracing::info!(from, to, tx_hashes = tx_hashes.len(), inserted, "index_internal_txs: completed scan");
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        config.adjust_limit(elapsed_ms);
+        config.save_adaptive_limit(&state.redis, "internal_txs").await;
+
+        tracing::info!(from, to, tx_hashes = tx_hashes.len(), inserted, elapsed_ms, new_limit = config.block_process_limit, "index_internal_txs: completed scan");
         Ok(())
     }).await;
     match result {

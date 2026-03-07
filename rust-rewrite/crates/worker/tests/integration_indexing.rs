@@ -65,6 +65,9 @@ fn make_state(pool: sqlx::PgPool, l2: bool, rpc: Option<Arc<RpcClient>>) -> Work
         config: Arc::new(config),
         rpc,
         redis,
+        safe_address_cache: indexer::cache::SafeAddressCache::new(),
+        block_timestamp_cache: indexer::cache::BlockTimestampCache::default(),
+        processed_log_cache: indexer::cache::ProcessedLogCache::default(),
     }
 }
 

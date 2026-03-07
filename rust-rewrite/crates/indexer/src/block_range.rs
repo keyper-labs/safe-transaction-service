@@ -60,6 +60,42 @@ impl BlockRangeConfig {
         };
     }
 
+    /// Load the adaptive limit from Redis. If found, overrides `block_process_limit`.
+    /// On any error (Redis down, key missing, parse failure), silently keeps the default.
+    pub async fn load_adaptive_limit(&mut self, redis: &redis::Client, key: &str) {
+        let Ok(mut conn) = redis.get_multiplexed_async_connection().await else {
+            return;
+        };
+        let redis_key = format!("indexer:adaptive_limit:{key}");
+        if let Ok(Some(val)) = redis::cmd("GET")
+            .arg(&redis_key)
+            .query_async::<Option<String>>(&mut conn)
+            .await
+        {
+            if let Ok(limit) = val.parse::<u64>() {
+                if limit > 0 {
+                    self.block_process_limit = limit;
+                }
+            }
+        }
+    }
+
+    /// Save the current adaptive limit to Redis with a 24-hour TTL.
+    /// Silently ignores errors (Redis down, etc.).
+    pub async fn save_adaptive_limit(&self, redis: &redis::Client, key: &str) {
+        let Ok(mut conn) = redis.get_multiplexed_async_connection().await else {
+            return;
+        };
+        let redis_key = format!("indexer:adaptive_limit:{key}");
+        let _: Result<(), _> = redis::cmd("SET")
+            .arg(&redis_key)
+            .arg(self.block_process_limit.to_string())
+            .arg("EX")
+            .arg(86400)
+            .query_async(&mut conn)
+            .await;
+    }
+
     /// Compute `(from_block, to_block)` for the next scan pass.
     ///
     /// Returns `None` when already up-to-date
@@ -320,5 +356,63 @@ mod tests {
         // Very slow scan → limit halves: 1/2 = 0, but floor is 1
         cfg.adjust_limit(35_000);
         assert_eq!(cfg.block_process_limit, 1);
+    }
+
+    // ── Redis persistence tests ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_load_adaptive_limit_no_redis_uses_default() {
+        // Connect to a port where nothing is listening — should silently fall back.
+        let client = redis::Client::open("redis://127.0.0.1:19999").unwrap();
+        let mut cfg = BlockRangeConfig {
+            block_process_limit: 500,
+            ..Default::default()
+        };
+        cfg.load_adaptive_limit(&client, "nonexistent").await;
+        assert_eq!(cfg.block_process_limit, 500);
+    }
+
+    #[tokio::test]
+    async fn test_save_adaptive_limit_no_redis_is_silent() {
+        let client = redis::Client::open("redis://127.0.0.1:19999").unwrap();
+        let cfg = BlockRangeConfig {
+            block_process_limit: 500,
+            ..Default::default()
+        };
+        // Should not panic or error.
+        cfg.save_adaptive_limit(&client, "nonexistent").await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires Redis on localhost:6380
+    async fn test_adaptive_limit_redis_roundtrip() {
+        let redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".into());
+        let client = redis::Client::open(redis_url).unwrap();
+
+        let key = "test_roundtrip";
+
+        // Save a limit
+        let cfg = BlockRangeConfig {
+            block_process_limit: 1234,
+            ..Default::default()
+        };
+        cfg.save_adaptive_limit(&client, key).await;
+
+        // Load it back into a fresh config with a different default
+        let mut cfg2 = BlockRangeConfig {
+            block_process_limit: 100,
+            ..Default::default()
+        };
+        cfg2.load_adaptive_limit(&client, key).await;
+        assert_eq!(cfg2.block_process_limit, 1234);
+
+        // Clean up
+        if let Ok(mut conn) = client.get_multiplexed_async_connection().await {
+            let _: Result<(), _> = redis::cmd("DEL")
+                .arg(format!("indexer:adaptive_limit:{key}"))
+                .query_async(&mut conn)
+                .await;
+        }
     }
 }

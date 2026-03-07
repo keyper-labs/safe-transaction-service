@@ -6,6 +6,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     block_range::BlockRangeConfig,
+    cache::{BlockTimestampCache, ProcessedLogCache},
     errors::IndexerError,
     provider::{block_to_hex, parse_hex_u64, EthLog, LogFilter, RpcClient},
 };
@@ -63,6 +64,16 @@ impl Erc20EventsIndexer {
         Ok(rows.into_iter().collect())
     }
 
+    /// Convenience wrapper: loads Safe addresses from DB and uses ephemeral caches.
+    /// Prefer `process_logs_cached` when caches are available (worker context).
+    pub async fn process_logs(&self, logs: Vec<EthLog>) -> Result<usize, IndexerError> {
+        let safe_addresses = self.load_safe_addresses().await?;
+        let block_ts_cache = BlockTimestampCache::default();
+        let processed_log_cache = ProcessedLogCache::default();
+        self.process_logs_cached(logs, &safe_addresses, &block_ts_cache, &processed_log_cache)
+            .await
+    }
+
     /// Process a batch of Transfer logs using **batch RPC** and **DB-first lookups**:
     ///
     /// 1. Filter to transfers involving a known Safe.
@@ -73,12 +84,20 @@ impl Erc20EventsIndexer {
     ///    `SafeRelevantTransaction` rows.
     ///
     /// Returns the number of ERC20Transfer rows inserted.
-    pub async fn process_logs(&self, logs: Vec<EthLog>) -> Result<usize, IndexerError> {
+    ///
+    /// Accepts pre-loaded `safe_addresses` and caches to avoid
+    /// redundant DB/RPC calls across indexing cycles.
+    pub async fn process_logs_cached(
+        &self,
+        logs: Vec<EthLog>,
+        safe_addresses: &HashSet<Vec<u8>>,
+        block_ts_cache: &BlockTimestampCache,
+        processed_log_cache: &ProcessedLogCache,
+    ) -> Result<usize, IndexerError> {
         if logs.is_empty() {
             return Ok(0);
         }
 
-        let safe_addresses = self.load_safe_addresses().await?;
         if safe_addresses.is_empty() {
             debug!("Erc20EventsIndexer: no Safe contracts known — nothing to filter against");
             return Ok(0);
@@ -152,19 +171,35 @@ impl Erc20EventsIndexer {
         // ── Step 3: Batch-fetch unknown blocks (single RPC call) ──
         let mut block_timestamps: HashMap<u64, chrono::DateTime<chrono::Utc>> = HashMap::new();
 
-        if !unknown_blocks.is_empty() {
-            let fetched_blocks = self.client.get_blocks_batch(&unknown_blocks).await?;
-            for (block_num, blk) in &fetched_blocks {
-                let ts = self.parse_and_insert_block(*block_num, blk).await;
-                block_timestamps.insert(*block_num, ts);
+        // Check the in-memory cache first for all needed blocks.
+        let mut uncached_unknown: Vec<u64> = Vec::new();
+        for &bn in &unknown_blocks {
+            if let Some(ts) = block_ts_cache.get(bn).await {
+                block_timestamps.insert(bn, ts);
+            } else {
+                uncached_unknown.push(bn);
             }
         }
 
-        // Load timestamps for already-known blocks from DB.
+        if !uncached_unknown.is_empty() {
+            let fetched_blocks = self.client.get_blocks_batch(&uncached_unknown).await?;
+            for (block_num, blk) in &fetched_blocks {
+                let ts = self.parse_and_insert_block(*block_num, blk).await;
+                block_timestamps.insert(*block_num, ts);
+                block_ts_cache.insert(*block_num, ts).await;
+            }
+        }
+
+        // Load timestamps for already-known blocks from DB (or cache).
         for &block_num in &known_blocks {
             if !block_timestamps.contains_key(&block_num) {
-                let ts = self.get_block_timestamp(block_num).await;
-                block_timestamps.insert(block_num, ts);
+                if let Some(ts) = block_ts_cache.get(block_num).await {
+                    block_timestamps.insert(block_num, ts);
+                } else {
+                    let ts = self.get_block_timestamp(block_num).await;
+                    block_timestamps.insert(block_num, ts);
+                    block_ts_cache.insert(block_num, ts).await;
+                }
             }
         }
 
@@ -187,6 +222,14 @@ impl Erc20EventsIndexer {
             let log_index = parse_hex_u64(&log.log_index).unwrap_or(0) as i32;
 
             let tx_hash_bytes = hex_to_bytes_or_default(&log.transaction_hash, 32);
+
+            // Skip if already processed in a previous cycle.
+            if processed_log_cache
+                .contains(&tx_hash_bytes, log_index)
+                .await
+            {
+                continue;
+            }
             let token_addr_bytes = hex_to_bytes_or_default(&log.address, 20);
             let from_bytes = address_from_topic(&log.topics[1]);
             let to_bytes = address_from_topic(&log.topics[2]);
@@ -220,8 +263,16 @@ impl Erc20EventsIndexer {
             match result {
                 Ok(r) if r.rows_affected() > 0 => {
                     inserted += 1;
+                    processed_log_cache
+                        .insert(tx_hash_bytes.clone(), log_index)
+                        .await;
                 }
-                Ok(_) => { /* already exists */ }
+                Ok(_) => {
+                    // Already exists in DB — mark as processed so we skip next time.
+                    processed_log_cache
+                        .insert(tx_hash_bytes.clone(), log_index)
+                        .await;
+                }
                 Err(e) => {
                     warn!(
                         tx = %log.transaction_hash,

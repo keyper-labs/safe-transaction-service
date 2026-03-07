@@ -52,6 +52,9 @@ fn make_state(pool: PgPool) -> WorkerState {
         config: Arc::new(config),
         rpc: None,
         redis,
+        safe_address_cache: indexer::cache::SafeAddressCache::new(),
+        block_timestamp_cache: indexer::cache::BlockTimestampCache::default(),
+        processed_log_cache: indexer::cache::ProcessedLogCache::default(),
     }
 }
 
