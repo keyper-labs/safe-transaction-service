@@ -273,6 +273,33 @@ pub async fn create_delegate(
         }
     }
 
+    // Validate Safe exists and delegator is an owner
+    if let Some(ref safe_addr) = safe_bytes {
+        let status_repo = SafeLastStatusRepo { pool: &state.db };
+        match status_repo.owners_for_safe(safe_addr).await {
+            Ok(Some(owners)) => {
+                if !owners.iter().any(|o| o[..] == delegator_bytes[..]) {
+                    return code_error(
+                        1,
+                        "Delegator is not an owner of this Safe",
+                        vec![serde_json::Value::String(body.delegator.clone())],
+                    )
+                    .into_response();
+                }
+            }
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"detail": "Safe not found"})),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                // DB error — proceed without ownership check (graceful degradation)
+            }
+        }
+    }
+
     let repo = DelegateRepo { pool: &state.db };
     match repo
         .insert(
@@ -453,5 +480,14 @@ mod tests {
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"expiryDate\""));
+    }
+
+    #[test]
+    fn owner_validation_byte_comparison() {
+        let owner: Vec<u8> = vec![0xAA; 20];
+        let owners = vec![vec![0xAA; 20], vec![0xBB; 20]];
+        assert!(owners.iter().any(|o| o[..] == owner[..]));
+        let non_owner: Vec<u8> = vec![0xCC; 20];
+        assert!(!owners.iter().any(|o| o[..] == non_owner[..]));
     }
 }

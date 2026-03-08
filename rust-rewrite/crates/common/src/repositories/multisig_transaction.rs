@@ -153,6 +153,28 @@ impl<'a> MultisigTransactionRepo<'a> {
         Ok(rows)
     }
 
+    /// Checks whether a multisig transaction with the given nonce already exists for the Safe.
+    pub async fn exists_with_nonce(
+        &self,
+        safe: &[u8],
+        nonce: &BigDecimal,
+    ) -> Result<bool, AppError> {
+        let (exists,): (bool,) = sqlx::query_as(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM history_multisigtransaction
+                WHERE safe = $1 AND nonce = $2
+            )
+            "#,
+        )
+        .bind(safe)
+        .bind(nonce)
+        .fetch_one(self.pool)
+        .await?;
+
+        Ok(exists)
+    }
+
     /// Inserts a new off-chain multisig transaction proposal.
     ///
     /// Uses INSERT ... ON CONFLICT DO NOTHING to be idempotent.

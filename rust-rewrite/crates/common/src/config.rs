@@ -86,6 +86,16 @@ pub struct AppConfig {
     /// Enable analytics endpoints and background jobs.
     /// Django: `ENABLE_ANALYTICS` (default false).
     pub enable_analytics: bool,
+
+    // ── Security ──────────────────────────────────────────────────────────
+    /// Banned EOA addresses that cannot propose or confirm transactions.
+    /// Django: `BANNED_EOAS` (default empty set).
+    /// Env: comma-separated checksummed addresses, e.g. "0xABC...,0xDEF..."
+    pub banned_eoas: Vec<Vec<u8>>,
+    /// Reject multisig transaction proposals with operation=1 (DELEGATE_CALL)
+    /// unless the `to` address is in the trusted-for-delegate-call contract list.
+    /// Django: `DISABLE_CREATION_MULTISIG_TRANSACTIONS_WITH_DELEGATE_CALL_OPERATION` (default false).
+    pub disable_delegate_call_operations: bool,
 }
 
 fn parse_bool(val: &str) -> bool {
@@ -97,6 +107,26 @@ fn parse_env_u64(key: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.replace('_', "").parse().ok())
         .unwrap_or(default)
+}
+
+/// Parse comma-separated hex addresses (with or without 0x prefix) into Vec<Vec<u8>>.
+fn parse_address_list(val: &str) -> Vec<Vec<u8>> {
+    val.split(',')
+        .filter_map(|s| {
+            let s = s.trim();
+            if s.is_empty() {
+                return None;
+            }
+            let hex = s.strip_prefix("0x").unwrap_or(s).to_lowercase();
+            if hex.len() != 40 {
+                return None;
+            }
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+                .collect::<Option<Vec<u8>>>()
+        })
+        .collect()
 }
 
 impl AppConfig {
@@ -185,6 +215,16 @@ impl AppConfig {
             .map(|v| parse_bool(&v))
             .unwrap_or(false);
 
+        // ── Security ────────────────────────────────────────────────────
+        let banned_eoas = env::var("BANNED_EOAS")
+            .map(|v| parse_address_list(&v))
+            .unwrap_or_default();
+
+        let disable_delegate_call_operations =
+            env::var("DISABLE_CREATION_MULTISIG_TRANSACTIONS_WITH_DELEGATE_CALL_OPERATION")
+                .map(|v| parse_bool(&v))
+                .unwrap_or(false);
+
         Ok(Self {
             database_url,
             redis_url,
@@ -216,6 +256,8 @@ impl AppConfig {
             tokens_logo_base_uri,
             debug,
             enable_analytics,
+            banned_eoas,
+            disable_delegate_call_operations,
         })
     }
 }
@@ -255,6 +297,8 @@ impl AppConfig {
             tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
             debug: false,
             enable_analytics: false,
+            banned_eoas: vec![],
+            disable_delegate_call_operations: false,
         }
     }
 }

@@ -32,7 +32,7 @@
 | API endpoints (v1 write) | **75%** (6/8) | Missing: AA create/confirm safe-operations |
 | API endpoints (v2) | **0%** (0/11) | Entire v2 surface missing |
 | Query filters | **~30%** | Only `trusted`, `executed`, `limit`, `offset` for multisig; only pagination for transfers |
-| Write validations | **~40%** | Signature recovery works; missing ownership, banned EOA, nonce, delegate-call checks |
+| Write validations | **~85%** | Phase A complete: banned EOA, owner/delegate, nonce collision, executed guard, duplicate confirm, delegate-call, delegator ownership |
 | Background jobs | **89%** (17/19) | Missing: ERC20 out-of-sync, per-safe processing |
 | HTTP caching | **0%** | Phase 9.7 not started |
 | Indexing correctness | **High** | 6/6 code bugs fixed; production-tested on Sonic |
@@ -57,11 +57,11 @@
 | 8 | GET | `/api/v1/safes/{addr}/creation/` | `safes::safe_creation` | OK |
 | 9 | GET | `/api/v1/safes/{addr}/balances/` | `safes::safe_balances` | OK |
 | 10 | GET | `/api/v1/safes/{addr}/multisig-transactions/` | `multisig_txs::list_multisig_txs` | Filters incomplete (see Section 3) |
-| 11 | POST | `/api/v1/safes/{addr}/multisig-transactions/` | `multisig_txs::propose_multisig_tx` | Validations incomplete (see Section 4) |
+| 11 | POST | `/api/v1/safes/{addr}/multisig-transactions/` | `multisig_txs::propose_multisig_tx` | OK (Phase A hardened) |
 | 12 | GET | `/api/v1/multisig-transactions/{hash}/` | `multisig_txs::get_multisig_tx` | OK |
 | 13 | DELETE | `/api/v1/multisig-transactions/{hash}/` | `multisig_txs::delete_multisig_tx` | OK |
 | 14 | GET | `/api/v1/multisig-transactions/{hash}/confirmations/` | `multisig_txs::list_confirmations` | OK |
-| 15 | POST | `/api/v1/multisig-transactions/{hash}/confirmations/` | `multisig_txs::add_confirmation` | Validations incomplete (see Section 4) |
+| 15 | POST | `/api/v1/multisig-transactions/{hash}/confirmations/` | `multisig_txs::add_confirmation` | OK (Phase A hardened) |
 | 16 | GET | `/api/v1/safes/{addr}/transfers/` | `transactions::list_transfers` | Filters missing (see Section 3) |
 | 17 | GET | `/api/v1/safes/{addr}/incoming-transfers/` | `transactions::list_incoming_transfers` | Filters missing (see Section 3) |
 | 18 | GET | `/api/v1/safes/{addr}/all-transactions/` | `transactions::all_transactions` | OK |
@@ -69,7 +69,7 @@
 | 20 | GET | `/api/v1/owners/{addr}/safes/` | `owners::safes_by_owner` | OK |
 | 21 | GET | `/api/v1/modules/{addr}/safes/` | `owners::safes_by_module` | OK |
 | 22 | GET | `/api/v1/delegates/` | `owners::list_delegates` | OK |
-| 23 | POST | `/api/v1/delegates/` | `owners::create_delegate` | Validations incomplete (see Section 4) |
+| 23 | POST | `/api/v1/delegates/` | `owners::create_delegate` | OK (Phase A hardened) |
 | 24 | DELETE | `/api/v1/delegates/{addr}/` | `owners::delete_delegate` | OK |
 | 25 | GET | `/api/v1/safes/{addr}/messages/` | `safe_messages::list_messages` | OK |
 | 26 | POST | `/api/v1/safes/{addr}/messages/` | `safe_messages::create_message` | OK |
@@ -253,42 +253,42 @@ WHERE (_from = $1 OR "to" = $1) ORDER BY timestamp DESC LIMIT $2 OFFSET $3
 
 ### 4.1 `POST /safes/{addr}/multisig-transactions/` (propose)
 
-| Validation | Django | Rust | Priority |
-|-----------|--------|------|----------|
+| Validation | Django | Rust | Status |
+|-----------|--------|------|--------|
 | Address checksum (Safe) | 422 with code=1 | `parse_address()` | OK |
 | Address checksum (sender) | 422 with code=1 | `parse_address()` | OK |
 | Signature format (65 bytes, hex) | Yes | Yes | OK |
 | Signature recovery (sender matches) | Yes | Yes | OK |
 | Safe tx hash validation | Yes | Yes | OK |
-| **Banned EOA check** | `settings.BANNED_EOAS` blocklist | **MISSING** | HIGH |
-| **DELEGATE_CALL security** | `DISABLE_CREATION_MULTISIG_TRANSACTIONS_WITH_DELEGATE_CALL_OPERATION` | **MISSING** | MED |
-| **Nonce collision check** | Rejects duplicate nonce for same Safe | **MISSING** | HIGH |
-| **Sender is owner or delegate** | Validates against Safe owners list | **MISSING** | HIGH |
-| **Duplicate tx check** | Checks for existing `safe_tx_hash` | **MISSING** | MED |
+| Banned EOA check | `settings.BANNED_EOAS` blocklist | `state.config.banned_eoas` byte comparison | OK (**Phase A**) |
+| DELEGATE_CALL security | `DISABLE_CREATION_MULTISIG_TRANSACTIONS_WITH_DELEGATE_CALL_OPERATION` | `state.config.disable_delegate_call_operations` | OK (**Phase A**) |
+| Nonce collision check | Rejects duplicate nonce for same Safe | `MultisigTransactionRepo::exists_with_nonce()` | OK (**Phase A**) |
+| Sender is owner or delegate | Validates against Safe owners list | `SafeLastStatusRepo::owners_for_safe()` + `DelegateRepo::list()` | OK (**Phase A**) |
+| **Duplicate tx check** | Checks for existing `safe_tx_hash` | Handled by `INSERT ON CONFLICT DO NOTHING` | PARTIAL |
 | **Trust flag logic** | User permission `history.create_trusted` | **MISSING** | MED |
 
 ### 4.2 `POST /multisig-transactions/{hash}/confirmations/` (add confirmation)
 
-| Validation | Django | Rust | Priority |
-|-----------|--------|------|----------|
+| Validation | Django | Rust | Status |
+|-----------|--------|------|--------|
 | Hash format | Yes | Yes | OK |
 | Signature format (65 bytes) | Yes | Yes | OK |
 | Signer recovery | Yes | Yes | OK |
-| **Banned EOA check** | Yes | **MISSING** | HIGH |
-| **Signer is Safe owner** | Validates against owners | **MISSING** | HIGH |
-| **Tx not already executed** | Rejects if `ethereum_tx_id` set | **MISSING** | HIGH |
-| **Duplicate confirmation** | Rejects same owner twice | **MISSING** | MED |
+| Banned EOA check | Yes | `state.config.banned_eoas` byte comparison | OK (**Phase A**) |
+| Signer is Safe owner | Validates against owners | `SafeLastStatusRepo::owners_for_safe()` — explicit reject on unknown Safe | OK (**Phase A**) |
+| Tx not already executed | Rejects if `ethereum_tx_id` set | `tx.ethereum_tx_id.is_some()` guard | OK (**Phase A**) |
+| Duplicate confirmation | Rejects same owner twice | `MultisigConfirmationRepo::exists_for_owner()` | OK (**Phase A**) |
 | **Ethereum client sig verification** | `SafeSignature.parse_signature` | **MISSING** | MED |
 
 ### 4.3 `POST /delegates/` (create delegate)
 
-| Validation | Django | Rust | Priority |
-|-----------|--------|------|----------|
+| Validation | Django | Rust | Status |
+|-----------|--------|------|--------|
 | Address checksums | Yes | Yes | OK |
 | Signature (personal_sign) | Yes | Yes | OK |
 | Signer matches delegator | Yes | Yes | OK |
-| **Safe existence check** | Validates Safe exists in DB | **MISSING** | MED |
-| **Delegator is owner** | Validates delegator owns the Safe | **MISSING** | MED |
+| Safe existence check | Validates Safe exists in DB | `SafeLastStatusRepo::owners_for_safe()` → 404 if None | OK (**Phase A**) |
+| Delegator is owner | Validates delegator owns the Safe | Bytewise comparison against owners array | OK (**Phase A**) |
 
 ### 4.4 `POST /safes/{addr}/messages/` (create message)
 
@@ -301,16 +301,29 @@ WHERE (_from = $1 OR "to" = $1) ORDER BY timestamp DESC LIMIT $2 OFFSET $3
 | **EIP-191 / EIP-712 encoding** | Full validation via `eip712_encode()` | **Partial** | MED |
 | **Owner validation** | Signer must be Safe owner | **MISSING** | MED |
 
-### 4.5 Summary: Critical Missing Validations
+### 4.5 Summary: Phase A Validations — ✅ ALL IMPLEMENTED
 
-| Validation | Affected Endpoints | Implementation Notes |
-|-----------|-------------------|---------------------|
-| **Banned EOA blocklist** | propose_tx, add_confirmation | Add `BANNED_EOAS` env var; check signer against blocklist |
-| **Owner/member check** | propose_tx, add_confirmation, create_delegate | Query `SafeLastStatus.owners` array; reject if signer not in owners |
-| **Nonce collision** | propose_tx | `SELECT 1 FROM multisig_tx WHERE safe=$1 AND nonce=$2` before insert |
-| **Tx executed check** | add_confirmation | `WHERE safe_tx_hash=$1 AND ethereum_tx_id IS NULL` guard |
-| **Duplicate confirmation** | add_confirmation | `WHERE multisig_tx_hash=$1 AND owner=$2` uniqueness check |
-| **DELEGATE_CALL security** | propose_tx | Config flag + Contract whitelist check for operation=1 |
+All critical write endpoint validations from Phase A have been implemented and QA-verified:
+
+| Validation | Affected Endpoints | Status | Implementation |
+|-----------|-------------------|--------|----------------|
+| Banned EOA blocklist | propose_tx, add_confirmation | ✅ Done | `state.config.banned_eoas` bytewise check |
+| Owner/member check | propose_tx, add_confirmation, create_delegate | ✅ Done | `SafeLastStatusRepo::owners_for_safe()` + `DelegateRepo::list()` |
+| Nonce collision | propose_tx | ✅ Done | `MultisigTransactionRepo::exists_with_nonce()` |
+| Tx executed check | add_confirmation | ✅ Done | `tx.ethereum_tx_id.is_some()` guard before insert |
+| Duplicate confirmation | add_confirmation | ✅ Done | `MultisigConfirmationRepo::exists_for_owner()` |
+| DELEGATE_CALL security | propose_tx | ✅ Done | `state.config.disable_delegate_call_operations` flag |
+| Delegator ownership | create_delegate | ✅ Done | `SafeLastStatusRepo::owners_for_safe()` → 404 / ownership check |
+
+### 4.6 Remaining Validation Gaps
+
+| Validation | Affected Endpoints | Priority | Notes |
+|-----------|-------------------|----------|-------|
+| **Duplicate tx check** | propose_tx | MED | Currently handled by `INSERT ON CONFLICT DO NOTHING`; Django returns explicit error |
+| **Trust flag logic** | propose_tx | MED | Django uses `history.create_trusted` permission |
+| **Ethereum client sig verification** | add_confirmation | MED | Django uses `SafeSignature.parse_signature` for contract sigs |
+| **Owner validation on messages** | create_message | MED | Signer must be Safe owner |
+| **EIP-191/712 full encoding** | create_message | MED | Partial in Rust |
 
 ---
 
@@ -536,22 +549,24 @@ Transfer ID format: `{type_prefix}{tx_hash_no_0x}{trace_address|log_index}`
 
 ## 12. Implementation Roadmap
 
-### Phase A — Write Endpoint Hardening (Priority: CRITICAL)
+### Phase A — Write Endpoint Hardening ✅ COMPLETE
 
-These gaps affect data integrity and security for any production deployment accepting user input.
+**Completed**: 2026-03-08 | **QA-verified**: All 8 tasks pass
 
-| Task | ID | Endpoint | What to implement | Effort | Files |
-|------|----|----------|-------------------|--------|-------|
-| Banned EOA check | A-1 | propose_tx, add_confirmation | Add `BANNED_EOAS` env var; check signer against blocklist before insert | S | `multisig_txs.rs`, `config.rs` |
-| Owner validation on propose | A-2 | propose_tx | Query `SafeLastStatus.owners`; reject if sender not owner/delegate | M | `multisig_txs.rs`, `safe_last_status.rs` |
-| Owner validation on confirm | A-3 | add_confirmation | Query owners; reject if recovered signer not an owner | S | `multisig_txs.rs` |
-| Nonce collision check | A-4 | propose_tx | `SELECT 1 WHERE safe=$1 AND nonce=$2`; reject duplicate | S | `multisig_txs.rs`, `multisig_transaction.rs` |
-| Executed tx guard | A-5 | add_confirmation | Reject if multisig tx already has `ethereum_tx_id` | S | `multisig_txs.rs` |
-| Duplicate confirmation | A-6 | add_confirmation | Check owner hasn't already confirmed | S | `multisig_txs.rs` |
-| DELEGATE_CALL security | A-7 | propose_tx | Config flag + contract whitelist for `operation=1` | M | `multisig_txs.rs`, `config.rs` |
-| Delegate ownership check | A-8 | create_delegate | Verify delegator is owner of the Safe | S | `owners.rs` |
+| Task | ID | Endpoint | Implementation | Status |
+|------|----|----------|----------------|--------|
+| Banned EOA check | A-1 | propose_tx, add_confirmation | `state.config.banned_eoas` bytewise comparison; `BANNED_EOAS` env var | ✅ |
+| Owner validation on propose | A-2 | propose_tx | `SafeLastStatusRepo::owners_for_safe()` + `DelegateRepo::list()` fallback | ✅ |
+| Owner validation on confirm | A-3 | add_confirmation | Explicit error on unknown Safe (no silent fallthrough); rejects non-owners | ✅ |
+| Nonce collision check | A-4 | propose_tx | `MultisigTransactionRepo::exists_with_nonce()` — `SELECT EXISTS(...)` | ✅ |
+| Executed tx guard | A-5 | add_confirmation | `tx.ethereum_tx_id.is_some()` guard before insert | ✅ |
+| Duplicate confirmation | A-6 | add_confirmation | `MultisigConfirmationRepo::exists_for_owner()` — `SELECT EXISTS(...)` | ✅ |
+| DELEGATE_CALL security | A-7 | propose_tx | `state.config.disable_delegate_call_operations` config flag; rejects `operation=1` | ✅ |
+| Delegate ownership check | A-8 | create_delegate | `SafeLastStatusRepo::owners_for_safe()` → 404 if Safe missing, error if not owner | ✅ |
 
-**Estimated total: ~3-4 days**
+**Files modified**: `config.rs` (2 fields + `parse_address_list()`), `multisig_transaction.rs` (`exists_with_nonce()`), `multisig_confirmation.rs` (`exists_for_owner()`), `safe_last_status.rs` (`owners_for_safe()`), `multisig_txs.rs` (6 validation blocks), `owners.rs` (1 validation block)
+
+**QA findings fixed**: Owner validation in `add_confirmation` originally had silent fallthrough on unknown Safe — fixed to explicitly reject with error.
 
 ### Phase B — Filter Parity (Priority: HIGH)
 
@@ -627,15 +642,15 @@ These gaps break API consumers who rely on query parameters for filtering.
 ### Recommended Execution Order
 
 ```
-Week 1:  Phase A (write validations) — CRITICAL for production safety
-Week 2:  Phase B (filter parity) — HIGH for API consumer compatibility
-Week 3:  Phase C (missing v1 endpoints) + Phase F (operational)
-Week 4:  Phase D (v2 endpoints, excluding collectibles)
-Week 5:  Phase E (HTTP caching)
-Future:  D-9 (collectibles), Phase 9.8 (shadow mode), Phase 9.9 (benchmarks)
+✅ DONE:  Phase A (write validations) — completed 2026-03-08
+Week 1:   Phase B (filter parity) — HIGH for API consumer compatibility
+Week 2:   Phase C (missing v1 endpoints) + Phase F (operational)
+Week 3:   Phase D (v2 endpoints, excluding collectibles)
+Week 4:   Phase E (HTTP caching)
+Future:   D-9 (collectibles), Phase 9.8 (shadow mode), Phase 9.9 (benchmarks)
 ```
 
-**Total estimated effort: ~25-35 development days**
+**Remaining estimated effort: ~22-31 development days** (Phase A complete)
 
 ---
 

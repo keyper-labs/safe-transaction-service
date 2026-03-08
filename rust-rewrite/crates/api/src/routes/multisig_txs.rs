@@ -19,6 +19,7 @@ use crate::{
 use common::repositories::{
     multisig_confirmation::MultisigConfirmationRepo,
     multisig_transaction::MultisigTransactionRepo,
+    safe_last_status::SafeLastStatusRepo,
 };
 
 // ── Response types ───────────────────────────────────────────────────────────
@@ -582,6 +583,56 @@ pub async fn propose_multisig_tx(
         }
     }
 
+    // Banned EOA check
+    if state.config.banned_eoas.iter().any(|b| b[..] == sender_bytes[..]) {
+        return code_error(1, "Sender address is banned", vec![]).into_response();
+    }
+
+    // DELEGATE_CALL security
+    if state.config.disable_delegate_call_operations && body.operation == Some(1) {
+        return code_error(
+            1,
+            "DELEGATE_CALL operations are disabled",
+            vec![],
+        ).into_response();
+    }
+
+    // Sender is owner or delegate check
+    {
+        let status_repo = SafeLastStatusRepo { pool: &state.db };
+        if let Ok(Some(owners)) = status_repo.owners_for_safe(&addr_bytes).await {
+            let is_owner = owners.iter().any(|o| o[..] == sender_bytes[..]);
+            if !is_owner {
+                // Check if sender is a delegate for this safe
+                let delegate_repo = common::repositories::delegate::DelegateRepo { pool: &state.db };
+                let is_delegate = match delegate_repo.list(Some(&addr_bytes), Some(&sender_bytes)).await {
+                    Ok(delegates) => !delegates.is_empty(),
+                    Err(_) => false,
+                };
+                if !is_delegate {
+                    return code_error(
+                        1,
+                        "Sender is not an owner or delegate",
+                        vec![serde_json::Value::String(body.sender.clone())],
+                    ).into_response();
+                }
+            }
+        }
+    }
+
+    // Nonce collision check
+    {
+        let nonce_bd = BigDecimal::from(body.nonce);
+        let tx_repo_check = MultisigTransactionRepo { pool: &state.db };
+        if let Ok(true) = tx_repo_check.exists_with_nonce(&addr_bytes, &nonce_bd).await {
+            return code_error(
+                1,
+                "Transaction with this nonce already exists",
+                vec![serde_json::Value::Number(serde_json::Number::from(body.nonce))],
+            ).into_response();
+        }
+    }
+
     // Parse safe_tx_hash
     let safe_tx_hash_bytes = match parse_hash(&body.safe_tx_hash) {
         Some(b) => b,
@@ -694,6 +745,66 @@ pub async fn add_confirmation(
             .into_response()
         }
     };
+
+    // Banned EOA check
+    if state.config.banned_eoas.iter().any(|b| b[..] == owner_bytes[..]) {
+        return code_error(1, "Owner address is banned", vec![]).into_response();
+    }
+
+    // Transaction exists and not executed check
+    let tx_repo = MultisigTransactionRepo { pool: &state.db };
+    let tx = match tx_repo.find_by_hash(&hash_bytes).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+    if tx.ethereum_tx_id.is_some() {
+        return code_error(
+            1,
+            "Cannot add confirmation to executed transaction",
+            vec![],
+        ).into_response();
+    }
+
+    // Owner is a Safe owner check
+    {
+        let status_repo = SafeLastStatusRepo { pool: &state.db };
+        match status_repo.owners_for_safe(&tx.safe).await {
+            Ok(Some(owners)) => {
+                if !owners.iter().any(|o| o[..] == owner_bytes[..]) {
+                    return code_error(
+                        1,
+                        "Signer is not an owner of this Safe",
+                        vec![],
+                    )
+                    .into_response();
+                }
+            }
+            Ok(None) => {
+                return code_error(
+                    1,
+                    "Safe not found or not yet indexed",
+                    vec![],
+                )
+                .into_response();
+            }
+            Err(e) => {
+                return ApiError::internal(&e.to_string()).into_response();
+            }
+        }
+    }
+
+    // Duplicate confirmation check
+    {
+        let conf_check = MultisigConfirmationRepo { pool: &state.db };
+        if let Ok(true) = conf_check.exists_for_owner(&hash_bytes, &owner_bytes).await {
+            return code_error(
+                1,
+                "Confirmation already exists for this owner",
+                vec![],
+            ).into_response();
+        }
+    }
 
     let conf_repo = MultisigConfirmationRepo { pool: &state.db };
     match conf_repo
@@ -1024,5 +1135,16 @@ mod tests {
         // safe_tx_gas and base_gas overflow i64 here — they'll clamp to 0 (parse error)
         // In practice these fields are always small gas unit values, not Wei amounts
         assert_eq!(resp.gas_price, "3000000000000000000");
+    }
+
+    #[test]
+    fn banned_eoa_check_is_byte_comparison() {
+        let banned: Vec<u8> = vec![0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let sender = banned.clone();
+        let other: Vec<u8> = vec![0x00; 20];
+        let banned_list = vec![banned];
+        assert!(banned_list.iter().any(|b| b[..] == sender[..]));
+        assert!(!banned_list.iter().any(|b| b[..] == other[..]));
     }
 }

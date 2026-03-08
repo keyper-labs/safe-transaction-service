@@ -70,6 +70,25 @@ impl<'a> SafeLastStatusRepo<'a> {
         Ok(status)
     }
 
+    /// Returns the owners array for a given Safe address, or None if the Safe is unknown.
+    pub async fn owners_for_safe(
+        &self,
+        safe: &[u8],
+    ) -> Result<Option<Vec<Vec<u8>>>, AppError> {
+        let row = sqlx::query_as::<_, (Vec<Vec<u8>>,)>(
+            r#"
+            SELECT owners
+            FROM history_safelaststatus
+            WHERE address = $1
+            "#,
+        )
+        .bind(safe)
+        .fetch_optional(self.pool)
+        .await?;
+
+        Ok(row.map(|(owners,)| owners))
+    }
+
     /// Returns all Safe addresses where the given address is an owner.
     ///
     /// Equivalent to Python's `SafeLastStatusManager.addresses_for_owner()`.
