@@ -11,7 +11,9 @@ use common::{
         safe_last_status::SafeLastStatusRepo,
     },
 };
-use safe_protocol::{SafeFunction, SafeProcessor, SafeState};
+use safe_protocol::{
+    SafeFunction, SafeProcessor, SafeSignature, SafeSignatureType, SafeState, SafeTx, SafeVersion,
+};
 
 /// Processes pending decoded transactions for a Safe and updates its on-chain
 /// state snapshot (`history_safelaststatus`).
@@ -165,7 +167,8 @@ impl TxProcessorService {
                         );
                     }
 
-                    // For execTransaction, also create SafeRelevantTransaction.
+                    // For execTransaction, also create SafeRelevantTransaction
+                    // and MultisigTransaction + MultisigConfirmation rows.
                     if is_exec {
                         if let Err(e) = insert_relevant_tx(
                             &self.pool,
@@ -179,6 +182,24 @@ impl TxProcessorService {
                                 itx_id = decoded.internal_tx_id,
                                 error = %e,
                                 "failed to insert SafeRelevantTransaction"
+                            );
+                        }
+
+                        // Insert MultisigTransaction + MultisigConfirmation rows
+                        let chain_id_u64: u64 = self.chain_id.parse().unwrap_or(1);
+                        if let Err(e) = insert_multisig_tx(
+                            &self.pool,
+                            decoded,
+                            &state,
+                            chain_id_u64,
+                        )
+                        .await
+                        {
+                            warn!(
+                                safe = %safe_hex,
+                                itx_id = decoded.internal_tx_id,
+                                error = %e,
+                                "failed to insert MultisigTransaction"
                             );
                         }
                     }
@@ -422,6 +443,295 @@ async fn insert_relevant_tx(
     .execute(pool)
     .await
     .map_err(AppError::Database)?;
+
+    Ok(())
+}
+
+// ─── MultisigTransaction + MultisigConfirmation persistence ──────────────────
+
+/// Look up the Safe version string for a given master copy address.
+async fn get_safe_version(
+    pool: &sqlx::PgPool,
+    master_copy: &[u8],
+) -> Option<String> {
+    sqlx::query_as::<_, (String,)>(
+        "SELECT version FROM history_safemastercopy WHERE address = $1",
+    )
+    .bind(master_copy)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .map(|(v,)| v)
+}
+
+/// Parse a JSON value to alloy U256 (handles both integer and string forms).
+fn json_to_u256(val: &serde_json::Value) -> alloy_primitives::U256 {
+    use alloy_primitives::U256;
+    match val {
+        serde_json::Value::Number(n) => U256::from(n.as_u64().unwrap_or(0)),
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                U256::from_str_radix(hex, 16).unwrap_or(U256::ZERO)
+            } else {
+                s.parse::<U256>().unwrap_or(U256::ZERO)
+            }
+        }
+        _ => alloy_primitives::U256::ZERO,
+    }
+}
+
+/// Parse hex string to raw bytes (e.g. "0xabcd" → [0xab, 0xcd]).
+fn hex_str_to_bytes(hex: &str) -> Vec<u8> {
+    let s = hex
+        .strip_prefix("0x")
+        .or_else(|| hex.strip_prefix("0X"))
+        .unwrap_or(hex);
+    if s.is_empty() || s.len() % 2 != 0 {
+        return vec![];
+    }
+    (0..s.len())
+        .step_by(2)
+        .filter_map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// Parse a JSON address value to 20-byte Vec.
+fn json_to_addr_bytes(val: &serde_json::Value) -> Option<Vec<u8>> {
+    let hex = val.as_str()?;
+    let bytes = hex_str_to_bytes(hex);
+    if bytes.len() == 20 {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// Convert alloy U256 to BigDecimal for DB storage.
+fn u256_to_bigdecimal(val: &alloy_primitives::U256) -> BigDecimal {
+    val.to_string()
+        .parse()
+        .unwrap_or_else(|_| BigDecimal::from(0))
+}
+
+/// Insert a `MultisigTransaction` and associated `MultisigConfirmation` rows
+/// from an `execTransaction` decoded event.
+///
+/// Mirrors Python's `SafeTxProcessor.__process_decoded_transaction()` for execTransaction:
+/// builds a SafeTx from decoded args, computes the EIP-712 safe_tx_hash, inserts
+/// the MultisigTransaction row, then parses signatures into MultisigConfirmation rows.
+async fn insert_multisig_tx(
+    pool: &sqlx::PgPool,
+    decoded: &common::models::internal_tx_decoded::InternalTxDecoded,
+    state: &SafeState,
+    chain_id: u64,
+) -> Result<(), AppError> {
+    use alloy_primitives::{Address, Bytes, U256};
+
+    let args = &decoded.arguments;
+
+    // 1. Get timestamp and ethereum_tx_id from the internal_tx
+    let itx_info: Option<(chrono::DateTime<chrono::Utc>, Vec<u8>)> = sqlx::query_as(
+        "SELECT timestamp, ethereum_tx_id FROM history_internaltx WHERE id = $1",
+    )
+    .bind(decoded.internal_tx_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let (timestamp, ethereum_tx_id) = match itx_info {
+        Some(info) => info,
+        None => {
+            warn!(
+                itx_id = decoded.internal_tx_id,
+                "InternalTx not found for multisig_tx insert"
+            );
+            return Ok(());
+        }
+    };
+
+    // 2. Parse execTransaction arguments
+    let to_addr = json_to_addr_bytes(&args["to"]).unwrap_or_else(|| vec![0u8; 20]);
+    let value = json_to_u256(&args["value"]);
+    let data_hex = args["data"].as_str().unwrap_or("0x");
+    let data_bytes = hex_str_to_bytes(data_hex);
+    let operation = args["operation"].as_u64().unwrap_or(0) as u8;
+    let safe_tx_gas = json_to_u256(&args["safeTxGas"]);
+    let gas_price = json_to_u256(&args["gasPrice"]);
+    let gas_token_bytes =
+        json_to_addr_bytes(&args["gasToken"]).unwrap_or_else(|| vec![0u8; 20]);
+    let refund_receiver_bytes =
+        json_to_addr_bytes(&args["refundReceiver"]).unwrap_or_else(|| vec![0u8; 20]);
+    let signatures_hex = args["signatures"].as_str().unwrap_or("0x");
+    let signatures_bytes = hex_str_to_bytes(signatures_hex);
+
+    // baseGas vs dataGas (pre-1.0.0 used dataGas)
+    let (base_gas, version_hint) = if args.get("baseGas").is_some() {
+        (json_to_u256(&args["baseGas"]), None)
+    } else if args.get("dataGas").is_some() {
+        (json_to_u256(&args["dataGas"]), Some("0.0.1"))
+    } else {
+        (U256::ZERO, None)
+    };
+
+    // Nonce: from decoded args if available, otherwise from state (post-increment − 1)
+    let nonce = match args.get("nonce") {
+        Some(v) if !v.is_null() => json_to_u256(v),
+        _ => U256::from(state.nonce.saturating_sub(1)),
+    };
+
+    // 3. Determine Safe version from master copy
+    let version_str = get_safe_version(pool, state.master_copy.as_slice()).await;
+    let safe_version = match version_hint {
+        Some(hint) => SafeVersion::from_str(hint).unwrap_or(SafeVersion::V1_3_0),
+        None => version_str
+            .as_deref()
+            .and_then(|v| SafeVersion::from_str(v).ok())
+            .unwrap_or(SafeVersion::V1_3_0),
+    };
+
+    // 4. Build SafeTx and compute safe_tx_hash (EIP-712)
+    let safe_tx = SafeTx {
+        safe: state.address,
+        to: Address::from_slice(&to_addr),
+        value,
+        data: Bytes::from(data_bytes.clone()),
+        operation,
+        safe_tx_gas,
+        base_gas,
+        gas_price,
+        gas_token: Address::from_slice(&gas_token_bytes),
+        refund_receiver: Address::from_slice(&refund_receiver_bytes),
+        nonce,
+    };
+
+    let safe_tx_hash = safe_tx.safe_tx_hash(chain_id, &safe_version);
+    let safe_tx_hash_bytes = safe_tx_hash.as_slice().to_vec();
+
+    debug!(
+        safe = %hex_addr(&decoded.safe_address),
+        safe_tx_hash = %safe_tx_hash,
+        nonce = %nonce,
+        "computed safe_tx_hash for execTransaction"
+    );
+
+    // 5. For L2 events mode, failed = false (SafeMultiSigTransaction event fires only on success)
+    let failed = false;
+
+    // 6. Insert MultisigTransaction (upsert: if exists from off-chain proposal, update execution fields)
+    let now = chrono::Utc::now();
+    sqlx::query(
+        r#"
+        INSERT INTO history_multisigtransaction (
+            safe_tx_hash, safe, ethereum_tx_id, "to", value, data,
+            operation, safe_tx_gas, base_gas, gas_price, gas_token,
+            refund_receiver, signatures, nonce, failed, origin,
+            trusted, created, modified
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+            '{}'::jsonb, TRUE, $16, $17
+        )
+        ON CONFLICT (safe_tx_hash) DO UPDATE SET
+            ethereum_tx_id = COALESCE(EXCLUDED.ethereum_tx_id, history_multisigtransaction.ethereum_tx_id),
+            failed = EXCLUDED.failed,
+            signatures = EXCLUDED.signatures,
+            trusted = TRUE,
+            modified = EXCLUDED.modified
+        WHERE history_multisigtransaction.ethereum_tx_id IS NULL
+        "#,
+    )
+    .bind(&safe_tx_hash_bytes)
+    .bind(&decoded.safe_address)
+    .bind(&ethereum_tx_id)
+    .bind(to_addr.as_slice())
+    .bind(u256_to_bigdecimal(&value))
+    .bind((!data_bytes.is_empty()).then_some(data_bytes.as_slice()))
+    .bind(operation as i16)
+    .bind(u256_to_bigdecimal(&safe_tx_gas))
+    .bind(u256_to_bigdecimal(&base_gas))
+    .bind(u256_to_bigdecimal(&gas_price))
+    .bind(gas_token_bytes.as_slice())
+    .bind(refund_receiver_bytes.as_slice())
+    .bind((!signatures_bytes.is_empty()).then_some(signatures_bytes.as_slice()))
+    .bind(u256_to_bigdecimal(&nonce))
+    .bind(Some(failed))
+    .bind(timestamp)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map_err(AppError::Database)?;
+
+    // 7. Parse signatures and insert MultisigConfirmation rows
+    if !signatures_bytes.is_empty() {
+        match SafeSignature::parse_signatures(&signatures_bytes, safe_tx_hash) {
+            Ok(sigs) => {
+                for sig in &sigs {
+                    let sig_type_val: i16 = match sig.sig_type {
+                        SafeSignatureType::Contract => 0,
+                        SafeSignatureType::ApprovedHash => 1,
+                        SafeSignatureType::Eoa => 2,
+                        SafeSignatureType::EthSign => 3,
+                    };
+                    if let Err(e) = sqlx::query(
+                        r#"
+                        INSERT INTO history_multisigconfirmation (
+                            owner, multisig_transaction_hash, multisig_transaction_id,
+                            signature, signature_type, created, modified
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                        ON CONFLICT (multisig_transaction_hash, owner) DO UPDATE SET
+                            signature = EXCLUDED.signature,
+                            signature_type = EXCLUDED.signature_type,
+                            multisig_transaction_id = EXCLUDED.multisig_transaction_id,
+                            modified = EXCLUDED.modified
+                        "#,
+                    )
+                    .bind(sig.owner.as_slice())
+                    .bind(&safe_tx_hash_bytes)
+                    .bind(&safe_tx_hash_bytes) // FK to multisig_transaction
+                    .bind(sig.signature_bytes.as_ref())
+                    .bind(sig_type_val)
+                    .bind(timestamp)
+                    .bind(now)
+                    .execute(pool)
+                    .await
+                    {
+                        warn!(
+                            owner = %sig.owner,
+                            error = %e,
+                            "failed to insert MultisigConfirmation"
+                        );
+                    }
+                }
+                debug!(
+                    safe = %hex_addr(&decoded.safe_address),
+                    confirmations = sigs.len(),
+                    "inserted MultisigConfirmation rows"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    safe = %hex_addr(&decoded.safe_address),
+                    error = %e,
+                    "failed to parse signatures for confirmations"
+                );
+            }
+        }
+    }
+
+    // 8. Enrich EthereumTx._from with the sender (executor) from decoded args.
+    // This handles both fresh indexing and batch reprocessing of existing data.
+    if let Some(sender_hex) = args.get("sender").and_then(|v| v.as_str()) {
+        let sender_bytes = hex_str_to_bytes(sender_hex);
+        if sender_bytes.len() == 20 {
+            let _ = sqlx::query(
+                "UPDATE history_ethereumtx SET _from = $1 WHERE tx_hash = $2 AND _from = '\\x0000000000000000000000000000000000000000'",
+            )
+            .bind(&sender_bytes)
+            .bind(&ethereum_tx_id)
+            .execute(pool)
+            .await;
+        }
+    }
 
     Ok(())
 }
@@ -1015,6 +1325,101 @@ mod tests {
             }
             other => panic!("expected Setup, got: {other:?}"),
         }
+    }
+
+    // ── json_to_u256 helper tests ──
+
+    #[test]
+    fn json_to_u256_integer() {
+        let val = serde_json::json!(42);
+        assert_eq!(json_to_u256(&val), alloy_primitives::U256::from(42));
+    }
+
+    #[test]
+    fn json_to_u256_string_decimal() {
+        let val = serde_json::json!("1000000000000000000");
+        assert_eq!(
+            json_to_u256(&val),
+            alloy_primitives::U256::from(1_000_000_000_000_000_000u64)
+        );
+    }
+
+    #[test]
+    fn json_to_u256_string_hex() {
+        let val = serde_json::json!("0xff");
+        assert_eq!(json_to_u256(&val), alloy_primitives::U256::from(255));
+    }
+
+    #[test]
+    fn json_to_u256_null_returns_zero() {
+        assert_eq!(
+            json_to_u256(&serde_json::Value::Null),
+            alloy_primitives::U256::ZERO
+        );
+    }
+
+    #[test]
+    fn json_to_u256_large_string() {
+        // Larger than u64::MAX
+        let val = serde_json::json!("100000000000000000000");
+        let expected = alloy_primitives::U256::from(100_000_000_000_000_000_000u128);
+        assert_eq!(json_to_u256(&val), expected);
+    }
+
+    // ── hex_str_to_bytes tests ──
+
+    #[test]
+    fn hex_str_to_bytes_basic() {
+        assert_eq!(hex_str_to_bytes("0xabcd"), vec![0xab, 0xcd]);
+        assert!(hex_str_to_bytes("0x").is_empty());
+        assert_eq!(hex_str_to_bytes("abcd"), vec![0xab, 0xcd]);
+    }
+
+    #[test]
+    fn hex_str_to_bytes_empty() {
+        let empty: Vec<u8> = vec![];
+        assert_eq!(hex_str_to_bytes(""), empty);
+        assert_eq!(hex_str_to_bytes("0x"), empty);
+    }
+
+    #[test]
+    fn hex_str_to_bytes_mixed_case() {
+        assert_eq!(hex_str_to_bytes("0xAbCd"), vec![0xab, 0xcd]);
+    }
+
+    // ── u256_to_bigdecimal tests ──
+
+    #[test]
+    fn u256_to_bigdecimal_zero() {
+        assert_eq!(
+            u256_to_bigdecimal(&alloy_primitives::U256::ZERO),
+            BigDecimal::from(0)
+        );
+    }
+
+    #[test]
+    fn u256_to_bigdecimal_large() {
+        let val = alloy_primitives::U256::from(1_000_000_000_000_000_000u64);
+        let bd = u256_to_bigdecimal(&val);
+        assert_eq!(bd.to_string(), "1000000000000000000");
+    }
+
+    // ── json_to_addr_bytes tests ──
+
+    #[test]
+    fn json_to_addr_bytes_valid() {
+        let val = serde_json::json!("0x1111111111111111111111111111111111111111");
+        let bytes = json_to_addr_bytes(&val);
+        assert!(bytes.is_some());
+        assert_eq!(bytes.unwrap().len(), 20);
+    }
+
+    #[test]
+    fn json_to_addr_bytes_invalid() {
+        // Too short
+        assert!(json_to_addr_bytes(&serde_json::json!("0xabcd")).is_none());
+        // Not a string
+        assert!(json_to_addr_bytes(&serde_json::json!(42)).is_none());
     }
 
     // ── hex_addr helper test ──

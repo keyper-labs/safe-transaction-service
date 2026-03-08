@@ -134,7 +134,10 @@ impl Clone for RpcClient {
 impl RpcClient {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             url: url.into(),
             id: AtomicU64::new(1),
         }

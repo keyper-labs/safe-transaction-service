@@ -4,27 +4,28 @@
 | Property | Value |
 |----------|-------|
 | Chain | Sonic Mainnet (chain ID 146) |
-| RPC | `https://rpc.soniclabs.com` |
+| RPC (current) | QuikNode dedicated (`winter-warmhearted-aura.sonic-mainnet.quiknode.pro`) |
+| RPC (previous) | `https://rpc.soniclabs.com` (public, Runs 1–6) |
 | Mode | L2 (event-based, `ETH_L2_NETWORK=true`) |
 | Reorg buffer | 200 blocks (`ETH_REORG_BLOCKS=200`) |
 | Chain head (at start) | ~64,568,512 |
 
 ## Current Configuration (per-indexer batch sizes)
-| Indexer | Batch Size | Cron Interval |
-|---------|-----------|---------------|
-| Proxy Factory | 200,000 blocks | 5 seconds |
-| Safe Events | 50,000 blocks | 5 seconds |
-| ERC20 Events | 5,000 blocks | 5 seconds |
-| Processing | — | 10 seconds |
-| Cleanup | — | hourly |
+| Indexer | Batch Size | Max | Cron Interval |
+|---------|-----------|-----|---------------|
+| Proxy Factory | 200,000 blocks | — | 5 seconds |
+| Safe Events | 3,000 blocks (adaptive) | 10,000 | 5 seconds |
+| ERC20 Events | 5,000 blocks (adaptive) | 10,000 | 5 seconds |
+| Processing | — | — | 10 seconds |
+| Cleanup | — | — | hourly |
 
-## Indexer Positions (2026-03-07 02:16 UTC, ~130 min into Run 3)
+## Indexer Positions (2026-03-08 01:40 UTC — Run 9, multisig indexing enabled)
 
 | Indexer | Block Position | Chain Head | Progress | Remaining |
 |---------|---------------|------------|----------|-----------|
-| Proxy Factory | **64,575,747** | 64,575,747 | **100%** | **CAUGHT UP** |
-| Safe Events | 6,870,163 | 64,575,747 | 10.6% | 57,705,584 |
-| ERC20 Events (type 0) | 1,995,258 | 64,575,747 | 3.1% | 62,580,489 |
+| Proxy Factory | **64,660,000+** | ~64,660,000 | **100%** | **CAUGHT UP** |
+| Safe Events | ~22,435,000 | ~64,660,000 | ~34.7% | ~42,225,000 |
+| ERC20 Events (type 0) | ~8,558,000 | ~64,660,000 | ~13.2% | ~56,102,000 |
 
 ## Observed Velocities
 
@@ -68,37 +69,85 @@
 | Safe Events | 25,000 (adaptive↓ from 50k) | 24–61s | **~610 blk/s** | First cycle 50k/135s (halved), then stable at 25k |
 | ERC20 Events | 10,000 (capped) | 10–33s | **~385 blk/s** | Ramped 5k→7.5k→10k (cap), stable in sweet spot |
 
-### ETA to Full Sync (updated 17:29 UTC — Run 6, 9 min in)
+### Run 7 velocities (QuikNode RPC — before timeout fix)
+
+| Indexer | Batch | Cycle Time | Throughput | Notes |
+|---------|-------|-----------|------------|-------|
+| Proxy Factory | ∞ (adaptive) | ~0.3s | — | At chain head |
+| Safe Events | 3,000 → 10,000 (adaptive) | 12s (first cycle) | **~810 blk/s** | 10k/12s first cycle, then hung at 15k (no timeout) |
+| ERC20 Events | 5,000 → 10,000 (capped) | 5–30s | **~400 blk/s** | Ramped to 10k quickly, stable 10k/22s avg |
+
+### Run 8 velocities (QuikNode + 120s timeout + chunk=500 + concurrency=5)
+
+| Indexer | Batch | Cycle Time | Throughput | Notes |
+|---------|-------|-----------|------------|-------|
+| Proxy Factory | ∞ (adaptive) | ~0.2s | — | At chain head |
+| Safe Events | 3,000 → 10,000 (adaptive) | 3.9–37.7s (avg ~15s) | **~550–685 blk/s** | Ramped 3k→6k→9k→10k (capped). Stable at 10k, one 37.7s outlier |
+| ERC20 Events | 10,000 (capped) | 21–27s (avg ~25s) | **~400 blk/s** | Consistent cycles, no hangs |
+
+### Run 9 velocities (multisig indexing enabled)
+
+| Indexer | Batch | Cycle Time | Throughput | Notes |
+|---------|-------|-----------|------------|-------|
+| Proxy Factory | ∞ (adaptive) | ~0.2s | — | At chain head |
+| Safe Events | ~5,695 (adaptive) | 23–35s | **~200–250 blk/s** | Slower due to MultisigTransaction + confirmation inserts per execTransaction |
+| ERC20 Events | 10,000 (capped) | 24–30s (avg ~25s) | **~400 blk/s** | Unchanged, consistent |
+
+### ETA to Full Sync (updated 01:40 UTC — Run 9)
 
 | Indexer | Blocks Remaining | Velocity (blk/s) | ETA |
 |---------|-----------------|-------------------|-----|
 | Proxy Factory | 0 | — | **DONE** |
-| Safe Events | 44,949,234 | ~610 | **~20.5 hours** |
-| ERC20 Events | 59,778,980 | ~385 | **~43 hours** |
+| Safe Events | ~42,225,000 | ~225 | **~52 hours** |
+| ERC20 Events | ~56,102,000 | ~400 | **~39 hours** |
 
-**Analysis**: Tuned thresholds + ERC20 max cap restored healthy throughput:
-- Safe events: 25k/41s avg = ~610 blk/s (vs Run 4's 490, Run 3's ~925 at 50k fixed)
-- ERC20: 10k/26s avg = ~385 blk/s (vs Run 4's 170, Run 3's ~250 at 5k fixed)
-- ERC20 cap at 10k prevents the Sonic RPC hang that killed Run 5 when batch grew to 25k
-- Safe events still slower than Run 3 (610 vs 925) because adaptive halved 50k→25k on the first 135s cycle
-- One 61s safe events cycle triggered another shrink to 18.75k — may need to raise the >60s threshold
+**Analysis — Run 8 (timeout fix working)**:
+- **120s request timeout resolved the infinite hang problem**. All cycles complete, no more silent stalls.
+- **Stale Redis locks** blocked ERC20 and safe events on startup — needed manual `DEL` to clear. Lock TTL was ~15 min, survived container restart because Redis volume was added.
+- Safe events adaptive limit was persisted at 15k (from Run 7b hang) — reset to 3k manually in Redis.
+- Safe events ramped smoothly 3k→6k→9k→10k (capped at max), avg ~15s/cycle = ~600 blk/s.
+- One safe events outlier at 37.7s (147 logs) — likely dense block range. Still completed (timeout = 120s).
+- ERC20 stable at 10k/25s = ~400 blk/s — same as Run 7, confirming QuikNode is reliable.
+- **Key fix**: `reqwest::Client::builder().timeout(120s)` prevents infinite hangs from RPC.
+- **Key fix**: Reduced safe events chunk size 500 + concurrency 5 keeps per-request payload manageable.
 
-**Recommendation**: Raise the "slow" threshold from 10s to 30-60s, or set higher `block_process_limit_max` floors. The caches (8.5B) and concurrent fetching (8.5D) are working, but the aggressive batch shrinking (8.5C) is counterproductive for these indexers.
+**Analysis — Run 8b (multisig indexing)**:
+- MultisigTransaction + MultisigConfirmation now indexed from on-chain `execTransaction` events.
+- For each `execTransaction`, the tx_processor: (1) looks up Safe version from master copy, (2) builds `SafeTx` from decoded args, (3) computes EIP-712 `safe_tx_hash`, (4) upserts `MultisigTransaction`, (5) parses signatures → `MultisigConfirmation` rows.
+- Safe events throughput dropped ~2.5x (600→225 blk/s) due to extra DB work per execTransaction.
+- ERC20 throughput unaffected (still ~400 blk/s).
+- ~77% of decoded txs are `execTransaction` (17.6k) or `execTransactionFromModule` (29.7k). Only `execTransaction` creates multisig rows (matches Python behavior — `execTransactionFromModule` is skipped).
+- Docker layer cache bug: `COPY . .` triggered rebuild but cargo incremental compilation reused stale artifacts. `--no-cache` required.
+
+**Key finding — Safe Events RPC scaling problem**:
+The safe events indexer passes **all 6,548 Safe addresses** to `eth_getLogs` (via `get_logs_chunked`).
+As more Safes are discovered, each indexer cycle generates larger RPC requests.
+This is the fundamental bottleneck — both public and paid RPCs struggle with it.
+Possible solutions:
+1. Reduce chunk size further (200 or 100 addresses per call)
+2. Add sequential fallback: if concurrent chunks fail, try one-at-a-time
+3. Filter server-side by topic only (not address), then client-side filter by Safe address
+4. Use WebSocket subscriptions instead of polling `eth_getLogs`
 
 **Next optimizations to consider**:
-1. **Tune adaptive limit thresholds**: Raise the > 10s penalty threshold to 30-60s so batches stay larger
-2. Apply batch RPC to Safe Events indexer (same 8.5A pattern)
-3. Use a faster/dedicated RPC node — the public Sonic RPC is the bottleneck
+1. ~~Tune adaptive limit thresholds~~ ✅ Done (Run 5)
+2. ~~Use a faster/dedicated RPC node~~ ✅ Done (Run 7, QuikNode)
+3. ~~Fix safe events RPC scaling~~ ✅ Done (Run 8 — timeout + chunk 500 + concurrency 5)
+4. ~~Add Redis volume for persistence~~ ✅ Done (Run 7b)
+5. Apply batch RPC to Safe Events indexer (same 8.5A pattern for block/tx lookups)
+6. **Graceful lock cleanup on shutdown** — currently locks can survive container restarts (TTL ~15 min)
 
-## Data Indexed So Far (14:22 UTC)
+## Data Indexed So Far (01:40 UTC, 2026-03-08)
 
 | Entity | Count |
 |--------|-------|
-| Safe contracts discovered | 6,544 |
-| Ethereum transactions | 31,959 |
-| Internal transactions | 25,448 |
-| Internal decoded | 11,178 |
-| ERC20 transfers | 3,528 |
+| Safe contracts discovered | 6,548 |
+| Ethereum transactions | 188,183 |
+| Internal transactions | 132,412 |
+| Internal transactions decoded | 50,811 |
+| **Multisig transactions** | **13,488** |
+| **Multisig confirmations** | **23,248** |
+| ERC20 transfers | 139,580 |
 
 ## Tuning History
 
@@ -115,12 +164,21 @@
 | 2026-03-07 | Phase 8.5D: `get_logs_chunked()` with 20-worker Semaphore concurrency | Parallel log fetching for large address sets |
 | 2026-03-07 | Tuned `adjust_limit` thresholds: sweet spot 15-60s (was 5-10s) | Restored Run 3 throughput; safe events ~900 blk/s |
 | 2026-03-07 | Added `ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX=10000` | Caps ERC20 adaptive growth, prevents Sonic RPC hang on >25k block batches |
+| 2026-03-07 | Switched RPC to QuikNode dedicated endpoint | Eliminated Sonic public RPC rate-limit hangs; ERC20 now stable |
+| 2026-03-07 | Lowered safe events batch 50k→3k, max cap 10k | Prevents RPC hang with 6.5k addresses × large block range |
+| 2026-03-07 | Added Redis volume for persistence | Adaptive limits survive container restarts |
+| 2026-03-07 | Added 120s request timeout to `RpcClient` | Prevents infinite hangs when RPC doesn't respond |
+| 2026-03-07 | Safe events chunk size 1000→500, concurrency 20→5 | Smaller per-request payload, less RPC pressure |
+| 2026-03-07 | Cleared stale Redis locks on startup (`DEL locks:tasks:*`) | Unblocked ERC20+reorg jobs after container restart |
+| 2026-03-07 | Reset safe events adaptive limit from 15k→3k in Redis | Prevented immediate hang from persisted high limit |
+| 2026-03-08 | Enabled MultisigTransaction + MultisigConfirmation indexing | `insert_multisig_tx()` in tx_processor for `execTransaction` events |
+| 2026-03-08 | Reprocessed 17,612 `execTransaction` decoded txs | Backfilled 13,488 multisig txs + 23,248 confirmations |
 
 ## Potential Optimizations (Not Yet Applied)
 1. **Parallel batch workers**: Spawn multiple indexer instances scanning non-overlapping block ranges
 2. **ERC20 skip-ahead**: Skip block ranges with zero known Safes (requires pre-scan)
-3. **Dedicated RPC**: Self-hosted node eliminates rate limits
-4. **Batch RPC for Safe Events indexer**: Same pattern as ERC20 8.5A (DB-first + batch RPC)
+3. **Batch RPC for Safe Events indexer**: Same pattern as ERC20 8.5A (DB-first + batch RPC)
+4. **Topic-only filtering**: Don't pass addresses to `eth_getLogs`, filter client-side instead (avoids address scaling problem)
 
 ---
 
@@ -232,3 +290,66 @@
 - **Updated positions (21:14 UTC)**: safe=20.33M (31.5%), erc20=5.28M (8.2%), proxy=CAUGHT UP
 - **Data (21:14 UTC)**: 6,548 Safes, 157,126 txs, 100,930 internal txs, 114,388 ERC20 transfers
 - **Revised ETAs**: At effective ~63/~42 blk/s: safe ~**8 days**, erc20 ~**16 days** (with RPC hangs)
+- **Stopped for**: Switch to QuikNode dedicated RPC
+
+### Run 7 — 2026-03-07 21:20 UTC (QuikNode RPC, first attempt)
+- **Config**: QuikNode RPC + safe events 10k batch (redis-saved limit lost, no volume)
+- **Start positions**: proxy=CAUGHT UP, safe=20.49M, erc20=5.35M
+- **Changes**:
+  - Switched `ETHEREUM_NODE_URL` to QuikNode dedicated endpoint
+  - docker-compose.yml: `ETH_EVENTS_BLOCK_PROCESS_LIMIT=10000`
+- **Result**: Safe events first cycle 10k/12s = **810 blk/s** — fast! But second cycle (15k, adaptive growth) **hung for 37+ minutes**
+- ERC20 healthy at 10k/22s = ~400 blk/s throughout
+- **Root cause**: `eth_getLogs` with 6,548 addresses hangs on both public and paid RPCs when batch too large
+- No request timeout in `reqwest::Client` → infinite hang (no error, no timeout, silent stall)
+- Redis had no volume → adaptive limits lost on restart, defaulted back to 10k/50k
+- **Stopped at 21:29 UTC** (9 min) — safe events hung, ERC20 at 5.44M
+
+### Run 7b — 2026-03-07 22:08 UTC (QuikNode + safe events limit lowered)
+- **Config**: QuikNode + `ETH_EVENTS_BLOCK_PROCESS_LIMIT=3000`, `ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX=10000`
+- **Start positions**: proxy=CAUGHT UP, safe=20.49M, erc20=5.47M
+- **Changes**: Lower safe events default batch to 3k, cap at 10k
+- **Result**: Safe events first cycle (3k) completed, then adaptive grew to ~15k and **hung again** (same issue)
+- ERC20 continued healthy
+- **Root cause confirmed**: issue is address count (6,548), not block count. Even 3k blocks × 13 chunks of 500 addresses still overwhelms QuikNode when sent concurrently
+- **Stopped for**: Code fix — add 120s request timeout + reduce chunk size 1000→500 + reduce concurrency 20→5
+- **Code changes applied** (requires image rebuild):
+  - `provider.rs`: `reqwest::Client::builder().timeout(120s)` — prevents infinite hangs
+  - `safe_events.rs`: chunk size 1000→500, max concurrent 20→5 — reduces RPC pressure
+  - `docker-compose.yml`: Redis volume added for adaptive limit persistence
+
+### Run 8 — 2026-03-07 22:31 UTC (QuikNode + timeout fix + reduced concurrency)
+- **Config**: QuikNode + 120s request timeout + chunk=500 + concurrency=5 + `ETH_EVENTS_BLOCK_PROCESS_LIMIT=3000` (max 10k)
+- **Start positions**: proxy=CAUGHT UP, safe=20.50M, erc20=6.12M
+- **Changes**:
+  - `provider.rs`: `reqwest::Client::builder().timeout(Duration::from_secs(120))`
+  - `safe_events.rs`: chunk size 1000→500, max concurrent 20→5
+  - Redis volume added for adaptive limit persistence
+- **Startup issue**: Safe events and ERC20 indexers were **silently blocked by stale Redis locks** (`locks:tasks:index_erc20_events`, `locks:tasks:check_reorgs`) from previous container. Only proxy factory and processing ran for ~4 minutes.
+  - Fix: `redis-cli DEL locks:tasks:index_erc20_events locks:tasks:check_reorgs`
+  - Safe events adaptive limit was persisted at 15k (from Run 7b hang) — reset to 3k: `redis-cli SET indexer:adaptive_limit:safe_events 3000 EX 86400`
+- **Result**: Both indexers now running smoothly, **no more infinite hangs**
+  - Safe events: ramped 3k(3.9s)→6k(9.4s)→9k(13.3s)→10k(15.0s, capped). Avg ~15s/cycle = **~600 blk/s**
+  - One outlier at 37.7s (147 logs in dense range) — still completed fine with 120s timeout
+  - ERC20: stable at 10k/25s = **~400 blk/s**
+- **Positions (22:38 UTC, 7 min in)**: safe=20.56M (31.8%), erc20=6.16M (9.5%), proxy=CAUGHT UP
+- **ETA**: safe ~20h, erc20 ~41h
+- **Key learnings**:
+  1. **120s request timeout is essential** — prevents infinite RPC hangs
+  2. **Redis locks survive container restarts** — need graceful cleanup on shutdown or shorter TTLs
+  3. **Adaptive limits persisted at bad values** — need to cap at `block_process_limit_max` on load
+
+### Run 8b — 2026-03-08 01:36 UTC (multisig indexing enabled)
+- **Config**: Same as Run 8 + MultisigTransaction/MultisigConfirmation insert in tx_processor
+- **Start positions**: proxy=CAUGHT UP, safe=22.39M, erc20=8.48M
+- **Changes**:
+  - `tx_processor.rs`: `insert_multisig_tx()` — on `execTransaction`, builds `SafeTx`, computes EIP-712 `safe_tx_hash`, inserts `MultisigTransaction` (upsert on hash) + `MultisigConfirmation` rows from parsed signatures
+  - Previous image was missing this code (Docker layer cache served stale `cargo build`; fixed with `--no-cache`)
+- **Backfill**: Reset 17,612 already-processed `execTransaction` rows (`UPDATE ... SET processed = false`), reprocessed in ~15s
+  - Created 13,488 MultisigTransaction rows + 23,248 MultisigConfirmation rows
+  - Difference (17,612 vs 13,488) due to upsert deduplication on `safe_tx_hash`
+- **Impact on velocity**: Safe events throughput dropped from ~600 blk/s to ~225 blk/s due to additional DB inserts per `execTransaction` (multisig tx + confirmations + version lookup)
+- **Positions (01:40 UTC)**: safe=22.43M (34.7%), erc20=8.56M (13.2%), proxy=CAUGHT UP
+- **Data (01:40 UTC)**: 6,548 Safes, 188,183 txs, 132,412 internal txs, 50,811 decoded txs, 13,488 multisig txs, 23,248 confirmations, 139,580 ERC20 transfers
+- **ETA**: safe ~52h, erc20 ~39h
+- **Key finding**: Docker build cache can serve stale `cargo build` layers even when source files change — use `docker compose build --no-cache` after significant code changes

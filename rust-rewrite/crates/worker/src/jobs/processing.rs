@@ -21,7 +21,11 @@ pub async fn process_decoded_txs(
         Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
-        let processor = TxProcessorService::new(state.pool.clone());
+        let processor = TxProcessorService {
+            pool: state.pool.clone(),
+            event_publisher: None,
+            chain_id: state.config.chain_id.clone(),
+        };
         let batch_limit = state.config.eth_internal_tx_decoded_process_batch;
 
         // Fetch distinct Safe addresses that have unprocessed decoded transactions.

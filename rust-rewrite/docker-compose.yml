@@ -33,6 +33,8 @@ services:
     image: redis:7-alpine
     ports:
       - "6380:6379"      # 6380 on host to avoid conflict with any local Redis
+    volumes:
+      - redisdata:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -61,7 +63,7 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
       REDIS_URL: redis://redis:6379
-      ETHEREUM_NODE_URL: https://rpc.soniclabs.com
+      ETHEREUM_NODE_URL: https://winter-warmhearted-aura.sonic-mainnet.quiknode.pro/0df2599a0026e82f300760139f18c2132104492b/
       ETH_L2_NETWORK: "true"
       ETH_REORG_BLOCKS: "200"
       PORT: "8000"
@@ -77,13 +79,14 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
       REDIS_URL: redis://redis:6379
-      ETHEREUM_NODE_URL: https://rpc.soniclabs.com
+      ETHEREUM_NODE_URL: https://winter-warmhearted-aura.sonic-mainnet.quiknode.pro/0df2599a0026e82f300760139f18c2132104492b/
       ETH_L2_NETWORK: "true"
       ETH_REORG_BLOCKS: "200"
       # Batch sizes tuned for Sonic Mainnet (high log density)
-      ETH_EVENTS_BLOCK_PROCESS_LIMIT: "50000"
+      ETH_EVENTS_BLOCK_PROCESS_LIMIT: "3000"
       ETH_ERC20_BLOCK_PROCESS_LIMIT: "5000"
       ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX: "10000"
+      ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX: "10000"
       ETH_PROXY_BLOCK_PROCESS_LIMIT: "200000"
       RUST_LOG: "info,indexer::tx_processor=debug,worker::jobs::processing=debug,common::repositories::internal_tx_decoded=debug"
     depends_on:
@@ -94,3 +97,4 @@ services:
 
 volumes:
   pgdata:
+  redisdata:

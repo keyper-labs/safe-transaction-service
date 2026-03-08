@@ -398,6 +398,28 @@ mod tests {
     }
 
     #[test]
+    fn safe_tx_hash_sonic_safe_023c_nonce0() {
+        // Exact inputs from DB for Safe 0x023C5829E59525A4744AB55F975cFc2747c8106f nonce=0
+        // Python produces: 0x115b266eaf2f74cf451fdef67c1a5531b17ee9fc0474a7ea04f84032399c0b08
+        let tx = SafeTx {
+            safe: address!("023C5829E59525A4744AB55F975cFc2747c8106f"),
+            to: address!("BBb7412f5dAc3Ed358C42E34b51BA2256fb3EB17"),
+            value: U256::ZERO,
+            data: Bytes::from(hex::decode("4699835300000000000000000000000014149ab9476c12ab55ef6831cbe973b77de7f2ac000000000000000000000027ddd9a33065914a25aece32ee890db11efb517432").unwrap()),
+            operation: 1,
+            safe_tx_gas: U256::ZERO,
+            base_gas: U256::ZERO,
+            gas_price: U256::ZERO,
+            gas_token: Address::ZERO,
+            refund_receiver: Address::ZERO,
+            nonce: U256::ZERO,
+        };
+        let hash = tx.safe_tx_hash(146, &SafeVersion::V1_4_1);
+        let expected = b256!("115b266eaf2f74cf451fdef67c1a5531b17ee9fc0474a7ea04f84032399c0b08");
+        assert_eq!(hash, expected, "safe_tx_hash must match Python's computation");
+    }
+
+    #[test]
     fn safe_tx_hash_eip712_prefix_structure() {
         // Verify the hash is computed using the EIP-712 0x19 0x01 prefix by
         // checking that the result differs from a raw keccak256 of the inputs

@@ -61,8 +61,8 @@ impl SafeEventsIndexer {
                 &to_hex,
                 &topics,
                 safe_addresses,
-                1000, // chunk_size
-                20,   // max_concurrent
+                500,  // chunk_size (smaller than ERC20: safe events has more topics per address)
+                5,    // max_concurrent (avoid rate limiting on paid RPCs)
             )
             .await?;
 
@@ -351,6 +351,24 @@ impl SafeEventsIndexer {
         .execute(&mut *conn)
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+
+        // ── 4b. Enrich EthereumTx with sender from additionalInfo ────────────────
+        // The sender (msg.sender/executor) is decoded from additionalInfo and stored
+        // in args["sender"]. Update the EthereumTx._from field so the API can show
+        // the correct executor.
+        if let Some(sender_hex) = args.get("sender").and_then(|v| v.as_str()) {
+            if let Some(sender_bytes) = hex_to_bytes(sender_hex) {
+                if sender_bytes.len() == 20 {
+                    let _ = sqlx::query(
+                        "UPDATE history_ethereumtx SET _from = $1 WHERE tx_hash = $2 AND _from = '\\x0000000000000000000000000000000000000000'",
+                    )
+                    .bind(&sender_bytes)
+                    .bind(&tx_hash_bytes)
+                    .execute(&mut *conn)
+                    .await;
+                }
+            }
+        }
 
         // ── 5. Child InternalTx for outgoing ether transfers ─────────────────────
         // SafeMultiSigTransaction with value > 0 and empty data simulates an
