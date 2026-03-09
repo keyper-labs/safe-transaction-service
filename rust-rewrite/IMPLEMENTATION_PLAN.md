@@ -23,6 +23,7 @@
 | **8.5** | Indexing Performance Optimization | ✅ Complete | Batch RPC, caches, adaptive limits, concurrent getLogs |
 | **8.6** | Configuration Parity | ✅ Complete | 14 new env vars, all hardcoded values replaced |
 | **9** | Production Hardening | 🟡 In progress | 9.0–9.6 done; 9.7–9.9 pending |
+| **10** | Sharded Parallel Indexing | ⬜ Not started | Block-range sharding across N workers |
 
 ### Phase 6 Sub-phase Breakdown
 
@@ -2068,6 +2069,289 @@ fn bench_safe_tx_hash(c: &mut Criterion) { /* compute hash 1000 times */ }
 
 ---
 
+## Phase 10 — Sharded Parallel Indexing — ⬜ NOT STARTED
+
+> **Goal**: Enable N worker replicas to index disjoint block ranges simultaneously, achieving near-linear speedup for initial chain sync.
+
+### Background
+
+Both the Django and Rust implementations use Redis singleton locks per indexing job — only one worker can scan at a time. This is safe but slow: a single worker scanning Sonic mainnet (~17M blocks) takes ~7 hours. With sharded indexing, 4 workers can finish in ~2 hours.
+
+Django cannot easily support this due to Celery's fire-and-forget model, lack of shared caches, and GIL-bound gevent concurrency. Rust's async runtime, in-process caches, and explicit block-range functions make sharding a natural extension.
+
+### Architecture
+
+```
+                    K8s StatefulSet (replicas: N)
+                              │
+        ┌─────────────────────┼─────────────────────┐
+   worker-0              worker-1              worker-2
+   SHARD_ID=0            SHARD_ID=1            SHARD_ID=2
+   blocks 0..5M          blocks 5M..10M        blocks 10M..HEAD
+        │                     │                     │
+        ▼                     ▼                     ▼
+   Own DB cursor         Own DB cursor         Own DB cursor
+   Own Redis lock        Own Redis lock        Own Redis lock
+   ────────────── Same PostgreSQL tables ──────────────
+```
+
+Each shard:
+- Owns a contiguous block range (boundaries computed from `TOTAL_SHARDS`)
+- Tracks its own cursor via `shard_id` column in `history_indexingstatus`
+- Acquires lock `index_safe_events:shard_{id}` (no conflicts between shards)
+- Maintains its own adaptive block limit in Redis (`indexer:adaptive_limit:erc20:shard_{id}`)
+- Writes to the same data tables (rows don't overlap since events at block X only belong to one shard)
+
+Default `TOTAL_SHARDS=1, WORKER_SHARD_ID=0` preserves current single-worker behavior.
+
+### Execution Plan
+
+| Step | Task | Files | Effort |
+|------|------|-------|--------|
+| **10.1** | Config: add `WORKER_SHARD_ID` and `TOTAL_SHARDS` env vars | `common/src/config.rs` | S |
+| **10.2** | Migration: add `shard_id` column to `history_indexingstatus` | `migrations/20240107_sharding.sql` | S |
+| **10.3** | Repository: shard-aware read/write for `IndexingStatusRepo` | `common/src/repositories/indexing_status.rs` | S |
+| **10.4** | Block range: implement `next_range_sharded()` computing shard boundaries | `indexer/src/block_range.rs` | M |
+| **10.5** | Locks: append `:shard_{id}` to distributed lock keys | `common/src/lock.rs`, `worker/src/jobs/indexing.rs` | S |
+| **10.6** | Redis keys: namespace adaptive limits per shard | `indexer/src/block_range.rs` | S |
+| **10.7** | Job handlers: wire shard config into all indexing jobs | `worker/src/jobs/indexing.rs` | M |
+| **10.8** | K8s: convert worker Deployment → StatefulSet with pod ordinal as shard ID | `k8s/worker/` | S |
+| **10.9** | Shard merger: detect when all shards reach HEAD and unify cursors | `worker/src/jobs/indexing.rs` | M |
+| **10.10** | Tests + documentation | Unit tests, integration tests | M |
+
+### 10.1 Configuration — `AppConfig` Extension
+
+Add to `common/src/config.rs`:
+
+```rust
+// New fields in AppConfig
+pub worker_shard_id: u64,     // WORKER_SHARD_ID (default: 0)
+pub total_shards: u64,        // TOTAL_SHARDS (default: 1)
+```
+
+Validation: `worker_shard_id < total_shards`, panic at startup if violated.
+
+### 10.2 Migration — `history_indexingstatus` Shard Column
+
+```sql
+-- 20240107_sharding.sql
+ALTER TABLE history_indexingstatus
+  ADD COLUMN shard_id INTEGER NOT NULL DEFAULT 0;
+
+-- Composite unique: one cursor per (indexing_type, shard_id)
+CREATE UNIQUE INDEX idx_indexingstatus_type_shard
+  ON history_indexingstatus (indexing_type, shard_id);
+```
+
+Backward compatible: existing rows get `shard_id=0` (matches `WORKER_SHARD_ID=0` default).
+
+### 10.3 Repository — Shard-Aware Queries
+
+Update `IndexingStatusRepo`:
+
+```rust
+// Read cursor for this shard
+pub async fn get_block_number(
+    pool: &PgPool, indexing_type: i32, shard_id: u64
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT block_number FROM history_indexingstatus
+         WHERE indexing_type = $1 AND shard_id = $2"
+    )
+    .bind(indexing_type).bind(shard_id as i32)
+    .fetch_optional(pool).await
+}
+
+// Upsert cursor for this shard
+pub async fn upsert_block_number(
+    pool: &PgPool, indexing_type: i32, shard_id: u64, block: i64
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO history_indexingstatus (indexing_type, shard_id, block_number)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (indexing_type, shard_id) DO UPDATE SET block_number = $3"
+    )
+    .bind(indexing_type).bind(shard_id as i32).bind(block)
+    .execute(pool).await?;
+    Ok(())
+}
+```
+
+### 10.4 Block Range — Shard Boundaries
+
+```rust
+impl BlockRangeConfig {
+    /// Compute the block range this shard is responsible for.
+    /// Shard boundaries: [shard_start, shard_end)
+    ///   shard_start = (chain_head / total_shards) * shard_id
+    ///   shard_end   = (chain_head / total_shards) * (shard_id + 1)
+    ///   Last shard gets the remainder.
+    pub fn next_range_sharded(
+        &self,
+        last_scanned: u64,
+        current_block: u64,
+        shard_id: u64,
+        total_shards: u64,
+    ) -> Option<(u64, u64)> {
+        if total_shards <= 1 {
+            return self.next_range(last_scanned, current_block);
+        }
+
+        let safe_head = current_block.saturating_sub(self.confirmations);
+        let shard_size = safe_head / total_shards;
+        let shard_start = shard_size * shard_id;
+        let shard_end = if shard_id == total_shards - 1 {
+            safe_head  // last shard takes the remainder
+        } else {
+            shard_size * (shard_id + 1) - 1
+        };
+
+        let from = last_scanned.max(shard_start) + 1;
+        if from > shard_end {
+            return None; // This shard is fully caught up
+        }
+
+        let to = (from + self.block_process_limit - 1).min(shard_end);
+        Some((from, to))
+    }
+}
+```
+
+Key property: shards own **contiguous, non-overlapping** ranges. No duplicate events possible.
+
+### 10.5 Distributed Locks — Shard-Aware Keys
+
+```rust
+// Before:
+let lock = DistributedLock::new(redis, "index_safe_events", ttl);
+// Lock key: "locks:tasks:index_safe_events"
+
+// After:
+let lock_name = if config.total_shards > 1 {
+    format!("index_safe_events:shard_{}", config.worker_shard_id)
+} else {
+    "index_safe_events".to_string()
+};
+let lock = DistributedLock::new(redis, &lock_name, ttl);
+// Lock key: "locks:tasks:index_safe_events:shard_0"
+```
+
+### 10.6 Redis Adaptive Limits — Per-Shard Keys
+
+```rust
+// Before:
+config.load_adaptive_limit(&redis, "safe_events").await;
+// Key: "indexer:adaptive_limit:safe_events"
+
+// After:
+let key = if total_shards > 1 {
+    format!("safe_events:shard_{shard_id}")
+} else {
+    "safe_events".to_string()
+};
+config.load_adaptive_limit(&redis, &key).await;
+// Key: "indexer:adaptive_limit:safe_events:shard_0"
+```
+
+### 10.7 Job Handlers — Wire Shard Config
+
+Update all job handlers in `worker/src/jobs/indexing.rs` to:
+1. Read `shard_id` and `total_shards` from `WorkerState.config`
+2. Use `next_range_sharded()` instead of `next_range()`
+3. Use shard-aware lock name
+4. Use shard-aware `IndexingStatusRepo` queries
+5. Use shard-aware Redis adaptive limit keys
+
+Affected jobs: `index_safe_events`, `index_erc20_events`, `index_proxy_factory`, `index_internal_txs`, `check_sync_status`.
+
+### 10.8 Kubernetes — StatefulSet with Pod Ordinal
+
+Replace `worker` Deployment with a StatefulSet:
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: worker
+  namespace: sonic-rust
+spec:
+  serviceName: worker
+  replicas: 4
+  selector:
+    matchLabels:
+      app: worker
+  template:
+    spec:
+      containers:
+        - name: worker
+          image: registry.digitalocean.com/palmera/safe-tx-service-rust:latest
+          command: ["worker"]
+          env:
+            - name: TOTAL_SHARDS
+              value: "4"
+            # Pod ordinal injected via downward API
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          # Worker binary parses shard ID from POD_NAME suffix:
+          # worker-0 → SHARD_ID=0, worker-1 → SHARD_ID=1, etc.
+          envFrom:
+            - configMapRef:
+                name: rust-tx-api-config
+```
+
+Worker `main.rs` parses shard ID from pod name: `worker-0` → `shard_id=0`.
+
+### 10.9 Shard Merger — Catch-up Completion
+
+When all shards reach `HEAD`, consolidate into a single cursor:
+
+```rust
+async fn check_shard_convergence(
+    pool: &PgPool,
+    total_shards: u64,
+    current_block: u64,
+    confirmations: u64,
+) -> bool {
+    let safe_head = current_block - confirmations;
+    let threshold = safe_head - 100; // within 100 blocks of head
+
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_indexingstatus
+         WHERE indexing_type = $1 AND block_number >= $2"
+    )
+    .bind(INDEXING_TYPE_SAFE_EVENTS)
+    .bind(threshold as i64)
+    .fetch_one(pool).await.unwrap_or(0);
+
+    count >= total_shards as i64
+}
+```
+
+Once all shards converge, the system can optionally collapse to `TOTAL_SHARDS=1` for steady-state operation (where sharding overhead isn't needed since the worker just follows HEAD).
+
+### 10.10 Tests
+
+- [ ] Unit: `next_range_sharded()` — verify non-overlapping ranges, full coverage, last-shard remainder
+- [ ] Unit: shard boundary edge cases (0 blocks, 1 shard, HEAD < total_shards)
+- [ ] Unit: lock key generation includes shard ID
+- [ ] Integration: two workers with `shard_id=0` and `shard_id=1` run simultaneously without lock conflicts
+- [ ] Integration: events at shard boundary blocks are indexed exactly once
+- [ ] Integration: default `total_shards=1` matches current behavior exactly
+
+### Phase 10 Exit Criteria
+
+| Gate | Criterion |
+|------|-----------|
+| Backward compat | `TOTAL_SHARDS=1` produces identical results to pre-sharding code |
+| No duplicates | Events at shard boundaries are indexed exactly once across all shards |
+| Linear speedup | 4 shards ≥ 3× throughput of 1 shard on same chain |
+| Convergence | All shards reach HEAD within 10% time of each other |
+| K8s ready | StatefulSet with N replicas works with zero manual shard assignment |
+
+---
+
 ## Appendix A — Test Infrastructure
 
 ### A.1 Test Database Setup
@@ -2150,4 +2434,4 @@ api ─────────────────────────�
 
 ---
 
-*Plan authored: 2026-03-03. Last updated: 2026-03-07 — reflects Phase 0–9.6 + 8.5 completion (all unit tests pass + 223 integration ignored), Phase 9.7–9.9 remaining.*
+*Plan authored: 2026-03-03. Last updated: 2026-03-09 — reflects Phase 0–9.6 + 8.5 completion, K8s deployment to GKE (sonic-rust namespace), Phase 10 (sharded parallel indexing) planned.*
