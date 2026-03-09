@@ -8,7 +8,7 @@ metadata:
     component: rust-tx-service
 spec:
   serviceName: worker
-  replicas: 4
+  replicas: 2
   selector:
     matchLabels:
       app: worker
@@ -20,7 +20,7 @@ spec:
     spec:
       containers:
         - name: worker
-          image: registry.digitalocean.com/palmera/safe-tx-service-rust:latest
+          image: registry.digitalocean.com/palmera/safe-tx-service-rust:0.1.0
           command: ["worker"]
           envFrom:
             - configMapRef:
@@ -30,7 +30,7 @@ spec:
             # The worker binary extracts shard ID from the pod ordinal
             # suffix of POD_NAME (e.g., worker-2 -> shard 2).
             - name: TOTAL_SHARDS
-              value: "4"
+              value: "2"
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -38,10 +38,10 @@ spec:
           resources:
             requests:
               cpu: 200m
-              memory: 256Mi
+              memory: 512Mi
             limits:
               cpu: 1000m
-              memory: 512Mi
+              memory: 1Gi
       affinity:
         nodeAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:

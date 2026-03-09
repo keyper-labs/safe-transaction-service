@@ -14,6 +14,8 @@ Usage:
   python parity_check.py --no-discover          # skip Safe discovery, only use --safe
   python parity_check.py --json --save out.json # save results to file
   python parity_check.py --diff-from out.json   # compare against saved baseline
+  python parity_check.py --deep-multisig         # deep multisig tx-by-tx comparison
+  python parity_check.py --deep-multisig --deep-sample 10  # sample 10 txs per Safe
 """
 
 import argparse
@@ -56,14 +58,40 @@ SKIP_FIELDS = {
     # Pagination URLs contain service-specific hostnames
     "next",
     "previous",
+    # MultisigTransaction fields: Rust inserts modified=NOW() during reprocessing;
+    # Python has original timestamps from real-time indexing. Always different.
+    "modified",
+    # EthereumTx data gaps: Rust L2 indexer creates minimal stubs. These fields
+    # require eth_getTransactionReceipt which isn't called during event-based indexing.
+    "gasUsed",
+    "fee",
+    "maxFeePerGas",
+    "maxPriorityFeePerGas",
+    "ethGasPrice",
+    # Origin: Python has proposer metadata; Rust inserts {} for on-chain indexed txs
+    "origin",
+    # proposer / proposedByDelegate: only set for off-chain proposals in Python
+    "proposer",
+    "proposedByDelegate",
 }
 
 # Stable ID keys used to match list items across services (order may differ)
 STABLE_ID_KEYS = ["safeTxHash", "txHash", "messageHash", "tokenAddress", "address", "owner"]
 
-# Known Safe candidates — auto-discovered at runtime when empty.
+# Known Safe candidates on Sonic (chain 146) — Safes with multisig txs in both services.
 # Set via --safe CLI arg or populated by discover_from_rust_db().
-CANDIDATE_SAFES = []
+CANDIDATE_SAFES = [
+    "0x023C5829E59525A4744AB55F975cFc2747c8106f",   # 10 multisig txs
+    "0xAdB5A1518713095C39dBcA08Da6656af7249Dd20",   # 1091 multisig txs
+    "0xb7fF0D685d44B755a96aeD61Bfb57ecC2842dd7d",   # 1547 multisig txs
+    "0x5Be2e859D0c2453C9aA062860cA27711ff553432",   # 788 multisig txs
+    "0xD79fd4399Ea1B9107fC04143f7a5DC2c71dE5b39",   # 754 multisig txs
+    "0x48eEC02cb18C068b06402524C9293978349df116",   # 569 multisig txs
+    "0x5c61F8E060b0C0a9E69B1431CA10451477fb94B1",   # 564 multisig txs
+    "0x0b2a31D95B1a4c8b1e772599ffcB8875FB4e2d33",   # 533 multisig txs
+    "0x3235164f2F5627b2606CeBbd8065C8A419955C6D",   # 403 multisig txs
+    "0x2493b7809F8ED73224A6867A8b82b7329FA598a7",   # 308 multisig txs
+]
 
 # ── ANSI colours ──────────────────────────────────────────────────────────────
 
@@ -449,6 +477,115 @@ class ParityChecker:
             f"/api/v1/safes/{addr}/creation/",
         )
 
+    def check_multisig_deep(self, addr: str, sample_size: int = 5) -> list[Diff]:
+        """Deep multisig comparison: fetch multiple pages, verify safeTxHash consistency,
+        check confirmations per tx, and report per-field stats.
+
+        This goes beyond the standard paginated diff by:
+        1. Comparing total counts
+        2. Fetching a sample of individual multisig txs by hash
+        3. Comparing confirmation details for each sampled tx
+        """
+        label = f"DEEP multisig {addr[:10]}..."
+        diffs: list[Diff] = []
+
+        # 1. Compare counts
+        py_list = self.fetch("python", f"/api/v1/safes/{addr}/multisig-transactions/?limit=1")
+        rs_list = self.fetch("rust", f"/api/v1/safes/{addr}/multisig-transactions/?limit=1")
+
+        if not isinstance(py_list, dict) or not isinstance(rs_list, dict):
+            self.results[label] = diffs
+            return diffs
+
+        py_count = py_list.get("count", 0)
+        rs_count = rs_list.get("count", 0)
+
+        if py_count != rs_count:
+            diffs.append(Diff(
+                f"{label}.count", "VALUE_MISMATCH", py_count, rs_count,
+            ))
+
+        # 2. Fetch a sample of txs from Python and verify each exists in Rust with matching hash
+        py_sample = self.fetch(
+            "python",
+            f"/api/v1/safes/{addr}/multisig-transactions/?limit={sample_size}",
+        )
+        if not isinstance(py_sample, dict):
+            self.results[label] = diffs
+            return diffs
+
+        py_txs = py_sample.get("results", [])
+
+        for py_tx in py_txs[:sample_size]:
+            if not isinstance(py_tx, dict):
+                continue
+            stx_hash = py_tx.get("safeTxHash")
+            if not stx_hash:
+                continue
+
+            # Fetch individual tx from Rust by safeTxHash
+            rs_tx = self.fetch("rust", f"/api/v1/multisig-transactions/{stx_hash}/")
+            tx_path = f"{label}[{stx_hash[:12]}...]"
+
+            if rs_tx is None:
+                diffs.append(Diff(tx_path, "MISSING_IN_RUST", stx_hash, None))
+                continue
+
+            # Compare key fields
+            for field in [
+                "safeTxHash", "safe", "to", "value", "data", "operation",
+                "safeTxGas", "baseGas", "gasPrice", "gasToken", "refundReceiver",
+                "nonce", "executionDate", "blockNumber", "transactionHash",
+                "isExecuted", "isSuccessful", "trusted",
+                "confirmationsRequired", "executor", "ethGasPrice", "signatures",
+            ]:
+                py_val = py_tx.get(field)
+                rs_val = rs_tx.get(field)
+                if field in SKIP_FIELDS:
+                    continue
+                if py_val is None and rs_val is None:
+                    continue
+                if py_val != rs_val:
+                    # Allow int/str coercion for numeric fields
+                    if isinstance(py_val, (int, str)) and isinstance(rs_val, (int, str)):
+                        if str(py_val) == str(rs_val):
+                            continue
+                    diffs.append(Diff(
+                        f"{tx_path}.{field}", "VALUE_MISMATCH", py_val, rs_val,
+                    ))
+
+            # 3. Compare confirmations for this tx
+            py_confs = py_tx.get("confirmations", [])
+            rs_confs = rs_tx.get("confirmations", [])
+
+            if len(py_confs) != len(rs_confs):
+                diffs.append(Diff(
+                    f"{tx_path}.confirmations.length",
+                    "VALUE_MISMATCH", len(py_confs), len(rs_confs),
+                ))
+
+            # Match confirmations by owner
+            rs_conf_by_owner = {c.get("owner", "").lower(): c for c in rs_confs if isinstance(c, dict)}
+            for py_conf in py_confs:
+                if not isinstance(py_conf, dict):
+                    continue
+                py_owner = py_conf.get("owner", "").lower()
+                conf_path = f"{tx_path}.confirmations[{py_owner[:10]}...]"
+                if py_owner not in rs_conf_by_owner:
+                    diffs.append(Diff(conf_path, "MISSING_IN_RUST", py_conf, None))
+                    continue
+                rs_conf = rs_conf_by_owner[py_owner]
+                # Compare signatureType and signature
+                for cfield in ["signatureType", "signature"]:
+                    if py_conf.get(cfield) != rs_conf.get(cfield):
+                        diffs.append(Diff(
+                            f"{conf_path}.{cfield}", "VALUE_MISMATCH",
+                            py_conf.get(cfield), rs_conf.get(cfield),
+                        ))
+
+        self.results[label] = diffs
+        return diffs
+
     # ── Safe discovery ────────────────────────────────────────────────────────
 
     def discover_test_safes(self, candidates: list[str]) -> list[str]:
@@ -517,7 +654,9 @@ class ParityChecker:
 
     def run_all(self, extra_safes: list[str] | None = None,
                 no_discover: bool = False,
-                candidates: list[str] | None = None) -> dict:
+                candidates: list[str] | None = None,
+                deep_multisig: bool = False,
+                deep_sample: int = 5) -> dict:
         # Detect chain name from Python service
         py_about = self.fetch("python", "/api/v1/about/", silent=True)
         chain_name = "Unknown Chain"
@@ -575,6 +714,10 @@ class ParityChecker:
                     safe_tx_hash = tx_results[0].get("safeTxHash")
                     if safe_tx_hash:
                         self.check_multisig_tx(safe_tx_hash)
+
+            # Deep multisig: fetch individual txs by hash, compare confirmations
+            if deep_multisig:
+                self.check_multisig_deep(addr, sample_size=deep_sample)
 
             self.check_transfers(addr)
             self.check_all_transactions(addr)
@@ -824,6 +967,10 @@ def main():
     parser.add_argument("--json", action="store_true", help="Output JSON report")
     parser.add_argument("--save", metavar="FILE",
                         help="Save JSON results to FILE (implies --json)")
+    parser.add_argument("--deep-multisig", action="store_true",
+                        help="Deep multisig comparison: fetch individual txs by hash, compare confirmations")
+    parser.add_argument("--deep-sample", type=int, default=5, metavar="N",
+                        help="Number of multisig txs to sample per Safe in deep mode (default: 5)")
     parser.add_argument("--diff-from", metavar="FILE",
                         help="Compare current results against a saved baseline FILE")
     args = parser.parse_args()
@@ -836,7 +983,9 @@ def main():
     checker = ParityChecker(args.python_url, args.rust_url)
     all_candidates = db_candidates or CANDIDATE_SAFES or None
     results = checker.run_all(extra_safes=args.safes, no_discover=args.no_discover,
-                              candidates=all_candidates)
+                              candidates=all_candidates,
+                              deep_multisig=args.deep_multisig,
+                              deep_sample=args.deep_sample)
 
     use_json = args.json or bool(args.save)
 

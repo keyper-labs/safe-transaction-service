@@ -31,6 +31,7 @@ RUN apt-get update && \
 COPY --from=builder /app/target/release/api /usr/local/bin/api
 COPY --from=builder /app/target/release/worker /usr/local/bin/worker
 COPY --from=builder /app/migrations /app/migrations
+COPY --from=builder /app/scripts /app/scripts
 
 # Install psql for running plain SQL migrations
 RUN apt-get update && \

@@ -13,7 +13,7 @@ use worker::jobs::indexing::{
     reindex_erc20_events, reindex_master_copies, ReindexErc20EventsJob, ReindexMasterCopiesJob,
     WorkerState,
 };
-use worker::worker::build_monitor;
+use worker::worker::{build_monitor, spawn_indexing_tasks};
 
 async fn shutdown_signal() -> Result<(), std::io::Error> {
     let ctrl_c = tokio::signal::ctrl_c();
@@ -145,15 +145,25 @@ async fn main() -> anyhow::Result<()> {
                 has_rpc = state.rpc.is_some(),
                 shard_id = state.config.worker_shard_id,
                 total_shards = state.config.total_shards,
+                shard_initial_batch = state.config.shard_initial_batch,
                 "worker starting"
             );
 
+            // Spawn core indexers as independent tokio tasks (true parallelism).
+            let indexer_handles = spawn_indexing_tasks(&state);
+
+            // Build apalis monitor for non-indexing periodic jobs.
             let monitor = build_monitor(state)?;
 
-            // Run until ctrl-c or SIGTERM
+            // Run monitor until ctrl-c or SIGTERM. Indexer tasks run alongside.
             monitor
                 .run_with_signal(shutdown_signal())
                 .await?;
+
+            // Cancel indexer tasks on shutdown.
+            for h in indexer_handles {
+                h.abort();
+            }
 
             tracing::info!("worker shut down");
         }

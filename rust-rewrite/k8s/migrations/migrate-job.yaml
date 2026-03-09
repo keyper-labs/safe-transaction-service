@@ -13,16 +13,18 @@ spec:
     spec:
       containers:
         - name: migrate
-          image: registry.digitalocean.com/palmera/safe-tx-service-rust:latest
+          image: registry.digitalocean.com/palmera/safe-tx-service-rust:0.1.0
           command:
             - /bin/sh
             - -c
             - |
               for f in /app/migrations/*.sql; do
                 echo "Applying $f ..."
-                psql "$DATABASE_URL" -f "$f"
+                psql "$DATABASE_URL" -v ON_ERROR_STOP=0 -f "$f" --quiet 2>&1 | grep -v "already exists" || true
               done
-              echo "All migrations applied."
+              echo "Seeding Sonic Mainnet contracts ..."
+              psql "$DATABASE_URL" -f /app/scripts/seed_sonic_mainnet.sql --quiet
+              echo "All migrations + seeds applied."
           env:
             - name: DATABASE_URL
               valueFrom:

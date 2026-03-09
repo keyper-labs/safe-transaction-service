@@ -1,8 +1,3 @@
-/// Conservative batch size for the first scan of a shard.
-/// Mid-chain blocks can be extremely dense, so we start small
-/// and let the adaptive limit system grow the batch.
-pub const SHARD_INITIAL_BATCH: u64 = 100;
-
 /// Configuration and logic for adaptive block-range scanning.
 ///
 /// Mirrors Python's `EthereumIndexer` adaptive limit adjustment.
@@ -21,6 +16,31 @@ pub struct BlockRangeConfig {
     pub updated_blocks_behind: u64,
 }
 
+/// Configurable thresholds for the adaptive limit system.
+/// All values are in milliseconds. Loaded from `AppConfig::shard_adaptive_*` env vars.
+#[derive(Debug, Clone)]
+pub struct AdaptiveThresholds {
+    /// Cycle time above which batch is halved (default: 120_000).
+    pub halve_ms: u64,
+    /// Cycle time above which batch shrinks 25% (default: 90_000).
+    pub shrink_ms: u64,
+    /// Cycle time below which batch grows 50% (default: 15_000).
+    pub grow_ms: u64,
+    /// Cycle time below which batch doubles (default: 5_000).
+    pub double_ms: u64,
+}
+
+impl Default for AdaptiveThresholds {
+    fn default() -> Self {
+        Self {
+            halve_ms: 120_000,
+            shrink_ms: 90_000,
+            grow_ms: 15_000,
+            double_ms: 5_000,
+        }
+    }
+}
+
 impl Default for BlockRangeConfig {
     fn default() -> Self {
         Self {
@@ -36,30 +56,30 @@ impl Default for BlockRangeConfig {
 impl BlockRangeConfig {
     /// Adjust the scan limit based on how long the last scan took (in ms).
     ///
-    /// Tuned for blockchain indexing where per-cycle overhead (RPC setup, DB
-    /// queries) is significant. Larger batches with 15-60s cycles give the
-    /// best throughput — empirically ~1,000 blk/s for safe events (50k/50s)
-    /// vs ~490 blk/s with the original Python thresholds (11k/23s).
-    ///
-    /// Sweet spot: 15–60s cycles.
-    ///   > 120 000 ms → limit = limit / 2          (dangerously slow, RPC timeout risk)
-    ///   > 60 000 ms  → limit = limit * 3/4        (too slow, shrink moderately)
-    ///   < 5 000 ms   → limit = limit * 2          (very fast, double it)
-    ///   < 15 000 ms  → limit = limit * 3/2        (fast, grow 50%)
-    ///   (15 000–60 000 ms: sweet spot, no change)
+    /// Uses configurable thresholds from `AdaptiveThresholds` (loaded from env vars):
+    ///   > halve_ms   → limit / 2       (dangerously slow, RPC timeout risk)
+    ///   > shrink_ms  → limit * 3/4     (approaching timeout, shrink moderately)
+    ///   < double_ms  → limit * 2       (very fast, double it)
+    ///   < grow_ms    → limit * 3/2     (fast, grow 50%)
+    ///   (grow_ms–shrink_ms: sweet spot, no change)
     ///
     /// The result is capped at `block_process_limit_max` when that is > 0.
     pub fn adjust_limit(&mut self, elapsed_ms: u64) {
-        let new_limit = if elapsed_ms > 120_000 {
+        self.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds::default());
+    }
+
+    /// Like `adjust_limit` but with explicit thresholds.
+    pub fn adjust_limit_with_thresholds(&mut self, elapsed_ms: u64, t: &AdaptiveThresholds) {
+        let new_limit = if elapsed_ms > t.halve_ms {
             (self.block_process_limit / 2).max(1)
-        } else if elapsed_ms > 60_000 {
+        } else if elapsed_ms > t.shrink_ms {
             (self.block_process_limit * 3 / 4).max(1)
-        } else if elapsed_ms < 5_000 {
+        } else if elapsed_ms < t.double_ms {
             self.block_process_limit.saturating_mul(2)
-        } else if elapsed_ms < 15_000 {
+        } else if elapsed_ms < t.grow_ms {
             self.block_process_limit.saturating_mul(3) / 2
         } else {
-            // 15 000–60 000 ms: sweet spot, no change
+            // sweet spot, no change
             self.block_process_limit
         };
 
@@ -265,8 +285,8 @@ mod tests {
             block_process_limit: 100,
             ..Default::default()
         };
-        // 60 000 ms < elapsed ≤ 120 000 ms → limit * 3/4
-        cfg.adjust_limit(90_000);
+        // 90 000 ms < elapsed ≤ 120 000 ms → limit * 3/4
+        cfg.adjust_limit(100_000);
         assert_eq!(cfg.block_process_limit, 75);
     }
 
@@ -733,6 +753,8 @@ mod tests {
         // Callers should cap block_process_limit on first scan (last_scanned=0)
         // to prevent eth_getLogs from hanging on dense mid-chain block ranges.
         // This test verifies the pattern used in job handlers.
+        // shard_initial_batch comes from AppConfig (SHARD_INITIAL_BATCH env var).
+        let shard_initial_batch = 2000u64;
         let mut cfg = BlockRangeConfig {
             block_process_limit: 5000,
             confirmations: 0,
@@ -744,18 +766,18 @@ mod tests {
 
         // Handler caps the limit on first scan:
         if last_scanned == 0 && total_shards > 1 {
-            cfg.block_process_limit = cfg.block_process_limit.min(SHARD_INITIAL_BATCH);
+            cfg.block_process_limit = cfg.block_process_limit.min(shard_initial_batch);
         }
-        assert_eq!(cfg.block_process_limit, 100);
+        assert_eq!(cfg.block_process_limit, 2000);
 
-        // Shard 1 starts at block 2500000 on a 10M block chain, batch = 100.
+        // Shard 1 starts at block 2500000 on a 10M block chain, batch = 2000.
         let r1 = cfg.next_range_sharded(0, 10_000_000, 1, 4).unwrap();
         assert_eq!(r1.0, 2_500_000);
-        assert_eq!(r1.1, 2_500_099); // 2_500_000 + 100 - 1
+        assert_eq!(r1.1, 2_501_999); // 2_500_000 + 2000 - 1
 
-        // After the scan, adjust_limit calibrates from the actual 100-block batch.
-        cfg.adjust_limit(4500); // 4.5s for 100 blocks → < 5s → double to 200
-        assert_eq!(cfg.block_process_limit, 200);
+        // After the scan, adjust_limit calibrates from the actual 2000-block batch.
+        cfg.adjust_limit(4500); // 4.5s for 2000 blocks → < 5s → double to 4000
+        assert_eq!(cfg.block_process_limit, 4000);
     }
 
     // ── sharded_redis_key tests ──────────────────────────────────────────

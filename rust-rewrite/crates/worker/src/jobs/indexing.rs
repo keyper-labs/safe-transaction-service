@@ -9,7 +9,7 @@ use apalis::prelude::Data;
 use common::config::AppConfig;
 use common::lock::{DistributedLock, sharded_lock_name};
 use common::repositories::indexing_status::IndexingStatusRepo;
-use indexer::block_range::{BlockRangeConfig, SHARD_INITIAL_BATCH, sharded_redis_key};
+use indexer::block_range::{AdaptiveThresholds, BlockRangeConfig, sharded_redis_key};
 use indexer::cache::{BlockTimestampCache, ProcessedLogCache, SafeAddressCache};
 use indexer::indexers::erc20::Erc20EventsIndexer;
 use indexer::indexers::internal_tx::InternalTxIndexer;
@@ -157,7 +157,7 @@ pub async fn index_safe_events(
 
         // Cap batch size on first scan to avoid hanging eth_getLogs on dense mid-chain blocks.
         if last_scanned == 0 && state.config.total_shards > 1 {
-            config.block_process_limit = config.block_process_limit.min(SHARD_INITIAL_BATCH);
+            config.block_process_limit = config.block_process_limit.min(state.config.shard_initial_batch);
         }
 
         let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
@@ -224,7 +224,12 @@ pub async fn index_safe_events(
             .map_err(|e| format!("failed to commit transaction: {e}"))?;
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
-        config.adjust_limit(elapsed_ms);
+        config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
+            halve_ms: state.config.shard_adaptive_halve_ms,
+            shrink_ms: state.config.shard_adaptive_shrink_ms,
+            grow_ms: state.config.shard_adaptive_grow_ms,
+            double_ms: state.config.shard_adaptive_double_ms,
+        });
         config.save_adaptive_limit(&state.redis, &redis_key).await;
 
         tracing::info!(from, to, logs = logs.len(), processed, elapsed_ms, new_limit = config.block_process_limit, "index_safe_events: completed scan");
@@ -281,7 +286,7 @@ pub async fn index_erc20_events(
 
         // Cap batch size on first scan to avoid hanging eth_getLogs on dense mid-chain blocks.
         if last_scanned == 0 && state.config.total_shards > 1 {
-            config.block_process_limit = config.block_process_limit.min(SHARD_INITIAL_BATCH);
+            config.block_process_limit = config.block_process_limit.min(state.config.shard_initial_batch);
         }
 
         let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
@@ -319,7 +324,12 @@ pub async fn index_erc20_events(
             .map_err(|e| format!("failed to update erc20 scan progress: {e}"))?;
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
-        config.adjust_limit(elapsed_ms);
+        config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
+            halve_ms: state.config.shard_adaptive_halve_ms,
+            shrink_ms: state.config.shard_adaptive_shrink_ms,
+            grow_ms: state.config.shard_adaptive_grow_ms,
+            double_ms: state.config.shard_adaptive_double_ms,
+        });
         config.save_adaptive_limit(&state.redis, &redis_key).await;
 
         tracing::info!(from, to, inserted, elapsed_ms, new_limit = config.block_process_limit, "index_erc20_events: completed scan");
@@ -396,7 +406,7 @@ pub async fn index_new_proxies(
 
         // Cap batch size on first scan to avoid hanging eth_getLogs on dense mid-chain blocks.
         if last_scanned == 0 && state.config.total_shards > 1 {
-            config.block_process_limit = config.block_process_limit.min(SHARD_INITIAL_BATCH);
+            config.block_process_limit = config.block_process_limit.min(state.config.shard_initial_batch);
         }
 
         let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
@@ -419,7 +429,12 @@ pub async fn index_new_proxies(
         .map_err(|e| format!("failed to update proxy factory scan progress: {e}"))?;
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
-        config.adjust_limit(elapsed_ms);
+        config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
+            halve_ms: state.config.shard_adaptive_halve_ms,
+            shrink_ms: state.config.shard_adaptive_shrink_ms,
+            grow_ms: state.config.shard_adaptive_grow_ms,
+            double_ms: state.config.shard_adaptive_double_ms,
+        });
         config.save_adaptive_limit(&state.redis, &redis_key).await;
 
         tracing::info!(from, to, processed, elapsed_ms, new_limit = config.block_process_limit, "index_new_proxies: completed scan");
@@ -538,7 +553,7 @@ pub async fn index_internal_txs(
 
         // Cap batch size on first scan to avoid hanging trace_filter on dense mid-chain blocks.
         if last_scanned == 0 && state.config.total_shards > 1 {
-            config.block_process_limit = config.block_process_limit.min(SHARD_INITIAL_BATCH);
+            config.block_process_limit = config.block_process_limit.min(state.config.shard_initial_batch);
         }
 
         let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
@@ -564,7 +579,12 @@ pub async fn index_internal_txs(
             .map_err(|e| e.to_string())?;
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
-        config.adjust_limit(elapsed_ms);
+        config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
+            halve_ms: state.config.shard_adaptive_halve_ms,
+            shrink_ms: state.config.shard_adaptive_shrink_ms,
+            grow_ms: state.config.shard_adaptive_grow_ms,
+            double_ms: state.config.shard_adaptive_double_ms,
+        });
         config.save_adaptive_limit(&state.redis, &redis_key).await;
 
         tracing::info!(from, to, tx_hashes = tx_hashes.len(), inserted, elapsed_ms, new_limit = config.block_process_limit, "index_internal_txs: completed scan");

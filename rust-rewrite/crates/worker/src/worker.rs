@@ -1,8 +1,10 @@
 use std::str::FromStr;
+use std::time::Duration;
 
 use apalis::prelude::*;
 use apalis_cron::CronStream;
 use cron::Schedule;
+use tokio::task::JoinHandle;
 
 use crate::jobs::analytics::{transactions_per_safe_app, TransactionsPerSafeAppJob};
 use crate::jobs::cleanup::{
@@ -37,48 +39,112 @@ fn queue_enabled(queues: &[String], name: &str) -> bool {
     queues.iter().any(|q| q == "all" || q == name)
 }
 
-/// Build a [`Monitor`] that runs cron-triggered workers for the enabled queues.
+/// Spawn the 4 core indexers as independent tokio tasks.
+///
+/// Each indexer runs in its own loop with a 5-second interval between cycles.
+/// This guarantees true parallel execution — unlike apalis cron workers which
+/// can starve slower indexers when fast ones monopolize the scheduler.
+///
+/// Returns the join handles so the caller can await them alongside the monitor.
+pub fn spawn_indexing_tasks(state: &WorkerState) -> Vec<JoinHandle<()>> {
+    let queues = enabled_queues();
+    if !queue_enabled(&queues, "indexing") {
+        return vec![];
+    }
+
+    let interval = Duration::from_secs(5);
+    let mut handles = Vec::new();
+
+    let has_tracing = state.config.ethereum_tracing_node_url.is_some();
+    let is_l2 = state.config.eth_l2_network;
+
+    // ── Safe Events (L2 mode only) ──────────────────────────────────────
+    if is_l2 {
+        let s = state.clone();
+        handles.push(tokio::spawn(async move {
+            tracing::info!("indexer-loop: safe_events started");
+            loop {
+                let job = IndexSafeEventsJob;
+                if let Err(e) = index_safe_events(job, Data::new(s.clone())).await {
+                    tracing::error!(error = %e, "indexer-loop: safe_events failed");
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }));
+    }
+
+    // ── ERC20 Events (stagger 2s to avoid RPC stampede) ─────────────────
+    {
+        let s = state.clone();
+        handles.push(tokio::spawn(async move {
+            // Stagger start so not all indexers hit RPC simultaneously.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            tracing::info!("indexer-loop: erc20_events started");
+            loop {
+                let job = IndexErc20EventsJob;
+                if let Err(e) = index_erc20_events(job, Data::new(s.clone())).await {
+                    tracing::error!(error = %e, "indexer-loop: erc20_events failed");
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }));
+    }
+
+    // ── Proxy Factory (stagger 4s) ──────────────────────────────────────
+    {
+        let s = state.clone();
+        handles.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            tracing::info!("indexer-loop: proxy_factory started");
+            loop {
+                let job = IndexNewProxiesJob;
+                if let Err(e) = index_new_proxies(job, Data::new(s.clone())).await {
+                    tracing::error!(error = %e, "indexer-loop: proxy_factory failed");
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }));
+    }
+
+    // ── Internal Txs (L1 tracing mode only) ─────────────────────────────
+    if has_tracing {
+        let s = state.clone();
+        handles.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            tracing::info!("indexer-loop: internal_txs started");
+            loop {
+                let job = IndexInternalTxsJob;
+                if let Err(e) = index_internal_txs(job, Data::new(s.clone())).await {
+                    tracing::error!(error = %e, "indexer-loop: internal_txs failed");
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }));
+    }
+
+    tracing::info!(count = handles.len(), "indexer-loop: spawned indexing tasks");
+    handles
+}
+
+/// Build a [`Monitor`] for non-indexing periodic jobs.
+///
+/// The 4 core indexers (safe_events, erc20, proxy_factory, internal_txs) are
+/// now spawned as dedicated tokio tasks via [`spawn_indexing_tasks`] for
+/// guaranteed parallel execution. This monitor handles everything else:
+/// reorg checks, sync status, reindexing, processing, cleanup, tokens, analytics.
 pub fn build_monitor(state: WorkerState) -> anyhow::Result<Monitor> {
     let queues = enabled_queues();
     let mut monitor = Monitor::new();
 
-    // ── Indexing queue ──────────────────────────────────────────────────
+    // ── Indexing support jobs (not the core indexers) ────────────────────
     tracing::info!(queues = ?queues, "build_monitor: enabled queues");
     if queue_enabled(&queues, "indexing") {
-        // Every 5 seconds
-        let every_15s = Schedule::from_str("0/5 * * * * *")?;
-        // Every 60 seconds
         let every_60s = Schedule::from_str("0 * * * * *")?;
-
-        let worker = WorkerBuilder::new("index-safe-events")
-            .data(state.clone())
-            .backend(CronStream::<IndexSafeEventsJob, _>::new(every_15s.clone()))
-            .build_fn(index_safe_events);
-        monitor = monitor.register(worker);
-
-        let worker = WorkerBuilder::new("index-erc20-events")
-            .data(state.clone())
-            .backend(CronStream::<IndexErc20EventsJob, _>::new(every_15s.clone()))
-            .build_fn(index_erc20_events);
-        monitor = monitor.register(worker);
-
-        let worker = WorkerBuilder::new("index-new-proxies")
-            .data(state.clone())
-            .backend(CronStream::<IndexNewProxiesJob, _>::new(every_15s.clone()))
-            .build_fn(index_new_proxies);
-        monitor = monitor.register(worker);
-        tracing::info!("build_monitor: registered index-new-proxies worker");
 
         let worker = WorkerBuilder::new("check-reorgs")
             .data(state.clone())
             .backend(CronStream::<CheckReorgsJob, _>::new(every_60s.clone()))
             .build_fn(check_reorgs);
-        monitor = monitor.register(worker);
-
-        let worker = WorkerBuilder::new("index-internal-txs")
-            .data(state.clone())
-            .backend(CronStream::<IndexInternalTxsJob, _>::new(every_15s))
-            .build_fn(index_internal_txs);
         monitor = monitor.register(worker);
 
         // Every 10 minutes
@@ -119,7 +185,6 @@ pub fn build_monitor(state: WorkerState) -> anyhow::Result<Monitor> {
 
     // ── Cleanup queue ───────────────────────────────────────────────────
     if queue_enabled(&queues, "cleanup") {
-        // Once per hour
         let hourly = Schedule::from_str("0 0 * * * *")?;
 
         let worker = WorkerBuilder::new("remove-not-trusted-txs")
@@ -137,9 +202,7 @@ pub fn build_monitor(state: WorkerState) -> anyhow::Result<Monitor> {
 
     // ── Tokens queue ─────────────────────────────────────────────────
     if queue_enabled(&queues, "tokens") {
-        // Daily at 00:00
         let daily_midnight = Schedule::from_str("0 0 0 * * *")?;
-        // Hourly
         let hourly_tokens = Schedule::from_str("0 0 * * * *")?;
 
         let worker = WorkerBuilder::new("update-token-info-from-list")
@@ -163,7 +226,6 @@ pub fn build_monitor(state: WorkerState) -> anyhow::Result<Monitor> {
 
     // ── Analytics queue ────────────────────────────────────────────────
     if state.config.enable_analytics && queue_enabled(&queues, "analytics") {
-        // Weekly: Sunday 00:00
         let weekly_sunday = Schedule::from_str("0 0 0 * * SUN")?;
 
         let worker = WorkerBuilder::new("transactions-per-safe-app")

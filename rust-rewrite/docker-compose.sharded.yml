@@ -1,0 +1,131 @@
+# Docker Compose for sharded indexing — 4 workers scanning disjoint block ranges
+#
+# Usage:
+#   docker compose -f docker-compose.sharded.yml up -d
+#   docker compose -f docker-compose.sharded.yml logs -f worker-0 worker-1 worker-2 worker-3
+#   docker compose -f docker-compose.sharded.yml down -v
+#
+# Host ports:
+#   PostgreSQL: localhost:5433
+#   Redis:      localhost:6380
+#   API:        localhost:8000
+
+x-worker-common: &worker-common
+  build: .
+  command: ["worker"]
+  environment: &worker-env
+    DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
+    REDIS_URL: redis://redis:6379
+    ETHEREUM_NODE_URL: "https://winter-warmhearted-aura.sonic-mainnet.quiknode.pro/0df2599a0026e82f300760139f18c2132104492b/,https://sonic.drpc.org,https://rpc.soniclabs.com"
+    ETH_L2_NETWORK: "true"
+    ETH_REORG_BLOCKS: "200"
+    CHAIN_ID: "146"
+    TOTAL_SHARDS: "2"
+    # Batch sizes tuned for Sonic Mainnet (high log density)
+    ETH_EVENTS_BLOCK_PROCESS_LIMIT: "3000"
+    ETH_ERC20_BLOCK_PROCESS_LIMIT: "200"
+    ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX: "10000"
+    ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX: "10000"
+    ETH_PROXY_BLOCK_PROCESS_LIMIT: "200000"
+    # Shard adaptive tuning (all in ms)
+    SHARD_INITIAL_BATCH: "5000"
+    SHARD_ADAPTIVE_HALVE_MS: "120000"
+    SHARD_ADAPTIVE_SHRINK_MS: "90000"
+    SHARD_ADAPTIVE_GROW_MS: "15000"
+    SHARD_ADAPTIVE_DOUBLE_MS: "5000"
+    DISABLE_SERVICE_EVENTS: "true"
+    RUST_LOG: "info"
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: safe_tx_test
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d safe_tx_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  migrate:
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
+    volumes:
+      - ./migrations:/migrations:ro
+      - ./scripts:/seed:ro
+    entrypoint: ["sh", "/seed/init-db.sh"]
+    restart: "no"
+
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
+      REDIS_URL: redis://redis:6379
+      ETHEREUM_NODE_URL: https://winter-warmhearted-aura.sonic-mainnet.quiknode.pro/0df2599a0026e82f300760139f18c2132104492b/
+      ETH_L2_NETWORK: "true"
+      ETH_REORG_BLOCKS: "200"
+      PORT: "8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  worker-0:
+    <<: *worker-common
+    environment:
+      <<: *worker-env
+      WORKER_SHARD_ID: "0"
+
+  worker-1:
+    <<: *worker-common
+    environment:
+      <<: *worker-env
+      WORKER_SHARD_ID: "1"
+
+  worker-2:
+    <<: *worker-common
+    environment:
+      <<: *worker-env
+      WORKER_SHARD_ID: "2"
+
+  worker-3:
+    <<: *worker-common
+    environment:
+      <<: *worker-env
+      WORKER_SHARD_ID: "3"
+
+volumes:
+  pgdata:
+  redisdata:

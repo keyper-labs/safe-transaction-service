@@ -2,4 +2,4 @@ target/
 .cargo/
 .git/
 *.md
-scripts/
+scripts/log-analysis/

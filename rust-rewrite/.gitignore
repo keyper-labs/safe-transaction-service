@@ -1,5 +1,7 @@
 references/
 target/
+backups/
+scripts/log-analysis/output/
 
 # K8s configmaps with secrets (passwords, tokens)
 k8s/env-configmap.yaml

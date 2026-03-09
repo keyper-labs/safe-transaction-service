@@ -106,6 +106,23 @@ pub struct AppConfig {
     /// Total number of shards across all worker instances.
     /// Env: `TOTAL_SHARDS` (default: 1).
     pub total_shards: u64,
+    /// Batch size for the first scan of each shard.
+    /// Must be small enough to avoid RPC timeout on dense blocks,
+    /// but large enough to amortize per-request overhead.
+    /// Env: `SHARD_INITIAL_BATCH` (default: 2000).
+    pub shard_initial_batch: u64,
+    /// Adaptive limit: cycle time (ms) above which batch is halved.
+    /// Env: `SHARD_ADAPTIVE_HALVE_MS` (default: 120000).
+    pub shard_adaptive_halve_ms: u64,
+    /// Adaptive limit: cycle time (ms) above which batch shrinks 25%.
+    /// Env: `SHARD_ADAPTIVE_SHRINK_MS` (default: 90000).
+    pub shard_adaptive_shrink_ms: u64,
+    /// Adaptive limit: cycle time (ms) below which batch grows 50%.
+    /// Env: `SHARD_ADAPTIVE_GROW_MS` (default: 15000).
+    pub shard_adaptive_grow_ms: u64,
+    /// Adaptive limit: cycle time (ms) below which batch doubles.
+    /// Env: `SHARD_ADAPTIVE_DOUBLE_MS` (default: 5000).
+    pub shard_adaptive_double_ms: u64,
 }
 
 fn parse_bool(val: &str) -> bool {
@@ -243,6 +260,11 @@ impl AppConfig {
                 "WORKER_SHARD_ID ({worker_shard_id}) must be less than TOTAL_SHARDS ({total_shards})"
             )));
         }
+        let shard_initial_batch = parse_env_u64("SHARD_INITIAL_BATCH", 2000);
+        let shard_adaptive_halve_ms = parse_env_u64("SHARD_ADAPTIVE_HALVE_MS", 120_000);
+        let shard_adaptive_shrink_ms = parse_env_u64("SHARD_ADAPTIVE_SHRINK_MS", 90_000);
+        let shard_adaptive_grow_ms = parse_env_u64("SHARD_ADAPTIVE_GROW_MS", 15_000);
+        let shard_adaptive_double_ms = parse_env_u64("SHARD_ADAPTIVE_DOUBLE_MS", 5_000);
 
         Ok(Self {
             database_url,
@@ -279,6 +301,11 @@ impl AppConfig {
             disable_delegate_call_operations,
             worker_shard_id,
             total_shards,
+            shard_initial_batch,
+            shard_adaptive_halve_ms,
+            shard_adaptive_shrink_ms,
+            shard_adaptive_grow_ms,
+            shard_adaptive_double_ms,
         })
     }
 }
@@ -322,6 +349,11 @@ impl AppConfig {
             disable_delegate_call_operations: false,
             worker_shard_id: 0,
             total_shards: 1,
+            shard_initial_batch: 2000,
+            shard_adaptive_halve_ms: 120_000,
+            shard_adaptive_shrink_ms: 90_000,
+            shard_adaptive_grow_ms: 15_000,
+            shard_adaptive_double_ms: 5_000,
         }
     }
 }
