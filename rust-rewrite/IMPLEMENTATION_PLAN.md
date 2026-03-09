@@ -24,6 +24,7 @@
 | **8.6** | Configuration Parity | ✅ Complete | 14 new env vars, all hardcoded values replaced |
 | **9** | Production Hardening | 🟡 In progress | 9.0–9.6 done; 9.7–9.9 pending |
 | **10** | Sharded Parallel Indexing | ✅ Complete | tokio::spawn, multi-RPC, env-configurable adaptive tuning |
+| **A** | Write Endpoint Hardening | ✅ Complete | 8 validations, banned EOAs, nonce collision, DELEGATE_CALL guard |
 
 ### Phase 6 Sub-phase Breakdown
 
@@ -153,6 +154,8 @@ All 10 tests are in `crates/common/tests/db_integration.rs`. They use `#[sqlx::t
 | **8.5** | Indexing Performance Optimization | ✅ Complete | Phase 8 |
 | **8.6** | Configuration Parity | ✅ Complete | Phase 8 |
 | **9** | Production Hardening & Shadow Comparison | 🟡 (9.0–9.6 done) | Phase 3–8.6 |
+| **10** | Sharded Parallel Indexing | ✅ Complete | Phase 8.5 |
+| **A** | Write Endpoint Hardening | ✅ Complete | Phase 4 + 9.0 |
 
 ### What's Left
 
@@ -166,10 +169,12 @@ All 10 tests are in `crates/common/tests/db_integration.rs`. They use `#[sqlx::t
 8. ~~**Phase 9.4**~~ — ✅ Graceful shutdown (SIGTERM + ctrl-c)
 9. ~~**Phase 9.5**~~ — ✅ Prometheus metrics (`/metrics` endpoint)
 10. ~~**Phase 9.6**~~ — ✅ OpenAPI/Swagger UI (36 endpoints, 32 schemas)
-11. **Phase 9.7** — ETag caching for GET endpoints
-12. **Phase 9.8** — Shadow mode deployment + comparison tooling
-13. **Phase 9.9** — Performance benchmarks (criterion)
-14. *(Deferred)* Etherscan ABI fetching
+11. ~~**Phase 10**~~ — ✅ Sharded parallel indexing (tokio::spawn, multi-RPC, 10× throughput)
+12. ~~**Phase A**~~ — ✅ Write endpoint hardening (8 validations, banned EOAs, DELEGATE_CALL guard)
+13. **Phase 9.7** — ETag caching for GET endpoints
+14. **Phase 9.8** — Shadow mode deployment + comparison tooling
+15. **Phase 9.9** — Performance benchmarks (criterion)
+16. *(Deferred)* Etherscan ABI fetching
 
 ---
 
@@ -2415,6 +2420,111 @@ Key findings:
 
 ---
 
+## Phase A — Write Endpoint Hardening — ✅ COMPLETE
+
+> **Goal**: Add production-grade input validation to all write endpoints (propose transaction, add confirmation, create delegate), matching Django's safety checks and preventing abuse.
+>
+> **Audit doc**: `rust-rewrite/PARITY_AUDIT.md` (section 4.5)
+
+### Background
+
+The Phase 4 write endpoints accepted inputs with minimal validation — sufficient for functional parity but missing the security checks Django applies. Phase A adds 8 critical validations that prevent:
+
+- **Spam**: Banned EOAs submitting proposals or confirmations
+- **Invalid proposals**: Non-owners/non-delegates proposing transactions
+- **Nonce collisions**: Duplicate nonce proposals for the same Safe
+- **Invalid confirmations**: Non-owners confirming, confirming executed txs, duplicate confirmations
+- **DELEGATE_CALL abuse**: Unrestricted delegatecall operations (configurable guard)
+- **Unauthorized delegates**: Creating delegates without Safe ownership proof
+
+### Configuration
+
+Two new `AppConfig` fields in `common/src/config.rs`:
+
+| Env Var | Type | Default | Description |
+|---------|------|---------|-------------|
+| `BANNED_EOAS` | Comma-separated hex addresses | `""` (empty) | Addresses blocked from proposing/confirming |
+| `DISABLE_CREATION_MULTISIG_TRANSACTIONS_WITH_DELEGATE_CALL_OPERATION` | Boolean | `false` | Reject `operation=1` (DELEGATE_CALL) proposals |
+
+```rust
+pub banned_eoas: Vec<Vec<u8>>,                  // 20-byte raw addresses
+pub disable_delegate_call_operations: bool,
+```
+
+`parse_address_list()` helper strips `0x` prefix, validates 40-char hex, converts to `Vec<Vec<u8>>`.
+
+### New Repository Methods
+
+| Repository | Method | SQL | Purpose |
+|-----------|--------|-----|---------|
+| `MultisigTransactionRepo` | `exists_with_nonce(safe, nonce)` | `SELECT EXISTS(... WHERE safe=$1 AND nonce=$2)` | Nonce collision check |
+| `MultisigConfirmationRepo` | `exists_for_owner(tx_hash, owner)` | `SELECT EXISTS(... WHERE hash=$1 AND owner=$2)` | Duplicate confirmation check |
+| `SafeLastStatusRepo` | `owners_for_safe(safe)` | `SELECT owners FROM ... WHERE address=$1` | Owner membership check |
+
+All use `SELECT EXISTS(...)` for O(1) index lookups — no full table scans.
+
+### Validation Matrix
+
+| # | Validation | Endpoint | Check | Error |
+|---|-----------|----------|-------|-------|
+| **A-1** | Banned EOA (propose) | `POST /safes/{addr}/multisig-transactions/` | `config.banned_eoas.contains(sender)` | Code 1: "Sender address is banned" |
+| **A-2** | DELEGATE_CALL guard | `POST /safes/{addr}/multisig-transactions/` | `config.disable_delegate_call_operations && operation==1` | Code 1: "DELEGATE_CALL operations are disabled" |
+| **A-3** | Sender is owner/delegate | `POST /safes/{addr}/multisig-transactions/` | `owners_for_safe()` + delegate fallback | Code 1: "Sender is not an owner or delegate" |
+| **A-4** | Nonce collision | `POST /safes/{addr}/multisig-transactions/` | `exists_with_nonce(safe, nonce)` | Code 1: "Transaction with this nonce already exists" |
+| **A-5** | Banned EOA (confirm) | `POST /multisig-transactions/{hash}/confirmations/` | `config.banned_eoas.contains(owner)` | Code 1: "Owner address is banned" |
+| **A-6** | Executed tx guard | `POST /multisig-transactions/{hash}/confirmations/` | `tx.ethereum_tx_id.is_some()` | Code 1: "Cannot add confirmation to executed transaction" |
+| **A-7** | Owner is Safe owner | `POST /multisig-transactions/{hash}/confirmations/` | `owners_for_safe()` → explicit check | Code 1: "Signer is not an owner of this Safe" |
+| **A-8** | Duplicate confirmation | `POST /multisig-transactions/{hash}/confirmations/` | `exists_for_owner(hash, owner)` | Code 1: "Confirmation already exists for this owner" |
+
+### Delegate Endpoint Validations
+
+The `POST /delegates/` endpoint also received hardening:
+
+| Validation | Check | Error |
+|-----------|-------|-------|
+| Signature format | 65 bytes (130 hex chars) | Code 22: "Signature must be 65 bytes" |
+| Signature recovery | `recover_signer(personal_sign_hash(delegate), sig) == delegator` | Code 22: "Signature validation failed" |
+| Delegator ownership | `owners_for_safe(safe).contains(delegator)` | Code 1: "Delegator is not an owner of this Safe" |
+| Safe exists | `owners_for_safe(safe)` returns `Some(...)` | 404: "Safe not found" |
+
+### Files Changed
+
+| File | Changes |
+|------|---------|
+| `crates/common/src/config.rs` | `banned_eoas`, `disable_delegate_call_operations` fields, `parse_address_list()` |
+| `crates/common/src/repositories/multisig_transaction.rs` | `exists_with_nonce()` method |
+| `crates/common/src/repositories/multisig_confirmation.rs` | `exists_for_owner()` method |
+| `crates/common/src/repositories/safe_last_status.rs` | `owners_for_safe()` method |
+| `crates/api/src/routes/multisig_txs.rs` | A-1 through A-4 in `propose_multisig_tx`, A-5 through A-8 in `add_confirmation` |
+| `crates/api/src/routes/owners.rs` | Delegate signature validation + delegator ownership check in `create_delegate` |
+
+### Remaining Validation Gaps (documented in PARITY_AUDIT.md §4.6)
+
+These are lower-priority validations not yet ported from Django:
+
+| Gap | Description | Risk |
+|-----|-------------|------|
+| Duplicate tx hash check | Handled implicitly by `INSERT ON CONFLICT` (not an explicit pre-check) | Low |
+| Trust flag logic | Permission-based — requires `trusted` field semantics parity | Low |
+| Ethereum client sig verification | Full ECDSA via eth node `ecRecover` — currently done in-process | Low |
+| Owner validation on safe messages | `POST /safes/{addr}/messages/` doesn't check owner membership | Medium |
+| EIP-191/712 full encoding | Partial — `personal_sign_hash` covers EIP-191; EIP-712 typed data not validated | Low |
+
+### Phase A Exit Criteria — ✅ All Met
+
+| Gate | Criterion | Status |
+|------|-----------|--------|
+| Banned EOA | Banned addresses rejected on propose + confirm | ✅ |
+| Owner check | Non-owners/non-delegates rejected on propose; non-owners rejected on confirm | ✅ |
+| Nonce collision | Duplicate nonce proposals rejected with descriptive error | ✅ |
+| Executed guard | Confirmations on executed transactions rejected | ✅ |
+| Duplicate confirm | Second confirmation from same owner rejected | ✅ |
+| DELEGATE_CALL | Configurable guard blocks `operation=1` when enabled | ✅ |
+| Delegate auth | Delegator ownership validated; signature recovery verified | ✅ |
+| No regression | All 566 existing tests still pass | ✅ |
+
+---
+
 ## Appendix A — Test Infrastructure
 
 ### A.1 Test Database Setup
@@ -2497,4 +2607,4 @@ api ─────────────────────────�
 
 ---
 
-*Plan authored: 2026-03-03. Last updated: 2026-03-09 — reflects Phase 0–10 completion, K8s deployment to GKE (sonic-rust namespace), Phase 10 (sharded parallel indexing with tokio::spawn, multi-RPC, configurable adaptive tuning) complete.*
+*Plan authored: 2026-03-03. Last updated: 2026-03-09 — reflects Phase 0–10 + Phase A completion. All core functionality, sharded parallel indexing, and write endpoint hardening are production-ready. Remaining: Phase 9.7–9.9 (ETag caching, shadow mode, benchmarks).*
