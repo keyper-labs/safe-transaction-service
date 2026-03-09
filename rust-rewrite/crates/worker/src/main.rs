@@ -103,10 +103,25 @@ async fn main() -> anyhow::Result<()> {
 
     let pool = create_pool(&config).await.context("failed to create db pool")?;
 
-    // RPC client (optional — only needed when ETHEREUM_NODE_URL is set)
-    let rpc = config.ethereum_node_url.as_ref().map(|url| {
-        tracing::info!(url = %url, "RPC client configured");
-        Arc::new(RpcClient::new(url.clone()))
+    // RPC client (optional — only needed when ETHEREUM_NODE_URL is set).
+    // Supports comma-separated URLs for multi-endpoint round-robin.
+    let rpc = config.ethereum_node_url.as_ref().map(|url_str| {
+        let urls: Vec<String> = url_str
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if urls.len() > 1 {
+            tracing::info!(endpoints = urls.len(), "RPC client configured (multi-endpoint round-robin)");
+            for (i, u) in urls.iter().enumerate() {
+                tracing::info!(endpoint = i, url = %u, "  endpoint");
+            }
+            Arc::new(RpcClient::new_multi(urls))
+        } else {
+            tracing::info!(url = %urls[0], "RPC client configured");
+            Arc::new(RpcClient::new(urls[0].clone()))
+        }
     });
 
     let redis = redis::Client::open(config.redis_url.as_str())

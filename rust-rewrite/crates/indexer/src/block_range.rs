@@ -1,3 +1,8 @@
+/// Conservative batch size for the first scan of a shard.
+/// Mid-chain blocks can be extremely dense, so we start small
+/// and let the adaptive limit system grow the batch.
+pub const SHARD_INITIAL_BATCH: u64 = 100;
+
 /// Configuration and logic for adaptive block-range scanning.
 ///
 /// Mirrors Python's `EthereumIndexer` adaptive limit adjustment.
@@ -110,6 +115,11 @@ impl BlockRangeConfig {
     ///
     /// When `total_shards <= 1`, delegates to `next_range()` for backward
     /// compatibility.
+    ///
+    /// **Note**: For the first scan of a shard, callers should set
+    /// `block_process_limit` to a conservative value (e.g. 100) to avoid
+    /// hanging `eth_getLogs` on dense mid-chain ranges. This also ensures
+    /// `adjust_limit()` calibrates correctly after the scan.
     pub fn next_range_sharded(
         &self,
         last_scanned: u64,
@@ -716,6 +726,36 @@ mod tests {
         // Full coverage
         let total = (r0.1 - r0.0 + 1) + (r1.1 - r1.0 + 1);
         assert_eq!(total, 1000);
+    }
+
+    #[test]
+    fn test_sharded_initial_batch_cap_pattern() {
+        // Callers should cap block_process_limit on first scan (last_scanned=0)
+        // to prevent eth_getLogs from hanging on dense mid-chain block ranges.
+        // This test verifies the pattern used in job handlers.
+        let mut cfg = BlockRangeConfig {
+            block_process_limit: 5000,
+            confirmations: 0,
+            ..Default::default()
+        };
+
+        let last_scanned = 0u64;
+        let total_shards = 4u64;
+
+        // Handler caps the limit on first scan:
+        if last_scanned == 0 && total_shards > 1 {
+            cfg.block_process_limit = cfg.block_process_limit.min(SHARD_INITIAL_BATCH);
+        }
+        assert_eq!(cfg.block_process_limit, 100);
+
+        // Shard 1 starts at block 2500000 on a 10M block chain, batch = 100.
+        let r1 = cfg.next_range_sharded(0, 10_000_000, 1, 4).unwrap();
+        assert_eq!(r1.0, 2_500_000);
+        assert_eq!(r1.1, 2_500_099); // 2_500_000 + 100 - 1
+
+        // After the scan, adjust_limit calibrates from the actual 100-block batch.
+        cfg.adjust_limit(4500); // 4.5s for 100 blocks → < 5s → double to 200
+        assert_eq!(cfg.block_process_limit, 200);
     }
 
     // ── sharded_redis_key tests ──────────────────────────────────────────

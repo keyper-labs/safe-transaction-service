@@ -14,6 +14,8 @@ pub struct AppConfig {
     pub db_statement_timeout_ms: i64,
 
     // ── Blockchain / RPC ─────────────────────────────────────────────────
+    /// Primary RPC endpoint URL. Supports comma-separated list for multi-endpoint
+    /// round-robin (e.g. `https://rpc1.com,https://rpc2.com`).
     pub ethereum_node_url: Option<String>,
     pub ethereum_tracing_node_url: Option<String>,
     pub eth_l2_network: bool,

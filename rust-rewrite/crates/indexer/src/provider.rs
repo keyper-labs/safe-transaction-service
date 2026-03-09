@@ -114,10 +114,16 @@ pub struct FilterTrace {
     pub subtraces: u64,
 }
 
-/// Raw JSON-RPC client backed by reqwest.
+/// Raw JSON-RPC client backed by reqwest with optional multi-endpoint
+/// round-robin for load balancing across RPC providers.
+///
+/// When constructed with [`RpcClient::new`], uses a single endpoint.
+/// When constructed with [`RpcClient::new_multi`], round-robins requests
+/// across multiple endpoints for higher aggregate throughput.
 pub struct RpcClient {
     http: reqwest::Client,
-    url: String,
+    /// One or more RPC endpoint URLs. Requests are distributed round-robin.
+    urls: Vec<String>,
     id: AtomicU64,
 }
 
@@ -125,7 +131,7 @@ impl Clone for RpcClient {
     fn clone(&self) -> Self {
         Self {
             http: self.http.clone(),
-            url: self.url.clone(),
+            urls: self.urls.clone(),
             id: AtomicU64::new(self.id.load(Ordering::Relaxed)),
         }
     }
@@ -138,9 +144,37 @@ impl RpcClient {
                 .timeout(std::time::Duration::from_secs(120))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
-            url: url.into(),
+            urls: vec![url.into()],
             id: AtomicU64::new(1),
         }
+    }
+
+    /// Create a client with multiple RPC endpoints for round-robin load balancing.
+    ///
+    /// Each `call_raw` picks the next URL in rotation using an atomic counter.
+    /// This distributes `eth_getLogs` and other heavy calls across providers,
+    /// effectively multiplying available RPC throughput for sharded indexing.
+    pub fn new_multi(urls: Vec<String>) -> Self {
+        assert!(!urls.is_empty(), "at least one RPC URL is required");
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            urls,
+            id: AtomicU64::new(1),
+        }
+    }
+
+    /// Returns the number of RPC endpoints configured.
+    pub fn endpoint_count(&self) -> usize {
+        self.urls.len()
+    }
+
+    /// Pick the next URL via round-robin.
+    fn next_url(&self) -> &str {
+        let idx = self.id.load(Ordering::Relaxed) as usize % self.urls.len();
+        &self.urls[idx]
     }
 
     /// Send a JSON-RPC request and return the `result` field.
@@ -149,16 +183,18 @@ impl RpcClient {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, IndexerError> {
+        let id = self.id.fetch_add(1, Ordering::Relaxed);
+        let url = &self.urls[id as usize % self.urls.len()];
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
-            "id": self.id.fetch_add(1, Ordering::Relaxed),
+            "id": id,
         });
 
         let resp: serde_json::Value = self
             .http
-            .post(&self.url)
+            .post(url)
             .json(&body)
             .send()
             .await?
@@ -346,9 +382,10 @@ impl RpcClient {
             })
             .collect();
 
+        let url = self.next_url();
         let resp: serde_json::Value = self
             .http
-            .post(&self.url)
+            .post(url)
             .json(&batch)
             .send()
             .await?
@@ -606,7 +643,21 @@ mod tests {
     fn rpc_client_is_clone() {
         let client = RpcClient::new("http://localhost:8545");
         let cloned = client.clone();
-        assert_eq!(cloned.url, "http://localhost:8545");
+        assert_eq!(cloned.urls, vec!["http://localhost:8545".to_string()]);
+    }
+
+    #[test]
+    fn rpc_client_multi_endpoint() {
+        let client = RpcClient::new_multi(vec![
+            "http://rpc1.example.com".to_string(),
+            "http://rpc2.example.com".to_string(),
+        ]);
+        assert_eq!(client.endpoint_count(), 2);
+        // Round-robin: consecutive calls go to different endpoints
+        let url1 = client.next_url().to_string();
+        client.id.fetch_add(1, Ordering::Relaxed);
+        let url2 = client.next_url().to_string();
+        assert_ne!(url1, url2);
     }
 
     #[test]

@@ -43,6 +43,7 @@ pub fn build_monitor(state: WorkerState) -> anyhow::Result<Monitor> {
     let mut monitor = Monitor::new();
 
     // ── Indexing queue ──────────────────────────────────────────────────
+    tracing::info!(queues = ?queues, "build_monitor: enabled queues");
     if queue_enabled(&queues, "indexing") {
         // Every 5 seconds
         let every_15s = Schedule::from_str("0/5 * * * * *")?;
@@ -66,6 +67,7 @@ pub fn build_monitor(state: WorkerState) -> anyhow::Result<Monitor> {
             .backend(CronStream::<IndexNewProxiesJob, _>::new(every_15s.clone()))
             .build_fn(index_new_proxies);
         monitor = monitor.register(worker);
+        tracing::info!("build_monitor: registered index-new-proxies worker");
 
         let worker = WorkerBuilder::new("check-reorgs")
             .data(state.clone())

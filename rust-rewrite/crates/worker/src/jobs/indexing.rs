@@ -9,7 +9,7 @@ use apalis::prelude::Data;
 use common::config::AppConfig;
 use common::lock::{DistributedLock, sharded_lock_name};
 use common::repositories::indexing_status::IndexingStatusRepo;
-use indexer::block_range::{BlockRangeConfig, sharded_redis_key};
+use indexer::block_range::{BlockRangeConfig, SHARD_INITIAL_BATCH, sharded_redis_key};
 use indexer::cache::{BlockTimestampCache, ProcessedLogCache, SafeAddressCache};
 use indexer::indexers::erc20::Erc20EventsIndexer;
 use indexer::indexers::internal_tx::InternalTxIndexer;
@@ -155,6 +155,11 @@ pub async fn index_safe_events(
             .map_err(|e| format!("failed to query safe events last block: {e}"))?
             .unwrap_or(0) as u64;
 
+        // Cap batch size on first scan to avoid hanging eth_getLogs on dense mid-chain blocks.
+        if last_scanned == 0 && state.config.total_shards > 1 {
+            config.block_process_limit = config.block_process_limit.min(SHARD_INITIAL_BATCH);
+        }
+
         let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
             tracing::debug!("index_safe_events: already up to date");
             return Ok(());
@@ -274,6 +279,11 @@ pub async fn index_erc20_events(
             .map_err(|e| format!("failed to query erc20 last block: {e}"))?
             .unwrap_or(0) as u64;
 
+        // Cap batch size on first scan to avoid hanging eth_getLogs on dense mid-chain blocks.
+        if last_scanned == 0 && state.config.total_shards > 1 {
+            config.block_process_limit = config.block_process_limit.min(SHARD_INITIAL_BATCH);
+        }
+
         let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
             tracing::debug!("index_erc20_events: already up to date");
             return Ok(());
@@ -328,6 +338,7 @@ pub async fn index_new_proxies(
     _job: IndexNewProxiesJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
+    tracing::debug!("index_new_proxies: handler invoked");
     let lock_name = sharded_lock_name("index_new_proxies", state.config.worker_shard_id, state.config.total_shards);
     let lock = DistributedLock::new(
         state.redis.clone(),
@@ -382,6 +393,11 @@ pub async fn index_new_proxies(
         .await
         .map_err(|e| format!("failed to query proxy factory last block: {e}"))?;
         let last_scanned = last_scanned as u64;
+
+        // Cap batch size on first scan to avoid hanging eth_getLogs on dense mid-chain blocks.
+        if last_scanned == 0 && state.config.total_shards > 1 {
+            config.block_process_limit = config.block_process_limit.min(SHARD_INITIAL_BATCH);
+        }
 
         let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
             tracing::debug!("index_new_proxies: already up to date");
@@ -519,6 +535,11 @@ pub async fn index_internal_txs(
             .get_last_scanned_block()
             .await
             .map_err(|e| e.to_string())?;
+
+        // Cap batch size on first scan to avoid hanging trace_filter on dense mid-chain blocks.
+        if last_scanned == 0 && state.config.total_shards > 1 {
+            config.block_process_limit = config.block_process_limit.min(SHARD_INITIAL_BATCH);
+        }
 
         let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
             tracing::debug!("index_internal_txs: already up to date");
