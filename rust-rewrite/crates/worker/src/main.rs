@@ -88,7 +88,19 @@ async fn main() -> anyhow::Result<()> {
     let command = parse_args()?;
 
     // Config + DB pool
-    let config = AppConfig::from_env().context("failed to load config")?;
+    let mut config = AppConfig::from_env().context("failed to load config")?;
+
+    // In K8s StatefulSet, parse shard ID from pod name (e.g., "worker-2" → shard_id=2).
+    // POD_NAME is injected via the downward API. WORKER_SHARD_ID env takes precedence.
+    if std::env::var("WORKER_SHARD_ID").is_err() {
+        if let Ok(pod_name) = std::env::var("POD_NAME") {
+            if let Some(ordinal) = pod_name.rsplit('-').next().and_then(|s| s.parse::<u64>().ok()) {
+                tracing::info!(pod_name, ordinal, "parsed shard ID from pod name");
+                config.worker_shard_id = ordinal;
+            }
+        }
+    }
+
     let pool = create_pool(&config).await.context("failed to create db pool")?;
 
     // RPC client (optional — only needed when ETHEREUM_NODE_URL is set)
@@ -116,6 +128,8 @@ async fn main() -> anyhow::Result<()> {
                 l2_mode = state.config.eth_l2_network,
                 reorg_blocks = state.config.eth_reorg_blocks,
                 has_rpc = state.rpc.is_some(),
+                shard_id = state.config.worker_shard_id,
+                total_shards = state.config.total_shards,
                 "worker starting"
             );
 

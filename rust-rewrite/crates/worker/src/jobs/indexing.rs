@@ -7,8 +7,9 @@ use sqlx::PgPool;
 use apalis::prelude::Data;
 
 use common::config::AppConfig;
-use common::lock::DistributedLock;
-use indexer::block_range::BlockRangeConfig;
+use common::lock::{DistributedLock, sharded_lock_name};
+use common::repositories::indexing_status::IndexingStatusRepo;
+use indexer::block_range::{BlockRangeConfig, sharded_redis_key};
 use indexer::cache::{BlockTimestampCache, ProcessedLogCache, SafeAddressCache};
 use indexer::indexers::erc20::Erc20EventsIndexer;
 use indexer::indexers::internal_tx::InternalTxIndexer;
@@ -98,9 +99,10 @@ pub async fn index_safe_events(
     _job: IndexSafeEventsJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
+    let lock_name = sharded_lock_name("index_safe_events", state.config.worker_shard_id, state.config.total_shards);
     let lock = DistributedLock::new(
         state.redis.clone(),
-        "index_safe_events",
+        &lock_name,
         Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
@@ -126,6 +128,7 @@ pub async fn index_safe_events(
             return Ok(());
         }
 
+        let redis_key = sharded_redis_key("safe_events", state.config.worker_shard_id, state.config.total_shards);
         let mut config = BlockRangeConfig {
             block_process_limit: state.config.eth_events_block_process_limit,
             block_process_limit_max: state.config.eth_events_block_process_limit_max,
@@ -133,7 +136,7 @@ pub async fn index_safe_events(
             blocks_to_reindex_again: state.config.eth_events_blocks_to_reindex_again,
             updated_blocks_behind: state.config.eth_events_updated_block_behind,
         };
-        config.load_adaptive_limit(&state.redis, "safe_events").await;
+        config.load_adaptive_limit(&state.redis, &redis_key).await;
 
         let indexer = SafeEventsIndexer {
             client: Arc::clone(rpc),
@@ -145,15 +148,14 @@ pub async fn index_safe_events(
         let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
 
         // Fetch the last scanned block from indexing status (type 1 = safe events).
-        let last_scanned: Option<i32> = sqlx::query_scalar(
-            "SELECT block_number FROM history_indexingstatus WHERE indexing_type = 1",
-        )
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|e| format!("failed to query safe events last block: {e}"))?;
-        let last_scanned = last_scanned.unwrap_or(0) as u64;
+        let shard_id = state.config.worker_shard_id as i64;
+        let repo = IndexingStatusRepo { pool: &state.pool };
+        let last_scanned = repo.get_block_number(1, shard_id)
+            .await
+            .map_err(|e| format!("failed to query safe events last block: {e}"))?
+            .unwrap_or(0) as u64;
 
-        let Some((from, to)) = config.next_range(last_scanned, current_block) else {
+        let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
             tracing::debug!("index_safe_events: already up to date");
             return Ok(());
         };
@@ -172,13 +174,11 @@ pub async fn index_safe_events(
 
         // Defensive: re-check progress inside the transaction with a row lock
         // to prevent duplicate processing if two cron ticks race.
-        let db_block: Option<i32> = sqlx::query_scalar(
-            "SELECT block_number FROM history_indexingstatus WHERE indexing_type = 1 FOR UPDATE",
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| format!("failed to re-check safe events block: {e}"))?;
-        if db_block.unwrap_or(0) as u64 >= from {
+        let db_block = IndexingStatusRepo::get_block_number_for_update(&mut *tx, 1, shard_id)
+            .await
+            .map_err(|e| format!("failed to re-check safe events block: {e}"))?
+            .unwrap_or(0) as u64;
+        if db_block >= from {
             tracing::warn!(from, to, db_block, "index_safe_events: range already processed, skipping duplicate");
             return Ok(());
         }
@@ -211,22 +211,16 @@ pub async fn index_safe_events(
         }
 
         // Advance scan progress so the next run continues where we left off.
-        sqlx::query(
-            "INSERT INTO history_indexingstatus (indexing_type, block_number) \
-             VALUES (1, $1) \
-             ON CONFLICT (indexing_type) DO UPDATE SET block_number = $1",
-        )
-        .bind((to + 1) as i32)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("failed to update safe events scan progress: {e}"))?;
+        IndexingStatusRepo::upsert_block_number_with_executor(&mut *tx, 1, shard_id, (to + 1) as i64)
+            .await
+            .map_err(|e| format!("failed to update safe events scan progress: {e}"))?;
 
         tx.commit().await
             .map_err(|e| format!("failed to commit transaction: {e}"))?;
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
         config.adjust_limit(elapsed_ms);
-        config.save_adaptive_limit(&state.redis, "safe_events").await;
+        config.save_adaptive_limit(&state.redis, &redis_key).await;
 
         tracing::info!(from, to, logs = logs.len(), processed, elapsed_ms, new_limit = config.block_process_limit, "index_safe_events: completed scan");
         Ok(())
@@ -244,9 +238,10 @@ pub async fn index_erc20_events(
     _job: IndexErc20EventsJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
+    let lock_name = sharded_lock_name("index_erc20_events", state.config.worker_shard_id, state.config.total_shards);
     let lock = DistributedLock::new(
         state.redis.clone(),
-        "index_erc20_events",
+        &lock_name,
         Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
@@ -255,6 +250,7 @@ pub async fn index_erc20_events(
             return Ok(());
         };
 
+        let redis_key = sharded_redis_key("erc20_events", state.config.worker_shard_id, state.config.total_shards);
         let mut config = BlockRangeConfig {
             block_process_limit: state.config.eth_erc20_block_process_limit,
             block_process_limit_max: state.config.eth_erc20_block_process_limit_max,
@@ -262,7 +258,7 @@ pub async fn index_erc20_events(
             blocks_to_reindex_again: state.config.eth_events_blocks_to_reindex_again,
             updated_blocks_behind: state.config.eth_events_updated_block_behind,
         };
-        config.load_adaptive_limit(&state.redis, "erc20_events").await;
+        config.load_adaptive_limit(&state.redis, &redis_key).await;
 
         let indexer = Erc20EventsIndexer {
             client: Arc::clone(rpc),
@@ -271,12 +267,14 @@ pub async fn index_erc20_events(
         };
 
         let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
-        let last_scanned = indexer
-            .get_last_scanned_block()
+        let shard_id = state.config.worker_shard_id as i64;
+        let repo = IndexingStatusRepo { pool: &state.pool };
+        let last_scanned = repo.get_block_number(0, shard_id)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("failed to query erc20 last block: {e}"))?
+            .unwrap_or(0) as u64;
 
-        let Some((from, to)) = config.next_range(last_scanned, current_block) else {
+        let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
             tracing::debug!("index_erc20_events: already up to date");
             return Ok(());
         };
@@ -306,14 +304,13 @@ pub async fn index_erc20_events(
             .map_err(|e| e.to_string())?;
 
         // Update the indexing status so the next run picks up where we left off.
-        indexer
-            .update_last_scanned_block(to)
+        repo.upsert_block_number(0, shard_id, (to + 1) as i64)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("failed to update erc20 scan progress: {e}"))?;
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
         config.adjust_limit(elapsed_ms);
-        config.save_adaptive_limit(&state.redis, "erc20_events").await;
+        config.save_adaptive_limit(&state.redis, &redis_key).await;
 
         tracing::info!(from, to, inserted, elapsed_ms, new_limit = config.block_process_limit, "index_erc20_events: completed scan");
         Ok(())
@@ -331,9 +328,10 @@ pub async fn index_new_proxies(
     _job: IndexNewProxiesJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
+    let lock_name = sharded_lock_name("index_new_proxies", state.config.worker_shard_id, state.config.total_shards);
     let lock = DistributedLock::new(
         state.redis.clone(),
-        "index_new_proxies",
+        &lock_name,
         Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
@@ -358,12 +356,13 @@ pub async fn index_new_proxies(
             return Ok(());
         }
 
+        let redis_key = sharded_redis_key("proxy_factory", state.config.worker_shard_id, state.config.total_shards);
         let mut config = BlockRangeConfig {
             block_process_limit: state.config.eth_proxy_block_process_limit,
             confirmations: state.config.eth_reorg_blocks,
             ..Default::default()
         };
-        config.load_adaptive_limit(&state.redis, "proxy_factory").await;
+        config.load_adaptive_limit(&state.redis, &redis_key).await;
 
         let indexer = ProxyFactoryIndexer {
             client: Arc::clone(rpc),
@@ -384,7 +383,7 @@ pub async fn index_new_proxies(
         .map_err(|e| format!("failed to query proxy factory last block: {e}"))?;
         let last_scanned = last_scanned as u64;
 
-        let Some((from, to)) = config.next_range(last_scanned, current_block) else {
+        let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
             tracing::debug!("index_new_proxies: already up to date");
             return Ok(());
         };
@@ -405,7 +404,7 @@ pub async fn index_new_proxies(
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
         config.adjust_limit(elapsed_ms);
-        config.save_adaptive_limit(&state.redis, "proxy_factory").await;
+        config.save_adaptive_limit(&state.redis, &redis_key).await;
 
         tracing::info!(from, to, processed, elapsed_ms, new_limit = config.block_process_limit, "index_new_proxies: completed scan");
         Ok(())
@@ -423,9 +422,10 @@ pub async fn check_reorgs(
     _job: CheckReorgsJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
+    let lock_name = sharded_lock_name("check_reorgs", state.config.worker_shard_id, state.config.total_shards);
     let lock = DistributedLock::new(
         state.redis.clone(),
-        "check_reorgs",
+        &lock_name,
         Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
@@ -471,9 +471,10 @@ pub async fn index_internal_txs(
     _job: IndexInternalTxsJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
+    let lock_name = sharded_lock_name("index_internal_txs", state.config.worker_shard_id, state.config.total_shards);
     let lock = DistributedLock::new(
         state.redis.clone(),
-        "index_internal_txs",
+        &lock_name,
         Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
@@ -487,6 +488,7 @@ pub async fn index_internal_txs(
             return Ok(());
         };
 
+        let redis_key = sharded_redis_key("internal_txs", state.config.worker_shard_id, state.config.total_shards);
         let mut config = BlockRangeConfig {
             block_process_limit: state.config.eth_internal_txs_block_process_limit,
             block_process_limit_max: state.config.eth_internal_txs_block_process_limit_max,
@@ -494,7 +496,7 @@ pub async fn index_internal_txs(
             blocks_to_reindex_again: state.config.eth_internal_txs_blocks_to_reindex_again,
             ..Default::default()
         };
-        config.load_adaptive_limit(&state.redis, "internal_txs").await;
+        config.load_adaptive_limit(&state.redis, &redis_key).await;
 
         let indexer = InternalTxIndexer {
             client: Arc::clone(rpc),
@@ -518,7 +520,7 @@ pub async fn index_internal_txs(
             .await
             .map_err(|e| e.to_string())?;
 
-        let Some((from, to)) = config.next_range(last_scanned, current_block) else {
+        let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
             tracing::debug!("index_internal_txs: already up to date");
             return Ok(());
         };
@@ -542,7 +544,7 @@ pub async fn index_internal_txs(
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
         config.adjust_limit(elapsed_ms);
-        config.save_adaptive_limit(&state.redis, "internal_txs").await;
+        config.save_adaptive_limit(&state.redis, &redis_key).await;
 
         tracing::info!(from, to, tx_hashes = tx_hashes.len(), inserted, elapsed_ms, new_limit = config.block_process_limit, "index_internal_txs: completed scan");
         Ok(())
@@ -593,12 +595,11 @@ pub async fn check_sync_status(
     }
 
     // Check ERC20/721 indexing status (indexing_type = 0)
-    let erc20_block: Option<i32> = sqlx::query_scalar(
-        "SELECT block_number FROM history_indexingstatus WHERE indexing_type = 0",
-    )
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|e| format!("check_sync_status: failed to query erc20 status: {e}"))?;
+    let shard_id = state.config.worker_shard_id as i64;
+    let repo = IndexingStatusRepo { pool: &state.pool };
+    let erc20_block = repo.get_block_number(0, shard_id)
+        .await
+        .map_err(|e| format!("check_sync_status: failed to query erc20 status: {e}"))?;
 
     if let Some(erc) = erc20_block {
         if (erc as u64) < reference_block {
@@ -613,12 +614,9 @@ pub async fn check_sync_status(
     }
 
     // Check Safe events indexing status (indexing_type = 1)
-    let safe_events_block: Option<i32> = sqlx::query_scalar(
-        "SELECT block_number FROM history_indexingstatus WHERE indexing_type = 1",
-    )
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|e| format!("check_sync_status: failed to query safe events status: {e}"))?;
+    let safe_events_block = repo.get_block_number(1, shard_id)
+        .await
+        .map_err(|e| format!("check_sync_status: failed to query safe events status: {e}"))?;
 
     if let Some(seb) = safe_events_block {
         if (seb as u64) < reference_block {
@@ -647,9 +645,10 @@ pub async fn reindex_mastercopies_last_hours(
     _job: ReindexMastercopiesLastHoursJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
+    let lock_name = sharded_lock_name("reindex_mastercopies_last_hours", state.config.worker_shard_id, state.config.total_shards);
     let lock = DistributedLock::new(
         state.redis.clone(),
-        "reindex_mastercopies_last_hours",
+        &lock_name,
         Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
@@ -703,9 +702,10 @@ pub async fn reindex_erc20_last_hours(
     _job: ReindexErc20LastHoursJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
+    let lock_name = sharded_lock_name("reindex_erc20_last_hours", state.config.worker_shard_id, state.config.total_shards);
     let lock = DistributedLock::new(
         state.redis.clone(),
-        "reindex_erc20_last_hours",
+        &lock_name,
         Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
@@ -718,18 +718,16 @@ pub async fn reindex_erc20_last_hours(
         let reindex_block = current_block.saturating_sub(state.config.eth_reorg_blocks_batch * 2);
 
         // Reset ERC20/721 indexing status (indexing_type = 0)
-        let result = sqlx::query(
-            "UPDATE history_indexingstatus SET block_number = $1 WHERE indexing_type = 0 AND block_number > $1",
-        )
-        .bind(reindex_block as i32)
-        .execute(&state.pool)
-        .await
-        .map_err(|e| format!("failed to reset erc20 indexing status: {e}"))?;
+        let shard_id = state.config.worker_shard_id as i64;
+        let repo = IndexingStatusRepo { pool: &state.pool };
+        let rows_reset = repo.reset_block_number(0, shard_id, reindex_block as i64)
+            .await
+            .map_err(|e| format!("failed to reset erc20 indexing status: {e}"))?;
 
         tracing::info!(
             reindex_block,
             current_block,
-            rows_reset = result.rows_affected(),
+            rows_reset,
             "reindex_erc20_last_hours: completed"
         );
         Ok(())
@@ -782,13 +780,11 @@ pub async fn reindex_erc20_events(
     tracing::info!(from_block = job.from_block, "reindex_erc20_events: starting");
 
     // Reset ERC20/721 indexing status
-    sqlx::query(
-        "UPDATE history_indexingstatus SET block_number = $1 WHERE indexing_type = 0 AND block_number > $1",
-    )
-    .bind(job.from_block as i32)
-    .execute(&state.pool)
-    .await
-    .map_err(|e| format!("failed to reset erc20 indexing status: {e}"))?;
+    let shard_id = state.config.worker_shard_id as i64;
+    let repo = IndexingStatusRepo { pool: &state.pool };
+    repo.reset_block_number(0, shard_id, job.from_block as i64)
+        .await
+        .map_err(|e| format!("failed to reset erc20 indexing status: {e}"))?;
 
     tracing::info!(from_block = job.from_block, "reindex_erc20_events: indexing status reset");
     Ok(())

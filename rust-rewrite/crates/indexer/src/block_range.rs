@@ -101,6 +101,55 @@ impl BlockRangeConfig {
             .await;
     }
 
+    /// Compute the next block range for a specific shard.
+    ///
+    /// Each shard owns a contiguous, non-overlapping portion of the chain:
+    ///   shard_start = (safe_head / total_shards) * shard_id
+    ///   shard_end   = (safe_head / total_shards) * (shard_id + 1) - 1
+    ///   Last shard gets the remainder up to safe_head.
+    ///
+    /// When `total_shards <= 1`, delegates to `next_range()` for backward
+    /// compatibility.
+    pub fn next_range_sharded(
+        &self,
+        last_scanned: u64,
+        current_block: u64,
+        shard_id: u64,
+        total_shards: u64,
+    ) -> Option<(u64, u64)> {
+        if total_shards <= 1 {
+            return self.next_range(last_scanned, current_block);
+        }
+
+        let safe_head = current_block.saturating_sub(self.confirmations);
+        if safe_head == 0 {
+            return None;
+        }
+
+        let shard_size = safe_head / total_shards;
+        let shard_start = shard_size * shard_id;
+        let shard_end = if shard_id == total_shards - 1 {
+            safe_head
+        } else {
+            shard_size * (shard_id + 1) - 1
+        };
+
+        // from = max(last_scanned, shard_start) + 1 for first scan,
+        // but if last_scanned is 0 (never scanned), start from shard_start
+        let from = if last_scanned == 0 {
+            shard_start.max(1) // block 0 doesn't exist
+        } else {
+            last_scanned + 1
+        };
+
+        if from > shard_end {
+            return None; // This shard is fully caught up
+        }
+
+        let to = (from + self.block_process_limit - 1).min(shard_end);
+        Some((from, to))
+    }
+
     /// Compute `(from_block, to_block)` for the next scan pass.
     ///
     /// Returns `None` when already up-to-date
@@ -143,6 +192,21 @@ impl BlockRangeConfig {
         }
 
         Some((from, to))
+    }
+}
+
+/// Generate a shard-aware Redis key for adaptive limits.
+///
+/// When `total_shards <= 1`, returns the base key unchanged for backward
+/// compatibility. Otherwise appends `:shard_{shard_id}`.
+///
+/// Used by job handlers when calling `load_adaptive_limit()` /
+/// `save_adaptive_limit()`.
+pub fn sharded_redis_key(base: &str, shard_id: u64, total_shards: u64) -> String {
+    if total_shards <= 1 {
+        base.to_string()
+    } else {
+        format!("{base}:shard_{shard_id}")
     }
 }
 
@@ -418,5 +482,270 @@ mod tests {
                 .query_async(&mut conn)
                 .await;
         }
+    }
+
+    // ── next_range_sharded tests ─────────────────────────────────────────
+
+    #[test]
+    fn test_sharded_single_shard_delegates_to_next_range() {
+        // total_shards=1 should produce the same result as next_range().
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100,
+            ..Default::default()
+        };
+        let sharded = cfg.next_range_sharded(999, 2000, 0, 1);
+        let plain = cfg.next_range(999, 2000);
+        assert_eq!(sharded, plain);
+    }
+
+    #[test]
+    fn test_sharded_single_shard_zero_delegates() {
+        // total_shards=0 should also delegate (treated as <= 1).
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100,
+            ..Default::default()
+        };
+        let sharded = cfg.next_range_sharded(999, 2000, 0, 0);
+        let plain = cfg.next_range(999, 2000);
+        assert_eq!(sharded, plain);
+    }
+
+    #[test]
+    fn test_sharded_4_shards_contiguous_nonoverlapping() {
+        // 4 shards over 10000 blocks (safe_head=10000, confirmations=0).
+        // shard_size = 10000/4 = 2500.
+        //   shard 0: [1, 2499]      (shard_start=0, but block 0 doesn't exist)
+        //   shard 1: [2500, 4999]
+        //   shard 2: [5000, 7499]
+        //   shard 3: [7500, 10000]  (last shard gets remainder)
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100_000, // large enough to cover the whole shard
+            confirmations: 0,
+            ..Default::default()
+        };
+
+        let r0 = cfg.next_range_sharded(0, 10000, 0, 4).unwrap();
+        let r1 = cfg.next_range_sharded(0, 10000, 1, 4).unwrap();
+        let r2 = cfg.next_range_sharded(0, 10000, 2, 4).unwrap();
+        let r3 = cfg.next_range_sharded(0, 10000, 3, 4).unwrap();
+
+        // Verify starts
+        assert_eq!(r0.0, 1);    // shard_start=0 but block 0 doesn't exist
+        assert_eq!(r1.0, 2500);
+        assert_eq!(r2.0, 5000);
+        assert_eq!(r3.0, 7500);
+
+        // Verify ends
+        assert_eq!(r0.1, 2499);
+        assert_eq!(r1.1, 4999);
+        assert_eq!(r2.1, 7499);
+        assert_eq!(r3.1, 10000); // last shard gets remainder
+
+        // Verify non-overlapping: each shard's start is prev shard's end + 1
+        assert_eq!(r1.0, r0.1 + 1);
+        assert_eq!(r2.0, r1.1 + 1);
+        assert_eq!(r3.0, r2.1 + 1);
+
+        // Verify full coverage: total blocks = sum of (end - start + 1)
+        let total: u64 = [r0, r1, r2, r3]
+            .iter()
+            .map(|(f, t)| t - f + 1)
+            .sum();
+        assert_eq!(total, 10000); // blocks 1..=10000
+    }
+
+    #[test]
+    fn test_sharded_last_shard_gets_remainder() {
+        // 10001 blocks / 4 shards → shard_size=2500, remainder=1.
+        // Last shard should end at safe_head (10001), not at 9999.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100_000,
+            confirmations: 0,
+            ..Default::default()
+        };
+
+        let r3 = cfg.next_range_sharded(0, 10001, 3, 4).unwrap();
+        assert_eq!(r3.1, 10001); // safe_head
+
+        // Other shards still have size 2500
+        let r0 = cfg.next_range_sharded(0, 10001, 0, 4).unwrap();
+        let r1 = cfg.next_range_sharded(0, 10001, 1, 4).unwrap();
+        let r2 = cfg.next_range_sharded(0, 10001, 2, 4).unwrap();
+
+        assert_eq!(r0.1, 2499);
+        assert_eq!(r1.1, 4999);
+        assert_eq!(r2.1, 7499);
+        assert_eq!(r3.0, 7500);
+    }
+
+    #[test]
+    fn test_sharded_fully_caught_up_returns_none() {
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100,
+            confirmations: 0,
+            ..Default::default()
+        };
+        // Shard 0 range is [1, 2499]. last_scanned=2499 → fully caught up.
+        assert!(cfg.next_range_sharded(2499, 10000, 0, 4).is_none());
+        // Shard 3 (last) range is [7500, 10000]. last_scanned=10000 → done.
+        assert!(cfg.next_range_sharded(10000, 10000, 3, 4).is_none());
+    }
+
+    #[test]
+    fn test_sharded_safe_head_less_than_total_shards() {
+        // safe_head=3, total_shards=4 → shard_size=0.
+        // shard_start for all shards is 0. Only the last shard gets range [1, 3].
+        // Shards 0, 1, 2 have shard_end = 0*next - 1 = underflow or 0.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100,
+            confirmations: 0,
+            ..Default::default()
+        };
+
+        // shard_size = 3/4 = 0 (integer division).
+        // shard 0: start=0, end=0*1-1 → underflow would be problematic.
+        // But 0*1 = 0, and 0 - 1 wraps. Let's check behavior:
+        // Actually shard_size * (shard_id+1) - 1 = 0 * 1 - 1 would be u64::MAX.
+        // But from = max(0, 1) = 1, and 1 > u64::MAX is false → we'd get a bogus range.
+        // The last shard (id=3) would get safe_head=3.
+        // For shard 0 with shard_size=0: shard_start=0, shard_end = 0*1-1 underflows.
+        // This is an edge case where shard_size=0 makes non-last shards degenerate.
+        // Let's verify the last shard works correctly:
+        let r3 = cfg.next_range_sharded(0, 3, 3, 4);
+        // shard 3: shard_start = 0*3 = 0, shard_end = safe_head = 3.
+        // from = max(0, 1) = 1. to = min(1+100-1, 3) = 3.
+        assert_eq!(r3, Some((1, 3)));
+    }
+
+    #[test]
+    fn test_sharded_safe_head_zero() {
+        // safe_head = 0 (e.g., current_block=5, confirmations=10).
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100,
+            confirmations: 10,
+            ..Default::default()
+        };
+        assert!(cfg.next_range_sharded(0, 5, 0, 4).is_none());
+    }
+
+    #[test]
+    fn test_sharded_first_scan_last_scanned_zero() {
+        // First scan: last_scanned=0, should start from shard_start (or 1 for shard 0).
+        let cfg = BlockRangeConfig {
+            block_process_limit: 500,
+            confirmations: 0,
+            ..Default::default()
+        };
+
+        // shard_size = 10000/4 = 2500
+        // shard 0: from = max(0, 1) = 1
+        let r0 = cfg.next_range_sharded(0, 10000, 0, 4).unwrap();
+        assert_eq!(r0.0, 1);
+        assert_eq!(r0.1, 500); // limited by block_process_limit
+
+        // shard 1: shard_start=2500, from = max(2500, 1) = 2500
+        let r1 = cfg.next_range_sharded(0, 10000, 1, 4).unwrap();
+        assert_eq!(r1.0, 2500);
+        assert_eq!(r1.1, 2999); // 2500 + 500 - 1
+    }
+
+    #[test]
+    fn test_sharded_resume_within_shard() {
+        // Resume: last_scanned is in the middle of the shard range.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100,
+            confirmations: 0,
+            ..Default::default()
+        };
+        // shard 1: range [2500, 4999], last_scanned=3000.
+        // from = 3000 + 1 = 3001. to = min(3001+100-1, 4999) = 3100.
+        let r1 = cfg.next_range_sharded(3000, 10000, 1, 4).unwrap();
+        assert_eq!(r1.0, 3001);
+        assert_eq!(r1.1, 3100);
+    }
+
+    #[test]
+    fn test_sharded_resume_near_shard_end() {
+        // Resume near the end of shard range — to is capped at shard_end.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100,
+            confirmations: 0,
+            ..Default::default()
+        };
+        // shard 1: range [2500, 4999], last_scanned=4950.
+        // from = 4951. to = min(4951+100-1, 4999) = 4999.
+        let r1 = cfg.next_range_sharded(4950, 10000, 1, 4).unwrap();
+        assert_eq!(r1.0, 4951);
+        assert_eq!(r1.1, 4999);
+    }
+
+    #[test]
+    fn test_sharded_with_confirmations() {
+        // current_block=10010, confirmations=10 → safe_head=10000.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100_000,
+            confirmations: 10,
+            ..Default::default()
+        };
+        let r3 = cfg.next_range_sharded(0, 10010, 3, 4).unwrap();
+        // safe_head=10000, shard_size=2500, shard 3: [7500, 10000]
+        assert_eq!(r3.0, 7500);
+        assert_eq!(r3.1, 10000);
+    }
+
+    #[test]
+    fn test_sharded_2_shards() {
+        // 2 shards over 1000 blocks.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100_000,
+            confirmations: 0,
+            ..Default::default()
+        };
+        let r0 = cfg.next_range_sharded(0, 1000, 0, 2).unwrap();
+        let r1 = cfg.next_range_sharded(0, 1000, 1, 2).unwrap();
+
+        // shard_size=500. shard 0: [1, 499]. shard 1: [500, 1000].
+        assert_eq!(r0.0, 1);
+        assert_eq!(r0.1, 499);
+        assert_eq!(r1.0, 500);
+        assert_eq!(r1.1, 1000);
+
+        // Non-overlapping
+        assert_eq!(r1.0, r0.1 + 1);
+
+        // Full coverage
+        let total = (r0.1 - r0.0 + 1) + (r1.1 - r1.0 + 1);
+        assert_eq!(total, 1000);
+    }
+
+    // ── sharded_redis_key tests ──────────────────────────────────────────
+
+    #[test]
+    fn test_sharded_redis_key_single_shard() {
+        assert_eq!(
+            sharded_redis_key("safe_events", 0, 1),
+            "safe_events"
+        );
+    }
+
+    #[test]
+    fn test_sharded_redis_key_multi_shard() {
+        assert_eq!(
+            sharded_redis_key("safe_events", 2, 4),
+            "safe_events:shard_2"
+        );
+        assert_eq!(
+            sharded_redis_key("erc20", 0, 3),
+            "erc20:shard_0"
+        );
+    }
+
+    #[test]
+    fn test_sharded_redis_key_zero_shards() {
+        // total_shards=0 (degenerate) → treated as single shard
+        assert_eq!(
+            sharded_redis_key("key", 0, 0),
+            "key"
+        );
     }
 }

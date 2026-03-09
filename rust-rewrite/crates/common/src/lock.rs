@@ -102,6 +102,24 @@ impl DistributedLock {
     }
 }
 
+/// Generate a shard-aware lock name. When `total_shards <= 1`, returns the
+/// base name unchanged for backward compatibility.
+///
+/// # Examples
+///
+/// ```
+/// # use common::lock::sharded_lock_name;
+/// assert_eq!(sharded_lock_name("index_safe_events", 0, 1), "index_safe_events");
+/// assert_eq!(sharded_lock_name("index_safe_events", 2, 4), "index_safe_events:shard_2");
+/// ```
+pub fn sharded_lock_name(base: &str, shard_id: u64, total_shards: u64) -> String {
+    if total_shards <= 1 {
+        base.to_string()
+    } else {
+        format!("{base}:shard_{shard_id}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +237,50 @@ mod tests {
 
         // Clean up.
         blocker.release().await;
+    }
+
+    // ── sharded_lock_name tests ──────────────────────────────────────────
+
+    #[test]
+    fn test_sharded_lock_name_single_shard() {
+        // total_shards=1 → returns base name unchanged
+        assert_eq!(
+            sharded_lock_name("index_safe_events", 0, 1),
+            "index_safe_events"
+        );
+    }
+
+    #[test]
+    fn test_sharded_lock_name_zero_shards() {
+        // total_shards=0 (degenerate) → treated as single shard
+        assert_eq!(
+            sharded_lock_name("index_safe_events", 0, 0),
+            "index_safe_events"
+        );
+    }
+
+    #[test]
+    fn test_sharded_lock_name_multi_shard() {
+        assert_eq!(
+            sharded_lock_name("index_safe_events", 2, 4),
+            "index_safe_events:shard_2"
+        );
+        assert_eq!(
+            sharded_lock_name("index_erc20_events", 0, 4),
+            "index_erc20_events:shard_0"
+        );
+        assert_eq!(
+            sharded_lock_name("index_internal_txs", 3, 4),
+            "index_internal_txs:shard_3"
+        );
+    }
+
+    #[test]
+    fn test_sharded_lock_name_used_with_distributed_lock() {
+        // Verify the generated name works correctly with DistributedLock.
+        let client = test_client();
+        let name = sharded_lock_name("index_safe_events", 1, 4);
+        let lock = DistributedLock::new(client, &name, Duration::from_secs(300));
+        assert_eq!(lock.key(), "locks:tasks:index_safe_events:shard_1");
     }
 }

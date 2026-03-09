@@ -1,5 +1,5 @@
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: worker
   namespace: sonic-rust
@@ -7,7 +7,8 @@ metadata:
     app: worker
     component: rust-tx-service
 spec:
-  replicas: 1
+  serviceName: worker
+  replicas: 4
   selector:
     matchLabels:
       app: worker
@@ -24,10 +25,20 @@ spec:
           envFrom:
             - configMapRef:
                 name: rust-tx-api-config
+          env:
+            # Shard count must match spec.replicas above.
+            # The worker binary extracts shard ID from the pod ordinal
+            # suffix of POD_NAME (e.g., worker-2 -> shard 2).
+            - name: TOTAL_SHARDS
+              value: "4"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           resources:
             requests:
               cpu: 200m
-              memory: 128Mi
+              memory: 256Mi
             limits:
               cpu: 1000m
               memory: 512Mi

@@ -96,6 +96,14 @@ pub struct AppConfig {
     /// unless the `to` address is in the trusted-for-delegate-call contract list.
     /// Django: `DISABLE_CREATION_MULTISIG_TRANSACTIONS_WITH_DELEGATE_CALL_OPERATION` (default false).
     pub disable_delegate_call_operations: bool,
+
+    // ── Sharding ────────────────────────────────────────────────────────
+    /// Shard ID for this worker instance (0-based).
+    /// Env: `WORKER_SHARD_ID` (default: 0).
+    pub worker_shard_id: u64,
+    /// Total number of shards across all worker instances.
+    /// Env: `TOTAL_SHARDS` (default: 1).
+    pub total_shards: u64,
 }
 
 fn parse_bool(val: &str) -> bool {
@@ -225,6 +233,15 @@ impl AppConfig {
                 .map(|v| parse_bool(&v))
                 .unwrap_or(false);
 
+        // ── Sharding ──────────────────────────────────────────────────────
+        let worker_shard_id = parse_env_u64("WORKER_SHARD_ID", 0);
+        let total_shards = parse_env_u64("TOTAL_SHARDS", 1);
+        if worker_shard_id >= total_shards {
+            return Err(AppError::Config(format!(
+                "WORKER_SHARD_ID ({worker_shard_id}) must be less than TOTAL_SHARDS ({total_shards})"
+            )));
+        }
+
         Ok(Self {
             database_url,
             redis_url,
@@ -258,6 +275,8 @@ impl AppConfig {
             enable_analytics,
             banned_eoas,
             disable_delegate_call_operations,
+            worker_shard_id,
+            total_shards,
         })
     }
 }
@@ -299,6 +318,8 @@ impl AppConfig {
             enable_analytics: false,
             banned_eoas: vec![],
             disable_delegate_call_operations: false,
+            worker_shard_id: 0,
+            total_shards: 1,
         }
     }
 }

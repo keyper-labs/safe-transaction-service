@@ -91,7 +91,7 @@ restart-api:
 	kubectl rollout restart deployment/api -n $(NAMESPACE)
 
 restart-worker:
-	kubectl rollout restart deployment/worker -n $(NAMESPACE)
+	kubectl rollout restart statefulset/worker -n $(NAMESPACE)
 
 # ── Teardown ─────────────────────────────────────────────────────────────────
 
