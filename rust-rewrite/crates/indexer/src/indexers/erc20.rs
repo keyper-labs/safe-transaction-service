@@ -204,18 +204,40 @@ impl Erc20EventsIndexer {
         }
 
         // ── Step 4: Batch-fetch unknown transactions (single RPC call) ──
-        if !unknown_tx_hashes.is_empty() {
+        let fetched_txs = if !unknown_tx_hashes.is_empty() {
             let hash_refs: Vec<&str> = unknown_tx_hashes.iter().map(|s| s.as_str()).collect();
-            let fetched_txs = self.client.get_transactions_batch(&hash_refs).await?;
-            for tx in &fetched_txs {
+            let txs = self.client.get_transactions_batch(&hash_refs).await?;
+            for tx in &txs {
                 if let Err(e) = self.insert_ethereum_tx(tx).await {
                     warn!(tx = %tx.hash, error = %e, "failed to insert EthereumTx");
                 }
             }
+            txs
+        } else {
+            vec![]
+        };
+
+        // Build set of tx hashes known to exist in history_ethereumtx.
+        // Includes: txs already in DB (known_txs) + txs we just fetched & inserted.
+        let mut available_tx_hashes: HashSet<Vec<u8>> = HashSet::new();
+        for hex_hash in &known_txs {
+            available_tx_hashes.insert(hex_to_bytes_or_default(hex_hash, 32));
+        }
+        for tx in &fetched_txs {
+            available_tx_hashes.insert(hex_to_bytes_or_default(&tx.hash, 32));
+        }
+        if available_tx_hashes.len() < needed_tx_hashes.len() {
+            warn!(
+                needed = needed_tx_hashes.len(),
+                available = available_tx_hashes.len(),
+                missing = needed_tx_hashes.len() - available_tx_hashes.len(),
+                "ERC20 indexer: some tx hashes missing from DB, will skip their transfers"
+            );
         }
 
         // ── Step 5: Insert ERC20Transfer + SafeRelevantTransaction rows ──
         let mut inserted = 0usize;
+        let mut skipped_missing_tx = 0usize;
         for log in &relevant_logs {
             let block_num = parse_hex_u64(&log.block_number).unwrap_or(0);
             let block_num_i32 = block_num as i32;
@@ -230,6 +252,18 @@ impl Erc20EventsIndexer {
             {
                 continue;
             }
+
+            // Skip if parent EthereumTx doesn't exist (RPC returned null for this tx).
+            if !available_tx_hashes.contains(&tx_hash_bytes) {
+                skipped_missing_tx += 1;
+                debug!(
+                    tx = %log.transaction_hash,
+                    log_index,
+                    "skipping ERC20Transfer: parent EthereumTx not available"
+                );
+                continue;
+            }
+
             let token_addr_bytes = hex_to_bytes_or_default(&log.address, 20);
             let from_bytes = address_from_topic(&log.topics[1]);
             let to_bytes = address_from_topic(&log.topics[2]);
@@ -303,6 +337,13 @@ impl Erc20EventsIndexer {
             }
         }
 
+        if skipped_missing_tx > 0 {
+            warn!(
+                skipped_missing_tx,
+                inserted,
+                "Erc20EventsIndexer: skipped transfers due to missing parent EthereumTx"
+            );
+        }
         info!(inserted, "Erc20EventsIndexer: inserted ERC20Transfer rows");
         Ok(inserted)
     }

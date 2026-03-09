@@ -7,7 +7,7 @@
 
 NAMESPACE   := sonic-rust
 IMAGE       := registry.digitalocean.com/palmera/safe-tx-service-rust
-TAG         := 0.1.0
+TAG         := 0.1.3
 
 .PHONY: help create-ns deploy-all infra app migrate status logs-api logs-worker restart-api restart-worker build push teardown
 

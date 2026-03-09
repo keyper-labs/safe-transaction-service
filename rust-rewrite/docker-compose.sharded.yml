@@ -16,7 +16,7 @@ x-worker-common: &worker-common
   environment: &worker-env
     DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
     REDIS_URL: redis://redis:6379
-    ETHEREUM_NODE_URL: "https://winter-warmhearted-aura.sonic-mainnet.quiknode.pro/0df2599a0026e82f300760139f18c2132104492b/,https://sonic.drpc.org,https://rpc.soniclabs.com"
+    ETHEREUM_NODE_URL: "https://winter-warmhearted-aura.sonic-mainnet.quiknode.pro/0df2599a0026e82f300760139f18c2132104492b/,https://sonic.drpc.org,https://rpc.soniclabs.com,https://sonic-mainnet.core.chainstack.com/4c19255ff6d80d77aadf573c1689901d"
     ETH_L2_NETWORK: "true"
     ETH_REORG_BLOCKS: "200"
     CHAIN_ID: "146"

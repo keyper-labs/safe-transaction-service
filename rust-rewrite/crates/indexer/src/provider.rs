@@ -356,7 +356,22 @@ impl RpcClient {
         Ok(traces)
     }
 
+    /// Maximum items per sub-batch sent to a single RPC endpoint.
+    ///
+    /// QuickNode enforces 50 req/sec. Each item inside a JSON-RPC batch counts
+    /// as a separate request against the rate limit. Keeping sub-batches at 40
+    /// leaves headroom for eth_getLogs and other concurrent calls.
+    const MAX_SUB_BATCH: usize = 40;
+
+    /// Delay between sub-batches to avoid rate-limit bursts (ms).
+    const SUB_BATCH_DELAY_MS: u64 = 100;
+
     /// Send a JSON-RPC **batch** request (multiple calls in a single HTTP POST).
+    ///
+    /// Large batches are automatically split into sub-batches of
+    /// [`MAX_SUB_BATCH`] items, each sent to a different endpoint via
+    /// round-robin, with a small delay between sub-batches to stay under
+    /// RPC provider rate limits.
     ///
     /// Returns results in the same order as the input calls.
     /// Individual call errors are returned as `serde_json::Value::Null` in the
@@ -382,36 +397,71 @@ impl RpcClient {
             })
             .collect();
 
-        let url = self.next_url();
-        let resp: serde_json::Value = self
-            .http
-            .post(url)
-            .json(&batch)
-            .send()
-            .await?
-            .json()
-            .await?;
-
-        // The response is an array of results, but the order may not match.
-        // We need to correlate by `id`.
-        let arr = resp
-            .as_array()
-            .ok_or_else(|| IndexerError::Rpc("batch response is not an array".into()))?;
-
-        // Build id → result map.
+        // Split into sub-batches to respect per-endpoint rate limits.
         let mut by_id: std::collections::HashMap<u64, serde_json::Value> =
-            std::collections::HashMap::with_capacity(arr.len());
-        for item in arr {
-            if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
-                if item.get("error").is_some() {
-                    by_id.insert(id, serde_json::Value::Null);
-                } else {
-                    by_id.insert(id, item["result"].clone());
+            std::collections::HashMap::with_capacity(batch.len());
+
+        for (chunk_idx, chunk) in batch.chunks(Self::MAX_SUB_BATCH).enumerate() {
+            // Small delay between sub-batches (skip for the first one).
+            if chunk_idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(Self::SUB_BATCH_DELAY_MS))
+                    .await;
+            }
+
+            // Round-robin: each sub-batch goes to a different endpoint.
+            let url_idx = self.id.fetch_add(0, Ordering::Relaxed) as usize + chunk_idx;
+            let url = &self.urls[url_idx % self.urls.len()];
+
+            let resp: serde_json::Value = self
+                .http
+                .post(url)
+                .json(&chunk)
+                .send()
+                .await?
+                .json()
+                .await?;
+
+            let arr = match resp.as_array() {
+                Some(a) => a,
+                None => {
+                    // Entire sub-batch failed (rate limited so hard the response
+                    // isn't even valid JSON-RPC). Treat all items as null.
+                    tracing::warn!(
+                        chunk_idx,
+                        chunk_size = chunk.len(),
+                        url,
+                        "batch RPC: sub-batch response is not an array, treating all as null"
+                    );
+                    for item in chunk {
+                        if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
+                            by_id.insert(id, serde_json::Value::Null);
+                        }
+                    }
+                    continue;
+                }
+            };
+
+            for item in arr {
+                if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
+                    if item.get("error").is_some() {
+                        let error_msg = item
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("unknown");
+                        tracing::debug!(
+                            id,
+                            error = error_msg,
+                            "batch RPC: individual call returned error, treating as null"
+                        );
+                        by_id.insert(id, serde_json::Value::Null);
+                    } else {
+                        by_id.insert(id, item["result"].clone());
+                    }
                 }
             }
         }
 
-        // The IDs were assigned sequentially starting from base_id.
         // Reconstruct the original order using the batch request IDs.
         let results: Vec<serde_json::Value> = batch
             .iter()
@@ -492,13 +542,17 @@ impl RpcClient {
         let results = self.call_raw_batch(&calls).await?;
 
         let mut txs = Vec::with_capacity(results.len());
+        let mut skipped = 0usize;
         for (i, result) in results.into_iter().enumerate() {
             if result.is_null() {
+                skipped += 1;
+                tracing::debug!(tx = tx_hashes[i], "batch: tx returned null, skipping");
                 continue;
             }
             match serde_json::from_value::<EthTransaction>(result) {
                 Ok(tx) => txs.push(tx),
                 Err(e) => {
+                    skipped += 1;
                     tracing::warn!(
                         tx = tx_hashes[i],
                         error = %e,
@@ -506,6 +560,15 @@ impl RpcClient {
                     );
                 }
             }
+        }
+
+        if skipped > 0 {
+            tracing::warn!(
+                requested = tx_hashes.len(),
+                fetched = txs.len(),
+                skipped,
+                "get_transactions_batch: some txs returned null from RPC"
+            );
         }
 
         Ok(txs)

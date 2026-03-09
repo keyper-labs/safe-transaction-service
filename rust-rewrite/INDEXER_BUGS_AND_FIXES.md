@@ -510,6 +510,197 @@ This ensures that even if two executions slip past the Redis lock with the same 
 
 ---
 
+## Bug 11: ERC20 FK Violations — Silent RPC Null Drops
+
+**Severity:** Critical
+**Affected files:** `crates/indexer/src/indexers/erc20.rs`, `crates/indexer/src/provider.rs`
+**Fixed in:** v0.1.2
+
+### Symptom
+
+~60% of ERC20Transfer inserts were silently failing with FK constraint violations in production on Sonic Mainnet:
+
+```
+failed to insert ERC20Transfer tx=0x26486c... log_index=39
+  error=violates foreign key constraint "history_erc20transfer_ethereum_tx_id_fkey"
+```
+
+Worker-0: 304 FK violations (155 unique txs), only 12 inserts succeeded per scan.
+Worker-1: 246 FK violations (126 unique txs), 86 inserts succeeded per scan.
+
+### Root Cause
+
+A four-layer silent failure chain:
+
+1. **`call_raw_batch()` (provider.rs:406):** When an individual RPC call within a batch response returns an `"error"` field, it's silently converted to `serde_json::Value::Null` — no logging.
+
+2. **`get_transactions_batch()` (provider.rs:496):** Null results are silently skipped with `continue`, returning a `Vec<EthTransaction>` with fewer items than the input `tx_hashes` — no logging.
+
+3. **ERC20 indexer Step 4 (erc20.rs:209-214):** Iterates over `fetched_txs` and inserts them into `history_ethereumtx`. Has no knowledge of which input hashes were dropped by the RPC.
+
+4. **ERC20 indexer Step 5 (erc20.rs:219-304):** Iterates over ALL `relevant_logs` and tries to INSERT into `history_erc20transfer` with `ethereum_tx_id` pointing to tx hashes that were never inserted. PostgreSQL rejects with FK violation.
+
+**Actual RPC error** (revealed by new logging in v0.1.2):
+```
+batch RPC: individual call returned error, treating as null
+  error="50/second request limit reached - reduce calls per second or upgrade your account"
+```
+
+QuickNode was rate-limiting individual calls within batch requests. The batch succeeded overall, but specific `eth_getTransactionByHash` calls within it were rejected.
+
+### How Python Avoids This
+
+In `erc20_events_indexer.py:191`, the Python code calls `self.index_service.txs_create_or_update_from_tx_hashes(tx_hashes)` which is **all-or-nothing**: if any tx receipt is missing from RPC, it raises `TransactionNotFoundException` and aborts the entire batch. Parent `EthereumTx` rows are guaranteed to exist before any child `ERC20Transfer` rows are inserted.
+
+### Fix
+
+**Part A — FK guard (erc20.rs):**
+
+After batch-fetching txs, build a set of "available" tx hashes (known in DB + successfully fetched from RPC). Before inserting each ERC20Transfer, check if the parent tx hash exists in this set. Skip with a debug log if missing.
+
+```rust
+// Build set of tx hashes known to exist in history_ethereumtx.
+let mut available_tx_hashes: HashSet<Vec<u8>> = HashSet::new();
+for hex_hash in &known_txs {
+    available_tx_hashes.insert(hex_to_bytes_or_default(hex_hash, 32));
+}
+for tx in &fetched_txs {
+    available_tx_hashes.insert(hex_to_bytes_or_default(&tx.hash, 32));
+}
+
+// In the insert loop, before inserting ERC20Transfer:
+if !available_tx_hashes.contains(&tx_hash_bytes) {
+    debug!(tx = %log.transaction_hash, log_index,
+           "skipping ERC20Transfer: parent EthereumTx not available");
+    continue;
+}
+```
+
+**Part B — Debug logging (provider.rs):**
+
+- `call_raw_batch()`: Log individual RPC error messages before converting to null.
+- `get_transactions_batch()`: Count skipped txs (null + parse failures), emit a WARN summary.
+
+### Impact
+
+- FK violations dropped from ~550/window to **zero**
+- ERC20 insert success rate increased from ~5% to ~20% (remaining skips are rate-limited txs, which will be retried on a future scan once the block range is re-scanned after the 2-hour periodic reindex)
+- New diagnostic logging reveals the actual rate-limit root cause, enabling future RPC tuning
+
+---
+
+## Bug 12: SafeAddressCache Incremental Refresh Used Wrong Column
+
+**Severity:** Critical
+**Affected file:** `crates/indexer/src/cache.rs`
+**Fixed in:** v0.1.1
+
+### Symptom
+
+`index_safe_events` and `index_erc20_events` reported "no Safe contracts to index" despite `history_safecontract` having 1,773+ discovered Safes.
+
+### Root Cause
+
+`SafeAddressCache` used `WHERE created >= $1` for incremental refresh (line 67), but `created` stores the original blockchain timestamp (2024-2025), not the DB insertion time. The `modified` column is set to `NOW()` on insert/update. After the first full load, the incremental query `WHERE created >= <now>` returned zero rows because all `created` timestamps were in the past.
+
+### Fix
+
+Changed `created` to `modified` in the incremental refresh query:
+
+```rust
+// Before:
+"SELECT address FROM history_safecontract WHERE created >= $1"
+
+// After:
+"SELECT address FROM history_safecontract WHERE modified >= $1"
+```
+
+### Impact
+
+SafeAddressCache now correctly picks up newly discovered Safes. After the fix, the cache immediately loaded 3,001+ addresses, unblocking both `index_safe_events` and `index_erc20_events`.
+
+---
+
+## Bug 13: Batch RPC Rate Limiting — All Items Sent to One Endpoint
+
+**Severity:** High
+**Affected file:** `crates/indexer/src/provider.rs`
+
+### Symptom
+
+After fixing Bug 11 (FK violations), v0.1.2 logs showed the ERC20 indexer was still **skipping ~80% of Transfer events**:
+
+```
+get_transactions_batch: some txs returned null from RPC  requested=92 fetched=1 skipped=91
+Erc20EventsIndexer: skipped transfers due to missing parent EthereumTx  skipped_missing_tx=188 inserted=41
+```
+
+Every individual error was `"50/second request limit reached"` from QuickNode.
+
+### Root Cause
+
+`call_raw_batch()` sends the **entire batch to a single RPC endpoint** — one call to `self.next_url()` picks one URL, then all 92+ items go to that URL:
+
+```rust
+let url = self.next_url();              // picks ONE URL
+let resp = self.http.post(url)
+    .json(&batch)                        // sends ALL 92 items to it
+    .send().await?;
+```
+
+QuickNode counts each item inside a JSON-RPC batch as a separate request against its 50/sec rate limit. A batch of 92 `eth_getTransactionByHash` calls almost doubles the limit, so ~91 out of 92 get rate-limited.
+
+The round-robin was only effective for individual `call_raw()` calls — batch calls didn't benefit from multi-endpoint distribution.
+
+### How Python Avoids This
+
+Python's Django indexer doesn't use batch RPC for transaction fetches. It calls `txs_create_or_update_from_tx_hashes()` which fetches transactions individually (one `eth_getTransactionByHash` per tx), naturally spreading them over time and across any load-balanced RPCs. The all-or-nothing pattern also means any failure aborts the entire cycle, avoiding partial state.
+
+### Fix (v0.1.3)
+
+Split large batches into **sub-batches of 40 items**, distributed round-robin across all configured RPC endpoints, with a 100ms delay between sub-batches:
+
+```rust
+const MAX_SUB_BATCH: usize = 40;
+const SUB_BATCH_DELAY_MS: u64 = 100;
+
+for (chunk_idx, chunk) in batch.chunks(Self::MAX_SUB_BATCH).enumerate() {
+    if chunk_idx > 0 {
+        tokio::time::sleep(Duration::from_millis(Self::SUB_BATCH_DELAY_MS)).await;
+    }
+    // Round-robin: each sub-batch goes to a different endpoint
+    let url = &self.urls[url_idx % self.urls.len()];
+    let resp = self.http.post(url).json(&chunk).send().await?;
+    // ... parse responses, handle non-array response gracefully ...
+}
+```
+
+With 3 endpoints and MAX_SUB_BATCH=40:
+- A batch of 92 txs → 3 sub-batches of [40, 40, 12] → each goes to a different endpoint
+- 40 items/sec per endpoint is well under the 50/sec limit
+- 100ms delay between sub-batches prevents burst overlap
+
+Also added graceful handling for entirely-rate-limited sub-batches (when the response isn't even a valid JSON-RPC array — all items are treated as null instead of causing a hard error).
+
+### Production Evidence
+
+**Before (v0.1.2):**
+- `requested=92 fetched=1 skipped=91` (99% failure rate)
+- 135 QuickNode rate-limit errors per 500-line log window
+- `inserted=41, skipped_missing_tx=188` per scan
+- ERC20Transfer total: ~1,277 rows after hours of indexing
+
+**After (v0.1.3):**
+- `requested=240 fetched=200 skipped=40` → `requested=276 fetched=213 skipped=63` (77–83% success)
+- Best scans: `inserted=359, skipped=0` — **100% success** on moderate-density blocks
+- Rate-limit errors dropped from 135 → 17 per window (-87%)
+- Insert rate: 57–368 per scan (vs 41 before — up to **9x improvement**)
+- ERC20Transfer total: **24,607 rows** within minutes of deployment (vs 1,277 before)
+- Remaining occasional nulls are from drpc/soniclabs not having certain txs (node sync lag), resolved on next 2-hour reindex cycle
+- Added Chainstack as 4th RPC endpoint for further load distribution
+
+---
+
 ## Summary Table
 
 | # | Bug | Severity | Root Cause | Files Changed |
@@ -524,6 +715,9 @@ This ensures that even if two executions slip past the Redis lock with the same 
 | 8 | Proxy scan not persisted | Medium | Progress never written to DB | `indexing.rs` |
 | 9 | Nonce not decoded | Medium | additionalInfo not parsed | `safe_events.rs` |
 | 10 | Safe events double-scanning | Medium | Apalis concurrency + lock race | `indexing.rs` |
+| 11 | ERC20 FK violations | Critical | Silent RPC null drops + no FK guard | `erc20.rs`, `provider.rs` |
+| 12 | SafeAddressCache stale | Critical | Incremental query used `created` not `modified` | `cache.rs` |
+| 13 | Batch RPC rate limiting | High | Entire batch sent to one endpoint, exceeding 50/sec | `provider.rs` |
 | — | Stale local workers | Critical | Host processes competing with Docker | Operational (not a code fix) |
 | — | Slow proxy sync | Low | Small batch + long interval | `worker.rs`, `indexing.rs` |
 | — | ERC20 batch too large | High | Uniform 50k batch; 111k logs/batch on Sonic | `indexing.rs` |

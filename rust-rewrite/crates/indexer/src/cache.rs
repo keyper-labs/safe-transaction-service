@@ -64,7 +64,7 @@ impl SafeAddressCache {
         } else {
             let since = inner.last_checked.unwrap();
             let new_addrs: Vec<Vec<u8>> = sqlx::query_scalar(
-                "SELECT address FROM history_safecontract WHERE created >= $1",
+                "SELECT address FROM history_safecontract WHERE modified >= $1",
             )
             .bind(since)
             .fetch_all(pool)
