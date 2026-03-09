@@ -38,34 +38,48 @@ impl ReorgService {
     /// Returns `Ok(Some(block_number))` if a reorg is detected, `Ok(None)` if
     /// all stored blocks are consistent with the chain.
     pub async fn check_reorgs(&self) -> Result<Option<u64>, IndexerError> {
-        // Find the first unconfirmed block.
-        let first_unconfirmed: Option<i32> = sqlx::query_scalar(
-            "SELECT number FROM history_ethereumblock \
-             WHERE confirmed = false ORDER BY number LIMIT 1",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| IndexerError::Database(e.into()))?;
-
-        let Some(first_unconfirmed) = first_unconfirmed else {
-            debug!("check_reorgs: no unconfirmed blocks");
-            return Ok(None);
-        };
-
         let current_block = self.client.block_number().await?;
         let confirmation_block = current_block.saturating_sub(self.eth_reorg_blocks);
 
-        // Fetch all unconfirmed blocks starting from the first one.
-        let rows: Vec<(i32, Vec<u8>, bool)> = sqlx::query_as(
-            "SELECT number, block_hash, confirmed FROM history_ethereumblock \
-             WHERE number >= $1 ORDER BY number",
+        // ── Step 1: Bulk-confirm all old unconfirmed blocks ──────────────
+        // Blocks well below the confirmation threshold cannot be reorged.
+        // Confirm them in a single UPDATE to avoid thousands of individual
+        // RPC lookups on pruned chains (e.g. Sonic).
+        let bulk_confirmed = sqlx::query(
+            "UPDATE history_ethereumblock SET confirmed = true \
+             WHERE confirmed = false AND number <= $1",
         )
-        .bind(first_unconfirmed)
+        .bind(confirmation_block as i32)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| IndexerError::Database(e.into()))?;
+
+        if bulk_confirmed.rows_affected() > 0 {
+            info!(
+                count = bulk_confirmed.rows_affected(),
+                threshold = confirmation_block,
+                "check_reorgs: bulk-confirmed old blocks"
+            );
+        }
+
+        // ── Step 2: Check recent unconfirmed blocks against on-chain ─────
+        // Only blocks within the reorg window need RPC verification.
+        let rows: Vec<(i32, Vec<u8>)> = sqlx::query_as(
+            "SELECT number, block_hash FROM history_ethereumblock \
+             WHERE confirmed = false ORDER BY number",
+        )
         .fetch_all(&self.pool)
         .await
         .map_err(|e| IndexerError::Database(e.into()))?;
 
-        for (number, block_hash, _confirmed) in &rows {
+        if rows.is_empty() {
+            debug!("check_reorgs: no unconfirmed blocks to verify");
+            return Ok(None);
+        }
+
+        debug!(count = rows.len(), "check_reorgs: verifying recent unconfirmed blocks");
+
+        for (number, block_hash) in &rows {
             let block_num = *number as u64;
 
             // Fetch the on-chain block.
