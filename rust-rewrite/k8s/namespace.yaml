@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sonic-rust
+  labels:
+    app.kubernetes.io/part-of: safe-transaction-service-rust
+    chain: sonic

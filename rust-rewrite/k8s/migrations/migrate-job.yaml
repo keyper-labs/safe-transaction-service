@@ -1,0 +1,41 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate-rust-tx-service
+  namespace: sonic-rust
+  labels:
+    app: migrations
+    component: rust-tx-service
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      containers:
+        - name: migrate
+          image: registry.digitalocean.com/palmera/safe-tx-service-rust:latest
+          command:
+            - /bin/sh
+            - -c
+            - |
+              for f in /app/migrations/*.sql; do
+                echo "Applying $f ..."
+                psql "$DATABASE_URL" -f "$f"
+              done
+              echo "All migrations applied."
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: rust-tx-api-config
+                  key: DATABASE_URL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      restartPolicy: Never
+      imagePullSecrets:
+        - name: do-registry

@@ -1,0 +1,3 @@
+[submodule "keyper-infra"]
+	path = keyper-infra
+	url = git@github.com:keyper-labs/keyper-infra.git

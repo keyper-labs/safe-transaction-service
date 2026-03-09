@@ -30,7 +30,17 @@ RUN apt-get update && \
 
 COPY --from=builder /app/target/release/api /usr/local/bin/api
 COPY --from=builder /app/target/release/worker /usr/local/bin/worker
+COPY --from=builder /app/migrations /app/migrations
+
+# Install psql for running plain SQL migrations
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends postgresql-client curl && \
+    rm -rf /var/lib/apt/lists/*
 
 EXPOSE 8000
 ENV PORT=8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -f http://localhost:${PORT}/check/ || exit 1
+
 CMD ["api"]
