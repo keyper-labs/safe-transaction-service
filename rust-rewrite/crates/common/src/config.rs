@@ -38,6 +38,10 @@ pub struct AppConfig {
     /// Initial block batch for ProxyFactory events.
     /// Custom (not in Django).
     pub eth_proxy_block_process_limit: u64,
+    /// Max block batch for ProxyFactory; 0 = unlimited.
+    /// Env: `ETH_PROXY_BLOCK_PROCESS_LIMIT_MAX` (default 10_000).
+    /// Public RPCs (dRPC, SonicLabs) reject ranges over 10k blocks.
+    pub eth_proxy_block_process_limit_max: u64,
     /// Initial block batch for internal tx indexer (L1 tracing mode).
     /// Django: `ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT` (default 10_000).
     pub eth_internal_txs_block_process_limit: u64,
@@ -219,6 +223,7 @@ impl AppConfig {
         let eth_erc20_block_process_limit = parse_env_u64("ETH_ERC20_BLOCK_PROCESS_LIMIT", 5_000);
         let eth_erc20_block_process_limit_max = parse_env_u64("ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX", 10_000);
         let eth_proxy_block_process_limit = parse_env_u64("ETH_PROXY_BLOCK_PROCESS_LIMIT", 200_000);
+        let eth_proxy_block_process_limit_max = parse_env_u64("ETH_PROXY_BLOCK_PROCESS_LIMIT_MAX", 10_000);
         let eth_internal_txs_block_process_limit = parse_env_u64("ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT", 50_000);
         let eth_internal_txs_block_process_limit_max = parse_env_u64("ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT_MAX", 0);
 
@@ -281,6 +286,7 @@ impl AppConfig {
             eth_erc20_block_process_limit,
             eth_erc20_block_process_limit_max,
             eth_proxy_block_process_limit,
+            eth_proxy_block_process_limit_max,
             eth_internal_txs_block_process_limit,
             eth_internal_txs_block_process_limit_max,
             eth_reorg_blocks,
@@ -329,6 +335,7 @@ impl AppConfig {
             eth_erc20_block_process_limit: 5_000,
             eth_erc20_block_process_limit_max: 10_000,
             eth_proxy_block_process_limit: 200_000,
+            eth_proxy_block_process_limit_max: 10_000,
             eth_internal_txs_block_process_limit: 50_000,
             eth_internal_txs_block_process_limit_max: 0,
             eth_reorg_blocks: 10,

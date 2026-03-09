@@ -167,73 +167,86 @@ pub async fn index_safe_events(
 
         let start = std::time::Instant::now();
 
-        let logs = indexer
-            .find_safe_logs(&addresses, from, to)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // Wrap all event inserts + scan progress in a single transaction so
-        // that process_decoded_txs never sees a partial set of events.
-        let mut tx = state.pool.begin().await
-            .map_err(|e| format!("failed to begin transaction: {e}"))?;
-
-        // Defensive: re-check progress inside the transaction with a row lock
-        // to prevent duplicate processing if two cron ticks race.
-        let db_block = IndexingStatusRepo::get_block_number_for_update(&mut *tx, 1, shard_id)
-            .await
-            .map_err(|e| format!("failed to re-check safe events block: {e}"))?
-            .unwrap_or(0) as u64;
-        if db_block >= from {
-            tracing::warn!(from, to, db_block, "index_safe_events: range already processed, skipping duplicate");
-            return Ok(());
-        }
-
-        // Fetch block timestamps per unique block number, checking in-memory cache first.
-        let mut block_timestamps = HashMap::new();
-        for log in &logs {
-            let bn = parse_hex_u64(&log.block_number).unwrap_or(0);
-            if !block_timestamps.contains_key(&bn) {
-                let ts = if let Some(cached) = state.block_timestamp_cache.get(bn).await {
-                    cached
-                } else {
-                    let fetched = indexer.fetch_block_timestamp(bn).await;
-                    state.block_timestamp_cache.insert(bn, fetched).await;
-                    fetched
-                };
-                block_timestamps.insert(bn, ts);
-            }
-        }
-
-        let mut processed = 0usize;
-        for log in &logs {
-            let bn = parse_hex_u64(&log.block_number).unwrap_or(0);
-            let ts = block_timestamps.get(&bn).copied().unwrap_or_else(chrono::Utc::now);
-            indexer
-                .process_log(log, ts, &mut *tx)
+        let scan_result: Result<(), String> = async {
+            let logs = indexer
+                .find_safe_logs(&addresses, from, to)
                 .await
                 .map_err(|e| e.to_string())?;
-            processed += 1;
+
+            // Wrap all event inserts + scan progress in a single transaction so
+            // that process_decoded_txs never sees a partial set of events.
+            let mut tx = state.pool.begin().await
+                .map_err(|e| format!("failed to begin transaction: {e}"))?;
+
+            // Defensive: re-check progress inside the transaction with a row lock
+            // to prevent duplicate processing if two cron ticks race.
+            let db_block = IndexingStatusRepo::get_block_number_for_update(&mut *tx, 1, shard_id)
+                .await
+                .map_err(|e| format!("failed to re-check safe events block: {e}"))?
+                .unwrap_or(0) as u64;
+            if db_block >= from {
+                tracing::warn!(from, to, db_block, "index_safe_events: range already processed, skipping duplicate");
+                return Ok(());
+            }
+
+            // Fetch block timestamps per unique block number, checking in-memory cache first.
+            let mut block_timestamps = HashMap::new();
+            for log in &logs {
+                let bn = parse_hex_u64(&log.block_number).unwrap_or(0);
+                if !block_timestamps.contains_key(&bn) {
+                    let ts = if let Some(cached) = state.block_timestamp_cache.get(bn).await {
+                        cached
+                    } else {
+                        let fetched = indexer.fetch_block_timestamp(bn).await;
+                        state.block_timestamp_cache.insert(bn, fetched).await;
+                        fetched
+                    };
+                    block_timestamps.insert(bn, ts);
+                }
+            }
+
+            let mut processed = 0usize;
+            for log in &logs {
+                let bn = parse_hex_u64(&log.block_number).unwrap_or(0);
+                let ts = block_timestamps.get(&bn).copied().unwrap_or_else(chrono::Utc::now);
+                indexer
+                    .process_log(log, ts, &mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                processed += 1;
+            }
+
+            // Advance scan progress so the next run continues where we left off.
+            IndexingStatusRepo::upsert_block_number_with_executor(&mut *tx, 1, shard_id, (to + 1) as i64)
+                .await
+                .map_err(|e| format!("failed to update safe events scan progress: {e}"))?;
+
+            tx.commit().await
+                .map_err(|e| format!("failed to commit transaction: {e}"))?;
+
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
+                halve_ms: state.config.shard_adaptive_halve_ms,
+                shrink_ms: state.config.shard_adaptive_shrink_ms,
+                grow_ms: state.config.shard_adaptive_grow_ms,
+                double_ms: state.config.shard_adaptive_double_ms,
+            });
+            config.save_adaptive_limit(&state.redis, &redis_key).await;
+
+            tracing::info!(from, to, logs = logs.len(), processed, elapsed_ms, new_limit = config.block_process_limit, "index_safe_events: completed scan");
+            Ok(())
+        }.await;
+
+        if let Err(ref e) = scan_result {
+            // Shrink adaptive limit on error so the next retry uses a smaller
+            // range. Without this, a limit that grew too large stays in Redis
+            // and every retry fails with the same error forever.
+            config.on_error();
+            config.save_adaptive_limit(&state.redis, &redis_key).await;
+            tracing::warn!(from, to, new_limit = config.block_process_limit, error = %e, "index_safe_events: error, halved adaptive limit");
         }
 
-        // Advance scan progress so the next run continues where we left off.
-        IndexingStatusRepo::upsert_block_number_with_executor(&mut *tx, 1, shard_id, (to + 1) as i64)
-            .await
-            .map_err(|e| format!("failed to update safe events scan progress: {e}"))?;
-
-        tx.commit().await
-            .map_err(|e| format!("failed to commit transaction: {e}"))?;
-
-        let elapsed_ms = start.elapsed().as_millis() as u64;
-        config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
-            halve_ms: state.config.shard_adaptive_halve_ms,
-            shrink_ms: state.config.shard_adaptive_shrink_ms,
-            grow_ms: state.config.shard_adaptive_grow_ms,
-            double_ms: state.config.shard_adaptive_double_ms,
-        });
-        config.save_adaptive_limit(&state.redis, &redis_key).await;
-
-        tracing::info!(from, to, logs = logs.len(), processed, elapsed_ms, new_limit = config.block_process_limit, "index_safe_events: completed scan");
-        Ok(())
+        scan_result
     }).await;
     match result {
         Some(inner) => inner,
@@ -296,44 +309,54 @@ pub async fn index_erc20_events(
 
         let start = std::time::Instant::now();
 
-        let logs = indexer
-            .find_transfer_logs(from, to)
-            .await
-            .map_err(|e| e.to_string())?;
+        let scan_result: Result<(), String> = async {
+            let logs = indexer
+                .find_transfer_logs(from, to)
+                .await
+                .map_err(|e| e.to_string())?;
 
-        // Use cached Safe addresses + block timestamps + processed log dedup.
-        let safe_addrs = state
-            .safe_address_cache
-            .get_addresses(&state.pool)
-            .await
-            .map_err(|e| e.to_string())?;
+            // Use cached Safe addresses + block timestamps + processed log dedup.
+            let safe_addrs = state
+                .safe_address_cache
+                .get_addresses(&state.pool)
+                .await
+                .map_err(|e| e.to_string())?;
 
-        let inserted = indexer
-            .process_logs_cached(
-                logs,
-                &safe_addrs,
-                &state.block_timestamp_cache,
-                &state.processed_log_cache,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            let inserted = indexer
+                .process_logs_cached(
+                    logs,
+                    &safe_addrs,
+                    &state.block_timestamp_cache,
+                    &state.processed_log_cache,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
 
-        // Update the indexing status so the next run picks up where we left off.
-        repo.upsert_block_number(0, shard_id, (to + 1) as i64)
-            .await
-            .map_err(|e| format!("failed to update erc20 scan progress: {e}"))?;
+            // Update the indexing status so the next run picks up where we left off.
+            repo.upsert_block_number(0, shard_id, (to + 1) as i64)
+                .await
+                .map_err(|e| format!("failed to update erc20 scan progress: {e}"))?;
 
-        let elapsed_ms = start.elapsed().as_millis() as u64;
-        config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
-            halve_ms: state.config.shard_adaptive_halve_ms,
-            shrink_ms: state.config.shard_adaptive_shrink_ms,
-            grow_ms: state.config.shard_adaptive_grow_ms,
-            double_ms: state.config.shard_adaptive_double_ms,
-        });
-        config.save_adaptive_limit(&state.redis, &redis_key).await;
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
+                halve_ms: state.config.shard_adaptive_halve_ms,
+                shrink_ms: state.config.shard_adaptive_shrink_ms,
+                grow_ms: state.config.shard_adaptive_grow_ms,
+                double_ms: state.config.shard_adaptive_double_ms,
+            });
+            config.save_adaptive_limit(&state.redis, &redis_key).await;
 
-        tracing::info!(from, to, inserted, elapsed_ms, new_limit = config.block_process_limit, "index_erc20_events: completed scan");
-        Ok(())
+            tracing::info!(from, to, inserted, elapsed_ms, new_limit = config.block_process_limit, "index_erc20_events: completed scan");
+            Ok(())
+        }.await;
+
+        if let Err(ref e) = scan_result {
+            config.on_error();
+            config.save_adaptive_limit(&state.redis, &redis_key).await;
+            tracing::warn!(from, to, new_limit = config.block_process_limit, error = %e, "index_erc20_events: error, halved adaptive limit");
+        }
+
+        scan_result
     }).await;
     match result {
         Some(inner) => inner,
@@ -380,6 +403,10 @@ pub async fn index_new_proxies(
         let redis_key = sharded_redis_key("proxy_factory", state.config.worker_shard_id, state.config.total_shards);
         let mut config = BlockRangeConfig {
             block_process_limit: state.config.eth_proxy_block_process_limit,
+            // Env: ETH_PROXY_BLOCK_PROCESS_LIMIT_MAX (default 10,000).
+            // Prevents the adaptive limit from growing unbounded and hitting
+            // freetier "ranges over 10000 blocks" rejections on public RPCs.
+            block_process_limit_max: state.config.eth_proxy_block_process_limit_max,
             confirmations: state.config.eth_reorg_blocks,
             ..Default::default()
         };
@@ -416,29 +443,39 @@ pub async fn index_new_proxies(
 
         let start = std::time::Instant::now();
 
-        let logs = indexer.find_logs(from, to).await.map_err(|e| e.to_string())?;
-        let processed = indexer.process_logs(logs).await.map_err(|e| e.to_string())?;
+        let scan_result: Result<(), String> = async {
+            let logs = indexer.find_logs(from, to).await.map_err(|e| e.to_string())?;
+            let processed = indexer.process_logs(logs).await.map_err(|e| e.to_string())?;
 
-        // Advance scan progress so the next run continues where we left off.
-        sqlx::query(
-            "UPDATE history_proxyfactory SET tx_block_number = $1 WHERE tx_block_number < $1",
-        )
-        .bind(to as i32)
-        .execute(&state.pool)
-        .await
-        .map_err(|e| format!("failed to update proxy factory scan progress: {e}"))?;
+            // Advance scan progress so the next run continues where we left off.
+            sqlx::query(
+                "UPDATE history_proxyfactory SET tx_block_number = $1 WHERE tx_block_number < $1",
+            )
+            .bind(to as i32)
+            .execute(&state.pool)
+            .await
+            .map_err(|e| format!("failed to update proxy factory scan progress: {e}"))?;
 
-        let elapsed_ms = start.elapsed().as_millis() as u64;
-        config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
-            halve_ms: state.config.shard_adaptive_halve_ms,
-            shrink_ms: state.config.shard_adaptive_shrink_ms,
-            grow_ms: state.config.shard_adaptive_grow_ms,
-            double_ms: state.config.shard_adaptive_double_ms,
-        });
-        config.save_adaptive_limit(&state.redis, &redis_key).await;
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
+                halve_ms: state.config.shard_adaptive_halve_ms,
+                shrink_ms: state.config.shard_adaptive_shrink_ms,
+                grow_ms: state.config.shard_adaptive_grow_ms,
+                double_ms: state.config.shard_adaptive_double_ms,
+            });
+            config.save_adaptive_limit(&state.redis, &redis_key).await;
 
-        tracing::info!(from, to, processed, elapsed_ms, new_limit = config.block_process_limit, "index_new_proxies: completed scan");
-        Ok(())
+            tracing::info!(from, to, processed, elapsed_ms, new_limit = config.block_process_limit, "index_new_proxies: completed scan");
+            Ok(())
+        }.await;
+
+        if let Err(ref e) = scan_result {
+            config.on_error();
+            config.save_adaptive_limit(&state.redis, &redis_key).await;
+            tracing::warn!(from, to, new_limit = config.block_process_limit, error = %e, "index_new_proxies: error, halved adaptive limit");
+        }
+
+        scan_result
     }).await;
     match result {
         Some(inner) => inner,
@@ -563,32 +600,42 @@ pub async fn index_internal_txs(
 
         let start = std::time::Instant::now();
 
-        let tx_hashes = indexer
-            .find_relevant_tx_hashes(&addresses, from, to)
-            .await
-            .map_err(|e| e.to_string())?;
+        let scan_result: Result<(), String> = async {
+            let tx_hashes = indexer
+                .find_relevant_tx_hashes(&addresses, from, to)
+                .await
+                .map_err(|e| e.to_string())?;
 
-        let inserted = indexer
-            .process_tx_hashes(&tx_hashes)
-            .await
-            .map_err(|e| e.to_string())?;
+            let inserted = indexer
+                .process_tx_hashes(&tx_hashes)
+                .await
+                .map_err(|e| e.to_string())?;
 
-        indexer
-            .update_scan_progress(to)
-            .await
-            .map_err(|e| e.to_string())?;
+            indexer
+                .update_scan_progress(to)
+                .await
+                .map_err(|e| e.to_string())?;
 
-        let elapsed_ms = start.elapsed().as_millis() as u64;
-        config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
-            halve_ms: state.config.shard_adaptive_halve_ms,
-            shrink_ms: state.config.shard_adaptive_shrink_ms,
-            grow_ms: state.config.shard_adaptive_grow_ms,
-            double_ms: state.config.shard_adaptive_double_ms,
-        });
-        config.save_adaptive_limit(&state.redis, &redis_key).await;
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
+                halve_ms: state.config.shard_adaptive_halve_ms,
+                shrink_ms: state.config.shard_adaptive_shrink_ms,
+                grow_ms: state.config.shard_adaptive_grow_ms,
+                double_ms: state.config.shard_adaptive_double_ms,
+            });
+            config.save_adaptive_limit(&state.redis, &redis_key).await;
 
-        tracing::info!(from, to, tx_hashes = tx_hashes.len(), inserted, elapsed_ms, new_limit = config.block_process_limit, "index_internal_txs: completed scan");
-        Ok(())
+            tracing::info!(from, to, tx_hashes = tx_hashes.len(), inserted, elapsed_ms, new_limit = config.block_process_limit, "index_internal_txs: completed scan");
+            Ok(())
+        }.await;
+
+        if let Err(ref e) = scan_result {
+            config.on_error();
+            config.save_adaptive_limit(&state.redis, &redis_key).await;
+            tracing::warn!(from, to, new_limit = config.block_process_limit, error = %e, "index_internal_txs: error, halved adaptive limit");
+        }
+
+        scan_result
     }).await;
     match result {
         Some(inner) => inner,

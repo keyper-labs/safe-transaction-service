@@ -90,6 +90,17 @@ impl BlockRangeConfig {
         };
     }
 
+    /// Shrink the limit after an RPC or processing error.
+    ///
+    /// Halves the current limit (minimum 1) so the next retry uses a smaller
+    /// block range. Without this, a limit that grew too large (e.g. 200k)
+    /// stays in Redis and every retry fails with the same "range too large"
+    /// error — the adaptive system never gets a chance to correct because
+    /// `adjust_limit` only runs after a *successful* scan.
+    pub fn on_error(&mut self) {
+        self.block_process_limit = (self.block_process_limit / 2).max(1);
+    }
+
     /// Load the adaptive limit from Redis. If found, overrides `block_process_limit`.
     /// On any error (Redis down, key missing, parse failure), silently keeps the default.
     pub async fn load_adaptive_limit(&mut self, redis: &redis::Client, key: &str) {
@@ -311,6 +322,31 @@ mod tests {
         // 15 000–60 000 ms: sweet spot, no change
         cfg.adjust_limit(30_000);
         assert_eq!(cfg.block_process_limit, 500);
+    }
+
+    // ── on_error tests ──────────────────────────────────────────────────
+
+    #[test]
+    fn test_on_error_halves_limit() {
+        let mut cfg = BlockRangeConfig {
+            block_process_limit: 10_000,
+            ..Default::default()
+        };
+        cfg.on_error();
+        assert_eq!(cfg.block_process_limit, 5_000);
+    }
+
+    #[test]
+    fn test_on_error_repeated_converges_to_1() {
+        let mut cfg = BlockRangeConfig {
+            block_process_limit: 8,
+            ..Default::default()
+        };
+        cfg.on_error(); // 4
+        cfg.on_error(); // 2
+        cfg.on_error(); // 1
+        cfg.on_error(); // 1 (min)
+        assert_eq!(cfg.block_process_limit, 1);
     }
 
     // ── next_range tests ──────────────────────────────────────────────────
