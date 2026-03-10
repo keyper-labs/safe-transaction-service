@@ -25,6 +25,7 @@
 | **9** | Production Hardening | 🟡 In progress | 9.0–9.6 done; 9.7–9.9 pending |
 | **10** | Sharded Parallel Indexing | ✅ Complete | tokio::spawn, multi-RPC, env-configurable adaptive tuning |
 | **A** | Write Endpoint Hardening | ✅ Complete | 8 validations, banned EOAs, nonce collision, DELEGATE_CALL guard |
+| **B** | Token Discovery Parity | ✅ Complete | On-demand discovery in `/balances/` + background worker job |
 
 ### Phase 6 Sub-phase Breakdown
 
@@ -156,6 +157,7 @@ All 10 tests are in `crates/common/tests/db_integration.rs`. They use `#[sqlx::t
 | **9** | Production Hardening & Shadow Comparison | 🟡 (9.0–9.6 done) | Phase 3–8.6 |
 | **10** | Sharded Parallel Indexing | ✅ Complete | Phase 8.5 |
 | **A** | Write Endpoint Hardening | ✅ Complete | Phase 4 + 9.0 |
+| **B** | Token Discovery Parity | ✅ Complete | Phase 6.3 + 8 |
 
 ### What's Left
 
@@ -2525,6 +2527,56 @@ These are lower-priority validations not yet ported from Django:
 
 ---
 
+## Phase B — Token Discovery Parity — ✅ COMPLETE
+
+**Goal**: Close the token count gap between Django and Rust. Django discovers tokens on-demand when `/balances/` is called; Rust only read from `tokens_token` without ever creating new entries.
+
+### Root Cause
+
+| Service | Behavior |
+|---------|----------|
+| **Django** | `BalanceService.get_token_info()` calls `Token.objects.create_from_blockchain(addr)` when a token is NOT found in DB — makes RPC calls (`name()`, `symbol()`, `decimals()`) and inserts the row |
+| **Rust (before fix)** | `/balances/` handler calls `TokenRepo::find_by_addresses()` (read-only) — unknown tokens silently skipped |
+
+This caused the Rust token count to stay at the seeded count (1,011) while Django grew to 1,245+.
+
+### B-1: On-Demand Discovery in `/balances/` Endpoint
+
+**File**: `crates/api/src/routes/safes.rs`
+
+After `find_by_addresses`, if the returned count is less than the number of unique token addresses from ERC20 transfers:
+1. Compute the set difference (missing token addresses)
+2. For each missing address, call `EthCallClient::token_name()`, `token_symbol()`, `token_decimals()` via RPC
+3. If any metadata returned, call `TokenRepo::upsert()` to create the token
+4. Include the newly-created token in the response
+
+This exactly mirrors Django's `Token.objects.create_from_blockchain()` called from `BalanceService.get_token_info()`.
+
+### B-2: Background Discovery Worker Job
+
+**File**: `crates/worker/src/jobs/tokens.rs` — `DiscoverTokensFromTransfersJob`
+
+Apalis cron job running every 10 minutes:
+1. `LEFT JOIN` `history_erc20transfer` against `tokens_token` to find undiscovered addresses (LIMIT 200/run)
+2. Fetch metadata via RPC for each
+3. Insert via `TokenRepo::upsert()`
+4. For contracts returning no metadata (not real ERC20s), insert a placeholder row to avoid retrying
+
+This ensures tokens are discovered proactively without waiting for a `/balances/` API call.
+
+**Registered in**: `crates/worker/src/worker.rs` under the `tokens` queue group.
+
+### Phase B Exit Criteria — ✅ All Met
+
+| Gate | Criterion | Status |
+|------|-----------|--------|
+| On-demand | `/balances/` creates missing tokens via RPC | ✅ |
+| Background | Worker discovers tokens from ERC20 transfers | ✅ |
+| No regression | All 566+ existing tests still pass | ✅ |
+| Compiles clean | `cargo check --workspace` — no new warnings | ✅ |
+
+---
+
 ## Appendix A — Test Infrastructure
 
 ### A.1 Test Database Setup
@@ -2607,4 +2659,4 @@ api ─────────────────────────�
 
 ---
 
-*Plan authored: 2026-03-03. Last updated: 2026-03-09 — reflects Phase 0–10 + Phase A completion. All core functionality, sharded parallel indexing, and write endpoint hardening are production-ready. Remaining: Phase 9.7–9.9 (ETag caching, shadow mode, benchmarks).*
+*Plan authored: 2026-03-03. Last updated: 2026-03-10 — reflects Phase 0–10 + Phase A + Phase B completion. All core functionality, sharded parallel indexing, write endpoint hardening, and token discovery parity are production-ready. Remaining: Phase 9.7–9.9 (ETag caching, shadow mode, benchmarks).*

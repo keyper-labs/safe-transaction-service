@@ -368,6 +368,8 @@ async fn test_indexing_status_returns_correct_fields() {
         "currentBlockNumber field required"
     );
     assert!(body["synced"].is_boolean(), "synced must be boolean");
+    assert!(body["erc20Synced"].is_boolean(), "erc20Synced must be boolean");
+    assert!(body["masterCopiesSynced"].is_boolean(), "masterCopiesSynced must be boolean");
 }
 
 #[tokio::test]

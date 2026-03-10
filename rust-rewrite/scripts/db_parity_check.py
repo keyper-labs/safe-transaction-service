@@ -31,8 +31,8 @@ import psycopg2.extras
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
 
-PYTHON_DSN = "postgres://postgres:vB7Lg7NzkLv5PFWky5EbxbthNa62Ntrw@34.34.159.97:5432/postgres_creator-testnet"
-RUST_DSN = "postgresql://postgres:postgres@localhost:5433/safe_tx_test"
+PYTHON_DSN = "postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@104.199.5.23:5432/postgres_sonic_migration"
+RUST_DSN = "postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@34.38.61.238:5432/sonic_rust"
 
 # ── ANSI colours ──────────────────────────────────────────────────────────────
 

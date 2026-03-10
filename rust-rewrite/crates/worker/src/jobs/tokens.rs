@@ -21,6 +21,9 @@ pub struct FixPoolTokensJob;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RetryGetMetadataJob;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiscoverTokensFromTransfersJob;
+
 // ── Token list types ─────────────────────────────────────────────────────────
 
 /// A single token entry from a Uniswap-standard token list JSON.
@@ -400,6 +403,131 @@ pub async fn retry_get_metadata(
     }
 }
 
+/// Discover tokens from ERC20 transfer events that don't have entries in `tokens_token`.
+///
+/// This mirrors Django's on-demand `Token.objects.create_from_blockchain()` behavior,
+/// but runs proactively as a background job so tokens are available even before
+/// any `/balances/` endpoint call.
+///
+/// Scans `history_erc20transfer.address` for token addresses not in `tokens_token`,
+/// fetches name/symbol/decimals via RPC, and inserts them.
+pub async fn discover_tokens_from_transfers(
+    _job: DiscoverTokensFromTransfersJob,
+    state: Data<WorkerState>,
+) -> Result<(), String> {
+    let lock = DistributedLock::new(
+        state.redis.clone(),
+        "discover_tokens_from_transfers",
+        Duration::from_secs(state.config.task_lock_timeout_secs),
+    );
+    let result = lock
+        .run_exclusive(|| async {
+            let Some(ref rpc) = state.rpc else {
+                tracing::warn!(
+                    "discover_tokens_from_transfers: no RPC client configured"
+                );
+                return Ok(());
+            };
+
+            // Find token addresses in ERC20 transfers that don't exist in tokens_token.
+            // Limit to 200 per run to avoid overwhelming the RPC.
+            let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
+                r#"
+                SELECT DISTINCT e.address
+                FROM history_erc20transfer e
+                LEFT JOIN tokens_token t ON t.address = e.address
+                WHERE t.address IS NULL
+                LIMIT 200
+                "#,
+            )
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| format!("failed to query undiscovered tokens: {e}"))?;
+
+            if rows.is_empty() {
+                tracing::debug!("discover_tokens_from_transfers: all tokens already discovered");
+                return Ok(());
+            }
+
+            tracing::info!(
+                count = rows.len(),
+                "discover_tokens_from_transfers: found undiscovered token addresses"
+            );
+
+            let eth_client = EthCallClient::new(Arc::clone(rpc));
+            let token_repo = TokenRepo { pool: &state.pool };
+            let mut created = 0u64;
+            let mut failed = 0u64;
+
+            for (address_bytes,) in &rows {
+                let addr_hex = format!("0x{}", hex_encode(address_bytes));
+
+                let name = eth_client.token_name(&addr_hex).await.unwrap_or_default();
+                let symbol = eth_client.token_symbol(&addr_hex).await.unwrap_or_default();
+                let decimals = eth_client.token_decimals(&addr_hex).await;
+
+                // Only create if we got at least some metadata
+                if name.is_empty() && symbol.is_empty() && decimals.is_none() {
+                    // Contract might not be an ERC20 — insert with empty metadata
+                    // so we don't keep retrying it every run
+                    match token_repo.upsert(address_bytes, "", "", None, None).await {
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                token = addr_hex,
+                                error = %e,
+                                "discover_tokens_from_transfers: failed to insert placeholder"
+                            );
+                            failed += 1;
+                        }
+                    }
+                    continue;
+                }
+
+                match token_repo
+                    .upsert(address_bytes, &name, &symbol, decimals, None)
+                    .await
+                {
+                    Ok(_) => {
+                        created += 1;
+                        tracing::debug!(
+                            token = addr_hex,
+                            name = %name,
+                            symbol = %symbol,
+                            "discover_tokens_from_transfers: created token"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            token = addr_hex,
+                            error = %e,
+                            "discover_tokens_from_transfers: failed to upsert token"
+                        );
+                        failed += 1;
+                    }
+                }
+            }
+
+            tracing::info!(
+                candidates = rows.len(),
+                created,
+                failed,
+                "discover_tokens_from_transfers: completed"
+            );
+            Ok(())
+        })
+        .await;
+    match result {
+        Some(inner) => inner,
+        None => {
+            tracing::debug!(
+                "discover_tokens_from_transfers: skipped (lock held by another instance)"
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Hex-encode a byte slice (used for logging / address formatting).
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -416,6 +544,7 @@ mod tests {
         let _ = UpdateTokenInfoFromListJob::default();
         let _ = FixPoolTokensJob::default();
         let _ = RetryGetMetadataJob::default();
+        let _ = DiscoverTokensFromTransfersJob::default();
     }
 
     // ── Serialization ───────────────────────────────────────────────────
@@ -427,6 +556,8 @@ mod tests {
         let json = serde_json::to_string(&FixPoolTokensJob).unwrap();
         assert_eq!(json, "null");
         let json = serde_json::to_string(&RetryGetMetadataJob).unwrap();
+        assert_eq!(json, "null");
+        let json = serde_json::to_string(&DiscoverTokensFromTransfersJob).unwrap();
         assert_eq!(json, "null");
     }
 

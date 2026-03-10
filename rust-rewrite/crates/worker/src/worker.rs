@@ -12,7 +12,8 @@ use crate::jobs::cleanup::{
     RemoveNotTrustedTxsJob,
 };
 use crate::jobs::tokens::{
-    fix_pool_tokens, retry_get_metadata, update_token_info_from_list, FixPoolTokensJob,
+    discover_tokens_from_transfers, fix_pool_tokens, retry_get_metadata,
+    update_token_info_from_list, DiscoverTokensFromTransfersJob, FixPoolTokensJob,
     RetryGetMetadataJob, UpdateTokenInfoFromListJob,
 };
 use crate::jobs::indexing::{
@@ -219,8 +220,17 @@ pub fn build_monitor(state: WorkerState) -> anyhow::Result<Monitor> {
 
         let worker = WorkerBuilder::new("retry-get-metadata")
             .data(state.clone())
-            .backend(CronStream::<RetryGetMetadataJob, _>::new(hourly_tokens))
+            .backend(CronStream::<RetryGetMetadataJob, _>::new(hourly_tokens.clone()))
             .build_fn(retry_get_metadata);
+        monitor = monitor.register(worker);
+
+        // Discover tokens from ERC20 transfers not yet in tokens_token.
+        // Runs every 10 minutes to catch up quickly, then becomes a no-op.
+        let every_10_min = Schedule::from_str("0 */10 * * * *")?;
+        let worker = WorkerBuilder::new("discover-tokens-from-transfers")
+            .data(state.clone())
+            .backend(CronStream::<DiscoverTokensFromTransfersJob, _>::new(every_10_min))
+            .build_fn(discover_tokens_from_transfers);
         monitor = monitor.register(worker);
     }
 

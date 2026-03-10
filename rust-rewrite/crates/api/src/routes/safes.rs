@@ -383,10 +383,59 @@ pub async fn safe_balances(
 
     // Load token metadata for known tokens
     let token_repo = TokenRepo { pool: &state.db };
-    let tokens = match token_repo.find_by_addresses(&token_addresses).await {
+    let mut tokens = match token_repo.find_by_addresses(&token_addresses).await {
         Ok(t) => t,
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
+
+    // On-demand token discovery: for any token addresses not yet in the DB,
+    // fetch metadata from the blockchain and insert them.
+    // This matches Django's Token.objects.create_from_blockchain() behavior.
+    if tokens.len() < token_addresses.len() {
+        if let Some(ref url) = state.config.ethereum_node_url {
+            let known: std::collections::HashSet<Vec<u8>> =
+                tokens.iter().map(|t| t.address.clone()).collect();
+            let missing: Vec<&Vec<u8>> = token_addresses
+                .iter()
+                .filter(|a| !known.contains(a.as_slice()))
+                .collect();
+
+            if !missing.is_empty() {
+                let rpc = std::sync::Arc::new(indexer::provider::RpcClient::new(url.clone()));
+                let eth_client = indexer::eth_call::EthCallClient::new(rpc);
+
+                for addr in missing {
+                    let addr_hex = to_checksum_hex(addr);
+                    let name = eth_client.token_name(&addr_hex).await.unwrap_or_default();
+                    let symbol = eth_client.token_symbol(&addr_hex).await.unwrap_or_default();
+                    let decimals = eth_client.token_decimals(&addr_hex).await;
+
+                    // Only create if we got at least some metadata (contract exists)
+                    if !name.is_empty() || !symbol.is_empty() || decimals.is_some() {
+                        match token_repo.upsert(addr, &name, &symbol, decimals, None).await {
+                            Ok(token) => {
+                                tracing::info!(
+                                    address = %addr_hex,
+                                    name = %name,
+                                    symbol = %symbol,
+                                    "discovered new token from blockchain"
+                                );
+                                tokens.push(token);
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    address = %addr_hex,
+                                    error = %e,
+                                    "failed to upsert discovered token"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let token_map: HashMap<Vec<u8>, _> = tokens.into_iter().map(|t| (t.address.clone(), t)).collect();
 
     // Build response: ETH balance first, then ERC20 balances

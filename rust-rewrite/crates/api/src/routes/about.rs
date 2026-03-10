@@ -51,7 +51,9 @@ pub async fn about(State(state): State<AppState>) -> Json<AboutResponse> {
 pub struct IndexingStatusResponse {
     pub current_block_number: Option<i64>,
     pub erc20_block_number: Option<i64>,
+    pub erc20_synced: bool,
     pub master_copies_block_number: Option<i64>,
+    pub master_copies_synced: bool,
     pub synced: bool,
 }
 
@@ -65,12 +67,14 @@ pub struct IndexingStatusResponse {
 )]
 pub async fn indexing_status(State(state): State<AppState>) -> impl IntoResponse {
     let repo = IndexingRepo { pool: &state.db };
-    match repo.get_status().await {
+    match repo.get_status(state.config.eth_reorg_blocks).await {
         Ok(status) => {
             let response = IndexingStatusResponse {
                 current_block_number: status.current_block_number,
                 erc20_block_number: status.erc20_block_number,
+                erc20_synced: status.erc20_synced,
                 master_copies_block_number: status.master_copies_block_number,
+                master_copies_synced: status.master_copies_synced,
                 synced: status.synced,
             };
             (StatusCode::OK, Json(response)).into_response()
