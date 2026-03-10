@@ -4,6 +4,7 @@ use anyhow::Context;
 use apalis::prelude::Data;
 use common::config::AppConfig;
 use common::db::create_pool;
+use common::lock::{init_lock_registry, lock_registry};
 use indexer::cache::{BlockTimestampCache, ProcessedLogCache, SafeAddressCache};
 use indexer::provider::RpcClient;
 use tracing::info;
@@ -127,6 +128,10 @@ async fn main() -> anyhow::Result<()> {
     let redis = redis::Client::open(config.redis_url.as_str())
         .context("failed to create Redis client")?;
 
+    // Initialize the global lock registry so DistributedLock can register
+    // held keys for graceful shutdown cleanup.
+    init_lock_registry(redis.clone());
+
     let state = WorkerState {
         pool,
         config: Arc::new(config),
@@ -163,6 +168,12 @@ async fn main() -> anyhow::Result<()> {
             // Cancel indexer tasks on shutdown.
             for h in indexer_handles {
                 h.abort();
+            }
+
+            // Release all held locks so other workers can proceed immediately
+            // instead of waiting for the heartbeat TTL to expire.
+            if let Some(reg) = lock_registry() {
+                reg.release_all().await;
             }
 
             tracing::info!("worker shut down");

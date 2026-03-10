@@ -1,6 +1,77 @@
+use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use redis::AsyncCommands;
+use tokio::sync::Mutex;
+
+/// Short TTL used for heartbeat-based lock renewal (seconds).
+/// If the heartbeat stops (process crash), the lock auto-expires after this.
+const HEARTBEAT_TTL_SECS: u64 = 30;
+
+/// How often the heartbeat renews the lock (seconds). Must be < HEARTBEAT_TTL_SECS.
+const HEARTBEAT_INTERVAL_SECS: u64 = 10;
+
+// ── Global lock registry for graceful shutdown ──────────────────────────────
+
+static LOCK_REGISTRY: OnceLock<LockRegistry> = OnceLock::new();
+
+/// Initialize the global lock registry. Call once at worker startup.
+pub fn init_lock_registry(client: redis::Client) {
+    let _ = LOCK_REGISTRY.set(LockRegistry {
+        client,
+        held_keys: std::sync::Arc::new(Mutex::new(HashSet::new())),
+    });
+}
+
+/// Get a reference to the global lock registry (if initialized).
+pub fn lock_registry() -> Option<&'static LockRegistry> {
+    LOCK_REGISTRY.get()
+}
+
+/// Tracks all currently-held lock keys so they can be released on shutdown.
+pub struct LockRegistry {
+    client: redis::Client,
+    held_keys: std::sync::Arc<Mutex<HashSet<String>>>,
+}
+
+impl LockRegistry {
+    async fn register(&self, key: String) {
+        self.held_keys.lock().await.insert(key);
+    }
+
+    async fn unregister(&self, key: &str) {
+        self.held_keys.lock().await.remove(key);
+    }
+
+    /// Release all currently-held locks. Call during graceful shutdown
+    /// to unblock other workers immediately instead of waiting for TTL expiry.
+    pub async fn release_all(&self) {
+        let keys: Vec<String> = {
+            let mut held = self.held_keys.lock().await;
+            held.drain().collect()
+        };
+        if keys.is_empty() {
+            return;
+        }
+
+        let conn = self.client.get_multiplexed_async_connection().await;
+        let mut conn = match conn {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(error = %e, "LockRegistry: failed to connect to Redis for shutdown cleanup");
+                return;
+            }
+        };
+
+        for key in &keys {
+            let _: Result<(), _> = conn.del(key).await;
+        }
+        tracing::info!(count = keys.len(), "LockRegistry: released all locks during shutdown");
+    }
+}
+
+// ── Distributed lock ────────────────────────────────────────────────────────
 
 /// A distributed lock backed by Redis `SET key value NX PX ttl`.
 ///
@@ -9,6 +80,12 @@ use redis::AsyncCommands;
 /// worker executes a given job at a time.
 ///
 /// Key format: `locks:tasks:{name}` (matches Python's `get_task_lock_name`).
+///
+/// ## Heartbeat pattern
+///
+/// `run_exclusive` uses a short TTL (30s) with a background heartbeat that
+/// renews the lock every 10s. If the process crashes, the heartbeat stops and
+/// the lock auto-expires in ≤30s — much faster than the original 900s TTL.
 pub struct DistributedLock {
     client: redis::Client,
     key: String,
@@ -22,6 +99,8 @@ impl DistributedLock {
     /// - `name`: logical lock name (e.g. `"index_safe_events"`). Will be prefixed
     ///   with `locks:tasks:` to match the Python convention.
     /// - `ttl`: maximum time the lock is held before Redis auto-expires it.
+    ///   Used by `try_acquire()` for manual lock management. `run_exclusive()`
+    ///   uses a short heartbeat TTL internally instead.
     pub fn new(client: redis::Client, name: impl Into<String>, ttl: Duration) -> Self {
         let name = name.into();
         Self {
@@ -41,11 +120,16 @@ impl DistributedLock {
         self.ttl.as_millis() as u64
     }
 
-    /// Attempts to acquire the lock.
+    /// Attempts to acquire the lock using the configured TTL.
     ///
     /// Returns `true` if the lock was acquired (key did not exist),
     /// `false` if it was already held by another instance.
     pub async fn try_acquire(&self) -> bool {
+        self.try_acquire_with_ttl_ms(self.ttl_ms()).await
+    }
+
+    /// Acquire the lock with a specific TTL (in milliseconds).
+    async fn try_acquire_with_ttl_ms(&self, ttl_ms: u64) -> bool {
         let conn = self.client.get_multiplexed_async_connection().await;
         let mut conn = match conn {
             Ok(c) => c,
@@ -61,7 +145,7 @@ impl DistributedLock {
             .arg("1")
             .arg("NX")
             .arg("PX")
-            .arg(self.ttl_ms())
+            .arg(ttl_ms)
             .query_async(&mut conn)
             .await
             .unwrap_or(None);
@@ -87,17 +171,74 @@ impl DistributedLock {
     /// Runs `f` only if the lock can be acquired. Returns `None` if the lock
     /// was already held by another worker.
     ///
-    /// The lock is released after `f` completes (or on error).
+    /// Uses a heartbeat pattern: acquires with a short TTL (30s) and spawns a
+    /// background task that renews the lock every 10s via `SET key value XX PX`.
+    /// If the process dies, the heartbeat stops and the lock auto-expires in ≤30s.
+    ///
+    /// The lock is released after `f` completes (or on error). On graceful
+    /// shutdown, the global [`LockRegistry`] releases all held locks immediately.
     pub async fn run_exclusive<F, Fut, T>(&self, f: F) -> Option<T>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = T>,
     {
-        if !self.try_acquire().await {
+        let heartbeat_ttl_ms = HEARTBEAT_TTL_SECS * 1000;
+
+        // Acquire with the short heartbeat TTL.
+        if !self.try_acquire_with_ttl_ms(heartbeat_ttl_ms).await {
             return None;
         }
+
+        // Register with the global lock registry for shutdown cleanup.
+        let registry = lock_registry();
+        if let Some(reg) = registry {
+            reg.register(self.key.clone()).await;
+        }
+
+        // Spawn heartbeat renewal task.
+        let hb_client = self.client.clone();
+        let hb_key = self.key.clone();
+        let heartbeat_handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+            interval.tick().await; // skip first immediate tick
+            loop {
+                interval.tick().await;
+                let conn = hb_client.get_multiplexed_async_connection().await;
+                let mut conn = match conn {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!(error = %e, key = %hb_key, "lock heartbeat: Redis connect failed");
+                        continue;
+                    }
+                };
+                // SET key "1" XX PX ttl — renew only if key still exists.
+                let result: Option<String> = redis::cmd("SET")
+                    .arg(&hb_key)
+                    .arg("1")
+                    .arg("XX")
+                    .arg("PX")
+                    .arg(heartbeat_ttl_ms)
+                    .query_async(&mut conn)
+                    .await
+                    .unwrap_or(None);
+                if result.is_none() {
+                    tracing::warn!(key = %hb_key, "lock heartbeat: key disappeared, stopping renewal");
+                    break;
+                }
+            }
+        });
+
         let result = f().await;
+
+        // Stop heartbeat + release lock.
+        heartbeat_handle.abort();
         self.release().await;
+
+        // Unregister from the lock registry.
+        if let Some(reg) = registry {
+            reg.unregister(&self.key).await;
+        }
+
         Some(result)
     }
 }
