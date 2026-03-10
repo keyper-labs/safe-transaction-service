@@ -39,3 +39,4 @@ tokio       = { workspace = true }
 serde_json  = { workspace = true }
 sqlx        = { workspace = true }
 hex         = { workspace = true }
+serde_urlencoded = "0.7"

@@ -1582,6 +1582,245 @@ async fn test_list_confirmations_seeded_hash_returns_one() {
     );
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Query filter parity tests
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_filter_by_nonce_returns_only_matching() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // nonce=0 — only the executed tx (0xffff...) has nonce=0 and trusted=true
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?nonce=0",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["count"].as_i64().unwrap(), 1);
+    let nonce = body["results"][0]["nonce"].as_u64().unwrap();
+    assert_eq!(nonce, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_filter_by_executed_true() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // executed=true, trusted=false (show all) — should include executed txs
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?executed=true&trusted=false",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    // All returned txs must be executed
+    for tx in results {
+        assert_eq!(tx["isExecuted"].as_bool().unwrap(), true, "expected executed tx");
+    }
+    // 0xffff (nonce=0, executed) and 0x2222 (nonce=2, executed+failed) = 2 executed txs
+    assert_eq!(body["count"].as_i64().unwrap(), 2);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_filter_by_has_confirmations_true() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // has_confirmations=true, trusted=false — should only return txs that have confirmations
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?has_confirmations=true&trusted=false",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    // Only 0xffff has a confirmation in the seed data
+    assert_eq!(body["count"].as_i64().unwrap(), 1);
+    let confirmations = results[0]["confirmations"].as_array().unwrap();
+    assert!(!confirmations.is_empty(), "tx should have confirmations");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_filter_by_ordering_created_desc() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // ordering=-created, trusted=false (show all)
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?ordering=-created&trusted=false",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(results.len() >= 2, "expected at least 2 results");
+
+    // Verify descending created order
+    for i in 0..results.len() - 1 {
+        let d1 = results[i]["submissionDate"].as_str().unwrap();
+        let d2 = results[i + 1]["submissionDate"].as_str().unwrap();
+        assert!(d1 >= d2, "expected descending created order: {} >= {}", d1, d2);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_filter_by_failed_true() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // failed=true, trusted=false
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?failed=true&trusted=false",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    // Only the 0x2222 tx is failed
+    assert_eq!(body["count"].as_i64().unwrap(), 1);
+    assert_eq!(results[0]["isSuccessful"].as_bool().unwrap(), false);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_filter_by_submission_date_future_returns_empty() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // submission_date__gte with a far future date — should return 0 results
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?submission_date__gte=2099-01-01T00:00:00Z&trusted=false",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["count"].as_i64().unwrap(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_filter_invalid_ordering_returns_400() {
+    let pool = helpers::test_pool().await;
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?ordering=invalid_field",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, _body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 422, "invalid ordering should return 422");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_filter_by_execution_date_range() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // The executed tx (0xffff) was in block 1000 with timestamp 2024-01-01T00:00:00Z
+    // The failed tx (0x2222) was in block 1002 with timestamp 2024-01-03T00:00:00Z
+    // Filter execution_date__gte=2024-01-02 should only return the failed tx
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?execution_date__gte=2024-01-02T00:00:00Z&trusted=false",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["count"].as_i64().unwrap(), 1);
+    let nonce = body["results"][0]["nonce"].as_u64().unwrap();
+    assert_eq!(nonce, 2, "only the nonce=2 (failed) tx has execution_date >= 2024-01-02");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_filter_by_nonce_range() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // nonce__gte=1, nonce__lte=2 with trusted=false should return nonces 1 and 2
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?nonce__gte=1&nonce__lte=2&trusted=false",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["count"].as_i64().unwrap(), 2);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_filter_by_to_address() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // The executed tx (0xffff, nonce=0) has to=0xcccc...
+    let req = axum::http::Request::get(&format!(
+        "/api/v1/safes/{}/multisig-transactions/?to=0xcccc000000000000000000000000000000000000&trusted=false",
+        SAFE_ADDR
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["count"].as_i64().unwrap(), 1);
+    let nonce = body["results"][0]["nonce"].as_u64().unwrap();
+    assert_eq!(nonce, 0);
+}
+
 // ---------------------------------------------------------------------------
 // Utility
 // ---------------------------------------------------------------------------

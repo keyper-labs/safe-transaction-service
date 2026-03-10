@@ -14,6 +14,8 @@ pub enum AppError {
     InvalidAddress(String),
     #[error("Invalid signature: {0}")]
     InvalidSignature(String),
+    #[error("Bad request: {0}")]
+    BadRequest(String),
     #[error("Internal error: {0}")]
     Internal(String),
 }

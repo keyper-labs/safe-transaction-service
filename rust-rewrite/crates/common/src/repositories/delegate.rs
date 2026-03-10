@@ -7,11 +7,14 @@ pub struct DelegateRepo<'a> {
 }
 
 impl<'a> DelegateRepo<'a> {
-    /// Returns delegates filtered by optional Safe address and/or delegate address.
+    /// Returns delegates filtered by optional Safe address, delegate address,
+    /// delegator address, and/or label.
     pub async fn list(
         &self,
         safe: Option<&[u8]>,
         delegate: Option<&[u8]>,
+        delegator: Option<&[u8]>,
+        label: Option<&str>,
     ) -> Result<Vec<SafeContractDelegate>, AppError> {
         let rows = sqlx::query_as::<_, SafeContractDelegate>(
             r#"
@@ -19,11 +22,15 @@ impl<'a> DelegateRepo<'a> {
             FROM history_safecontractdelegate
             WHERE ($1::bytea IS NULL OR safe_contract_id = $1)
               AND ($2::bytea IS NULL OR delegate = $2)
+              AND ($3::bytea IS NULL OR delegator = $3)
+              AND ($4::text IS NULL OR label = $4)
             ORDER BY id
             "#,
         )
         .bind(safe)
         .bind(delegate)
+        .bind(delegator)
+        .bind(label)
         .fetch_all(self.pool)
         .await?;
 

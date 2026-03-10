@@ -18,7 +18,7 @@ use crate::{
 };
 use common::repositories::{
     multisig_confirmation::MultisigConfirmationRepo,
-    multisig_transaction::MultisigTransactionRepo,
+    multisig_transaction::{MultisigTransactionRepo, MultisigTxQueryFilter, validate_ordering},
     safe_last_status::SafeLastStatusRepo,
 };
 
@@ -75,13 +75,53 @@ pub struct MultisigTxResponse {
 
 // ── Query params ─────────────────────────────────────────────────────────────
 
+/// Query parameter struct matching Django's `MultisigTransactionFilter`.
+///
+/// Double-underscore field names (e.g. `execution_date__gte`) match Django's
+/// lookup syntax and are required for API parity. The `#[allow]` suppresses
+/// the snake_case lint for these intentional names.
 #[derive(Deserialize, Default)]
+#[allow(non_snake_case)]
 pub struct MultisigTxFilters {
     pub trusted: Option<bool>,
     pub executed: Option<bool>,
+    pub has_confirmations: Option<bool>,
+    pub execution_date__gte: Option<String>,
+    pub execution_date__lte: Option<String>,
+    pub submission_date__gte: Option<String>,
+    pub submission_date__lte: Option<String>,
+    pub modified__gte: Option<String>,
+    pub modified__lte: Option<String>,
+    pub transaction_hash: Option<String>,
+    pub safe_tx_hash: Option<String>,
+    pub nonce: Option<i64>,
+    pub nonce__gte: Option<i64>,
+    pub nonce__lte: Option<i64>,
+    pub to: Option<String>,
+    pub value: Option<String>,
+    pub value__gt: Option<String>,
+    pub value__lt: Option<String>,
+    pub failed: Option<bool>,
     pub ordering: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+}
+
+/// Parse a datetime string accepting both RFC 3339 (with timezone) and ISO 8601 naive format.
+fn parse_datetime(s: &str) -> Option<DateTime<Utc>> {
+    // Try RFC 3339 first (e.g. "2024-01-01T00:00:00Z" or "2024-01-01T00:00:00+00:00")
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    // Try naive ISO format (e.g. "2024-01-01T00:00:00")
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
+        return Some(ndt.and_utc());
+    }
+    // Try with fractional seconds (e.g. "2024-01-01T00:00:00.123456")
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(ndt.and_utc());
+    }
+    None
 }
 
 // ── Timestamp formatting ─────────────────────────────────────────────────────
@@ -314,14 +354,32 @@ pub fn build_multisig_response(
     tag = "multisig-transactions",
     params(
         ("address" = String, Path, description = "Safe address"),
-        ("trusted" = Option<bool>, Query, description = "Filter by trusted status"),
+        ("trusted" = Option<bool>, Query, description = "Filter by trusted status (default: true)"),
         ("executed" = Option<bool>, Query, description = "Filter by execution status"),
-        ("ordering" = Option<String>, Query, description = "Ordering field"),
-        ("limit" = Option<i64>, Query, description = "Pagination limit"),
+        ("has_confirmations" = Option<bool>, Query, description = "Filter by whether confirmations exist"),
+        ("execution_date__gte" = Option<String>, Query, description = "Execution date >= (ISO 8601)"),
+        ("execution_date__lte" = Option<String>, Query, description = "Execution date <= (ISO 8601)"),
+        ("submission_date__gte" = Option<String>, Query, description = "Submission date >= (ISO 8601)"),
+        ("submission_date__lte" = Option<String>, Query, description = "Submission date <= (ISO 8601)"),
+        ("modified__gte" = Option<String>, Query, description = "Modified date >= (ISO 8601)"),
+        ("modified__lte" = Option<String>, Query, description = "Modified date <= (ISO 8601)"),
+        ("transaction_hash" = Option<String>, Query, description = "Filter by Ethereum transaction hash"),
+        ("safe_tx_hash" = Option<String>, Query, description = "Filter by Safe transaction hash"),
+        ("nonce" = Option<i64>, Query, description = "Filter by exact nonce"),
+        ("nonce__gte" = Option<i64>, Query, description = "Filter by nonce >="),
+        ("nonce__lte" = Option<i64>, Query, description = "Filter by nonce <="),
+        ("to" = Option<String>, Query, description = "Filter by destination address"),
+        ("value" = Option<String>, Query, description = "Filter by exact value"),
+        ("value__gt" = Option<String>, Query, description = "Filter by value >"),
+        ("value__lt" = Option<String>, Query, description = "Filter by value <"),
+        ("failed" = Option<bool>, Query, description = "Filter by failed status"),
+        ("ordering" = Option<String>, Query, description = "Ordering field (nonce, -nonce, created, -created, modified, -modified)"),
+        ("limit" = Option<i64>, Query, description = "Pagination limit (max 200)"),
         ("offset" = Option<i64>, Query, description = "Pagination offset"),
     ),
     responses(
         (status = 200, description = "Paginated multisig transaction list", body = Object),
+        (status = 400, description = "Invalid ordering field"),
         (status = 422, description = "Invalid address"),
     )
 )]
@@ -345,6 +403,18 @@ pub async fn list_multisig_txs(
     let limit = filters.limit.unwrap_or(100).min(200).max(1);
     let offset = filters.offset.unwrap_or(0).max(0);
 
+    // Validate ordering early so we can return 400 before hitting the DB.
+    if let Some(ref ordering) = filters.ordering {
+        if let Err(msg) = validate_ordering(ordering) {
+            return code_error(
+                1,
+                &msg,
+                vec![serde_json::Value::String(ordering.clone())],
+            )
+            .into_response();
+        }
+    }
+
     // Python behavior: ?trusted=true filters to trusted-only, ?trusted=false means no filter (show all).
     // Default (no param) = trusted-only. So only pass Some(true) to the repo when trusted=true.
     let trusted_filter = match filters.trusted {
@@ -352,9 +422,50 @@ pub async fn list_multisig_txs(
         Some(false) => None,             // show all
     };
 
+    // Parse address-typed filters
+    let to_bytes = filters.to.as_deref().and_then(|s| parse_address(s).ok().map(|b| b.to_vec()));
+    let tx_hash_bytes = filters.transaction_hash.as_deref().and_then(parse_hash);
+    let safe_tx_hash_bytes = filters.safe_tx_hash.as_deref().and_then(parse_hash);
+
+    // Parse datetime filters
+    let execution_date_gte = filters.execution_date__gte.as_deref().and_then(parse_datetime);
+    let execution_date_lte = filters.execution_date__lte.as_deref().and_then(parse_datetime);
+    let submission_date_gte = filters.submission_date__gte.as_deref().and_then(parse_datetime);
+    let submission_date_lte = filters.submission_date__lte.as_deref().and_then(parse_datetime);
+    let modified_gte = filters.modified__gte.as_deref().and_then(parse_datetime);
+    let modified_lte = filters.modified__lte.as_deref().and_then(parse_datetime);
+
+    // Parse BigDecimal value filters
+    let value_filter = filters.value.as_deref().and_then(|s| BigDecimal::from_str(s).ok());
+    let value_gt = filters.value__gt.as_deref().and_then(|s| BigDecimal::from_str(s).ok());
+    let value_lt = filters.value__lt.as_deref().and_then(|s| BigDecimal::from_str(s).ok());
+
+    let query_filter = MultisigTxQueryFilter {
+        trusted: trusted_filter,
+        executed: filters.executed,
+        has_confirmations: filters.has_confirmations,
+        execution_date_gte,
+        execution_date_lte,
+        submission_date_gte,
+        submission_date_lte,
+        modified_gte,
+        modified_lte,
+        transaction_hash: tx_hash_bytes,
+        safe_tx_hash: safe_tx_hash_bytes,
+        nonce: filters.nonce,
+        nonce_gte: filters.nonce__gte,
+        nonce_lte: filters.nonce__lte,
+        to: to_bytes,
+        value: value_filter,
+        value_gt,
+        value_lt,
+        failed: filters.failed,
+        ordering: filters.ordering,
+    };
+
     let tx_repo = MultisigTransactionRepo { pool: &state.db };
     let (count, txs) = match tx_repo
-        .list_for_safe(&addr_bytes, trusted_filter, filters.executed, limit, offset)
+        .list_for_safe_filtered(&addr_bytes, &query_filter, limit, offset)
         .await
     {
         Ok(r) => r,
@@ -605,7 +716,7 @@ pub async fn propose_multisig_tx(
             if !is_owner {
                 // Check if sender is a delegate for this safe
                 let delegate_repo = common::repositories::delegate::DelegateRepo { pool: &state.db };
-                let is_delegate = match delegate_repo.list(Some(&addr_bytes), Some(&sender_bytes)).await {
+                let is_delegate = match delegate_repo.list(Some(&addr_bytes), Some(&sender_bytes), None, None).await {
                     Ok(delegates) => !delegates.is_empty(),
                     Err(_) => false,
                 };
@@ -1146,5 +1257,110 @@ mod tests {
         let banned_list = vec![banned];
         assert!(banned_list.iter().any(|b| b[..] == sender[..]));
         assert!(!banned_list.iter().any(|b| b[..] == other[..]));
+    }
+
+    // ── Ordering whitelist tests ──
+
+    #[test]
+    fn test_ordering_whitelist_valid() {
+        use common::repositories::multisig_transaction::validate_ordering;
+        // All valid orderings should succeed
+        assert!(validate_ordering("nonce").is_ok());
+        assert!(validate_ordering("-nonce").is_ok());
+        assert!(validate_ordering("created").is_ok());
+        assert!(validate_ordering("-created").is_ok());
+        assert!(validate_ordering("modified").is_ok());
+        assert!(validate_ordering("-modified").is_ok());
+
+        // Check correct SQL is produced
+        assert_eq!(validate_ordering("nonce").unwrap(), "mt.nonce ASC");
+        assert_eq!(validate_ordering("-nonce").unwrap(), "mt.nonce DESC");
+        assert_eq!(validate_ordering("created").unwrap(), "mt.created ASC");
+        assert_eq!(validate_ordering("-created").unwrap(), "mt.created DESC");
+        assert_eq!(validate_ordering("modified").unwrap(), "mt.modified ASC");
+        assert_eq!(validate_ordering("-modified").unwrap(), "mt.modified DESC");
+    }
+
+    #[test]
+    fn test_ordering_whitelist_invalid() {
+        use common::repositories::multisig_transaction::validate_ordering;
+        // Invalid ordering values must be rejected
+        assert!(validate_ordering("value").is_err());
+        assert!(validate_ordering("-value").is_err());
+        assert!(validate_ordering("safe").is_err());
+        assert!(validate_ordering("random_field").is_err());
+        assert!(validate_ordering("").is_err());
+        assert!(validate_ordering("nonce; DROP TABLE").is_err());
+    }
+
+    #[test]
+    fn test_default_ordering_is_nonce_desc() {
+        use common::repositories::multisig_transaction::build_order_clause;
+        // When no ordering is specified, default is nonce DESC, created DESC
+        let clause = build_order_clause(None).unwrap();
+        assert_eq!(clause, "mt.nonce DESC, mt.created DESC");
+    }
+
+    #[test]
+    fn test_multisig_tx_filters_deserialize() {
+        // Verify all filter params deserialize correctly from a query string
+        let qs = "trusted=true&executed=false&has_confirmations=true\
+                   &execution_date__gte=2024-01-01T00:00:00Z\
+                   &execution_date__lte=2024-12-31T23:59:59Z\
+                   &submission_date__gte=2024-01-01T00:00:00Z\
+                   &submission_date__lte=2024-12-31T23:59:59Z\
+                   &modified__gte=2024-06-01T00:00:00Z\
+                   &modified__lte=2024-12-31T23:59:59Z\
+                   &transaction_hash=0xbbbb000000000000000000000000000000000000000000000000000000000000\
+                   &safe_tx_hash=0xffff000000000000000000000000000000000000000000000000000000000000\
+                   &nonce=5\
+                   &nonce__gte=0\
+                   &nonce__lte=10\
+                   &to=0xaaaa000000000000000000000000000000000000\
+                   &value=1000000000000000000\
+                   &value__gt=0\
+                   &value__lt=2000000000000000000\
+                   &failed=false\
+                   &ordering=-nonce\
+                   &limit=50\
+                   &offset=10";
+        let filters: MultisigTxFilters = serde_urlencoded::from_str(qs).unwrap();
+        assert_eq!(filters.trusted, Some(true));
+        assert_eq!(filters.executed, Some(false));
+        assert_eq!(filters.has_confirmations, Some(true));
+        assert_eq!(filters.execution_date__gte.as_deref(), Some("2024-01-01T00:00:00Z"));
+        assert_eq!(filters.execution_date__lte.as_deref(), Some("2024-12-31T23:59:59Z"));
+        assert_eq!(filters.submission_date__gte.as_deref(), Some("2024-01-01T00:00:00Z"));
+        assert_eq!(filters.submission_date__lte.as_deref(), Some("2024-12-31T23:59:59Z"));
+        assert_eq!(filters.modified__gte.as_deref(), Some("2024-06-01T00:00:00Z"));
+        assert_eq!(filters.modified__lte.as_deref(), Some("2024-12-31T23:59:59Z"));
+        assert!(filters.transaction_hash.is_some());
+        assert!(filters.safe_tx_hash.is_some());
+        assert_eq!(filters.nonce, Some(5));
+        assert_eq!(filters.nonce__gte, Some(0));
+        assert_eq!(filters.nonce__lte, Some(10));
+        assert!(filters.to.is_some());
+        assert_eq!(filters.value.as_deref(), Some("1000000000000000000"));
+        assert_eq!(filters.value__gt.as_deref(), Some("0"));
+        assert_eq!(filters.value__lt.as_deref(), Some("2000000000000000000"));
+        assert_eq!(filters.failed, Some(false));
+        assert_eq!(filters.ordering.as_deref(), Some("-nonce"));
+        assert_eq!(filters.limit, Some(50));
+        assert_eq!(filters.offset, Some(10));
+    }
+
+    #[test]
+    fn test_parse_datetime_formats() {
+        // RFC 3339 with Z
+        assert!(parse_datetime("2024-01-01T00:00:00Z").is_some());
+        // RFC 3339 with offset
+        assert!(parse_datetime("2024-01-01T00:00:00+00:00").is_some());
+        // Naive ISO
+        assert!(parse_datetime("2024-01-01T00:00:00").is_some());
+        // With fractional seconds
+        assert!(parse_datetime("2024-01-01T00:00:00.123456").is_some());
+        // Invalid
+        assert!(parse_datetime("not-a-date").is_none());
+        assert!(parse_datetime("2024-13-01T00:00:00Z").is_none());
     }
 }

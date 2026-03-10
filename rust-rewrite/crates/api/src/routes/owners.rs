@@ -109,6 +109,8 @@ pub async fn safes_by_module(
 pub struct DelegateFilters {
     pub safe: Option<String>,
     pub delegate: Option<String>,
+    pub delegator: Option<String>,
+    pub label: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -130,6 +132,8 @@ pub struct DelegateResponse {
     params(
         ("safe" = Option<String>, Query, description = "Filter by Safe address"),
         ("delegate" = Option<String>, Query, description = "Filter by delegate address"),
+        ("delegator" = Option<String>, Query, description = "Filter by delegator address"),
+        ("label" = Option<String>, Query, description = "Filter by label"),
         ("limit" = Option<i64>, Query, description = "Pagination limit"),
         ("offset" = Option<i64>, Query, description = "Pagination offset"),
     ),
@@ -151,13 +155,37 @@ pub async fn list_delegates(
         .as_deref()
         .and_then(|s| parse_address(s).ok())
         .map(|b| b.to_vec());
+    let delegator_bytes = filters
+        .delegator
+        .as_deref()
+        .and_then(|s| parse_address(s).ok())
+        .map(|b| b.to_vec());
+    let label = filters.label.as_deref();
+
+    // At least one filter must be provided (matches Django DelegateListFilter behavior)
+    if safe_bytes.is_none()
+        && delegate_bytes.is_none()
+        && delegator_bytes.is_none()
+        && label.is_none()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"detail": "At least one query param must be provided"})),
+        )
+            .into_response();
+    }
 
     let limit = filters.limit.unwrap_or(100).min(200).max(1);
     let offset = filters.offset.unwrap_or(0).max(0);
 
     let repo = DelegateRepo { pool: &state.db };
     let delegates = match repo
-        .list(safe_bytes.as_deref(), delegate_bytes.as_deref())
+        .list(
+            safe_bytes.as_deref(),
+            delegate_bytes.as_deref(),
+            delegator_bytes.as_deref(),
+            label,
+        )
         .await
     {
         Ok(v) => v,
@@ -489,5 +517,86 @@ mod tests {
         assert!(owners.iter().any(|o| o[..] == owner[..]));
         let non_owner: Vec<u8> = vec![0xCC; 20];
         assert!(!owners.iter().any(|o| o[..] == non_owner[..]));
+    }
+
+    #[test]
+    fn test_delegate_filters_deserialize() {
+        // All four filter params + pagination via JSON (Deserialize is format-agnostic)
+        let json = r#"{
+            "safe": "0xAA",
+            "delegate": "0xBB",
+            "delegator": "0xCC",
+            "label": "test",
+            "limit": 10,
+            "offset": 5
+        }"#;
+        let filters: DelegateFilters = serde_json::from_str(json).unwrap();
+        assert_eq!(filters.safe.as_deref(), Some("0xAA"));
+        assert_eq!(filters.delegate.as_deref(), Some("0xBB"));
+        assert_eq!(filters.delegator.as_deref(), Some("0xCC"));
+        assert_eq!(filters.label.as_deref(), Some("test"));
+        assert_eq!(filters.limit, Some(10));
+        assert_eq!(filters.offset, Some(5));
+
+        // Empty object — all None
+        let empty: DelegateFilters = serde_json::from_str("{}").unwrap();
+        assert!(empty.safe.is_none());
+        assert!(empty.delegate.is_none());
+        assert!(empty.delegator.is_none());
+        assert!(empty.label.is_none());
+        assert!(empty.limit.is_none());
+        assert!(empty.offset.is_none());
+    }
+
+    #[test]
+    fn test_delegate_filters_at_least_one_required() {
+        // Simulate the validation logic: if all four filter fields are None,
+        // the handler should reject the request.
+        let filters = DelegateFilters {
+            safe: None,
+            delegate: None,
+            delegator: None,
+            label: None,
+            limit: Some(10),
+            offset: Some(0),
+        };
+        let safe_bytes: Option<Vec<u8>> = filters
+            .safe
+            .as_deref()
+            .and_then(|s| parse_address(s).ok())
+            .map(|b| b.to_vec());
+        let delegate_bytes: Option<Vec<u8>> = filters
+            .delegate
+            .as_deref()
+            .and_then(|s| parse_address(s).ok())
+            .map(|b| b.to_vec());
+        let delegator_bytes: Option<Vec<u8>> = filters
+            .delegator
+            .as_deref()
+            .and_then(|s| parse_address(s).ok())
+            .map(|b| b.to_vec());
+        let label = filters.label.as_deref();
+
+        let should_reject = safe_bytes.is_none()
+            && delegate_bytes.is_none()
+            && delegator_bytes.is_none()
+            && label.is_none();
+        assert!(should_reject, "should reject when no filter params provided");
+
+        // With at least one filter, should NOT reject
+        let filters_with_label = DelegateFilters {
+            safe: None,
+            delegate: None,
+            delegator: None,
+            label: Some("test".to_string()),
+            limit: None,
+            offset: None,
+        };
+        let label2 = filters_with_label.label.as_deref();
+        let should_accept = !(Option::<Vec<u8>>::None.is_none()
+            && Option::<Vec<u8>>::None.is_none()
+            && Option::<Vec<u8>>::None.is_none()
+            && label2.is_none());
+        assert!(should_accept, "should accept when label is provided");
     }
 }

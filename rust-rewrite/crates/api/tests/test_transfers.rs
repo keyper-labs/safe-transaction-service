@@ -1074,3 +1074,530 @@ async fn test_all_transactions_safe2_has_entries() {
         "Safe 2 should have 1 relevant transaction (creation)"
     );
 }
+
+// ===========================================================================
+// Transfer filter integration tests
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// erc20=true filters to ERC20 transfers only
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_filter_erc20_only() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/transfers/?erc20=true"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 1, "erc20=true should return only 1 ERC20 transfer");
+
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0]["type"].as_str().unwrap(),
+        "ERC20_TRANSFER",
+        "all results must be ERC20_TRANSFER"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// erc721=true filters to ERC721 transfers only
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_filter_erc721_only() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/transfers/?erc721=true"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 1, "erc721=true should return only 1 ERC721 transfer");
+
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0]["type"].as_str().unwrap(),
+        "ERC721_TRANSFER",
+        "all results must be ERC721_TRANSFER"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ether=true filters to ETHER transfers only (none seeded for Safe 1)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_filter_ether_only_returns_empty() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/transfers/?ether=true"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 0, "ether=true should return 0 (no ether transfers seeded)");
+}
+
+// ---------------------------------------------------------------------------
+// block_number=1000 filters to transfers in block 1000
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_filter_block_number() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/transfers/?block_number=1000"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 2, "block_number=1000 should match both ERC20 and ERC721 transfers");
+
+    let results = body["results"].as_array().unwrap();
+    for r in results {
+        assert_eq!(r["blockNumber"].as_i64().unwrap(), 1000);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// block_number__gt=1000 filters to blocks > 1000 (none seeded)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_filter_block_number_gt() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/transfers/?block_number__gt=1000"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 0, "block_number__gt=1000 should match 0 (all transfers are at block 1000)");
+}
+
+// ---------------------------------------------------------------------------
+// token_address filter for ERC20
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_filter_token_address() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/transfers/?token_address=0x5555000000000000000000000000000000000000"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 1, "token_address filter should match only the ERC20 transfer");
+
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results[0]["type"].as_str().unwrap(), "ERC20_TRANSFER");
+}
+
+// ---------------------------------------------------------------------------
+// Combined erc20=true and erc721=true shows both
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_filter_erc20_and_erc721() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/transfers/?erc20=true&erc721=true"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 2, "erc20=true&erc721=true should return both transfer types");
+}
+
+// ---------------------------------------------------------------------------
+// erc20=false excludes ERC20, shows only ERC721
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_filter_erc20_false() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/transfers/?erc20=false"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 1, "erc20=false should exclude ERC20, showing only ERC721");
+
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results[0]["type"].as_str().unwrap(), "ERC721_TRANSFER");
+}
+
+// ---------------------------------------------------------------------------
+// No filters returns unfiltered results (backwards compat)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_transfers_no_filters_returns_all() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/transfers/?limit=50&offset=0"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 2, "no filters with only limit/offset should return all transfers");
+}
+
+// ---------------------------------------------------------------------------
+// Incoming transfers with erc20=true filter
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_incoming_transfers_filter_erc20_only() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/incoming-transfers/?erc20=true"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    for transfer in results {
+        assert_eq!(
+            transfer["type"].as_str().unwrap(),
+            "ERC20_TRANSFER",
+            "all incoming transfers with erc20=true must be ERC20_TRANSFER"
+        );
+    }
+}
+
+// ===========================================================================
+// Module transaction filter integration tests
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// module filter
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_filter_by_module_address() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/module-transactions/?module=0x3333000000000000000000000000000000000000"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 1, "filtering by module=0x3333... should return 1 module tx");
+}
+
+// ---------------------------------------------------------------------------
+// module filter with non-matching address returns 0
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_filter_by_nonexistent_module() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/module-transactions/?module=0x9999000000000000000000000000000000000000"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 0, "filtering by non-existent module should return 0");
+}
+
+// ---------------------------------------------------------------------------
+// failed filter: failed=true (seeded module tx has failed=false)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_filter_failed_true_returns_empty() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/module-transactions/?failed=true"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 0, "failed=true should return 0 (seeded tx has failed=false)");
+}
+
+// ---------------------------------------------------------------------------
+// failed filter: failed=false
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_filter_failed_false_returns_one() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/module-transactions/?failed=false"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 1, "failed=false should return 1 (the seeded successful module tx)");
+}
+
+// ---------------------------------------------------------------------------
+// operation filter
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_filter_operation_call() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/module-transactions/?operation=0"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 1, "operation=0 (CALL) should return 1");
+}
+
+// ---------------------------------------------------------------------------
+// operation filter: delegate_call (not seeded)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_filter_operation_delegatecall_empty() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/module-transactions/?operation=1"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 0, "operation=1 (DELEGATE_CALL) should return 0");
+}
+
+// ---------------------------------------------------------------------------
+// ordering filter: created (ascending)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_ordering_created_ascending() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/module-transactions/?ordering=created"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 1, "ordering=created should still return 1 module tx");
+}
+
+// ---------------------------------------------------------------------------
+// No filters on module txs returns same as before (backwards compat)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_module_txs_no_filters_returns_all() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!(
+            "/api/v1/safes/{SAFE_ADDR}/module-transactions/?limit=50&offset=0"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let count = body["count"].as_i64().unwrap();
+    assert_eq!(count, 1, "no filters should return the same 1 module tx");
+}

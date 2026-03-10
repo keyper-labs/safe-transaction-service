@@ -209,7 +209,7 @@ async fn test_list_delegates_returns_paginated_response() {
 
     let (status, body) = helpers::response_json(
         app,
-        Request::get("/api/v1/delegates/")
+        Request::get(&format!("/api/v1/delegates/?safe={}", SAFE_ADDR))
             .body(Body::empty())
             .unwrap(),
     )
@@ -544,7 +544,7 @@ async fn test_delegate_response_has_camel_case_fields() {
 
     let (status, body) = helpers::response_json(
         app,
-        Request::get("/api/v1/delegates/")
+        Request::get(&format!("/api/v1/delegates/?safe={}", SAFE_ADDR))
             .body(Body::empty())
             .unwrap(),
     )
@@ -870,6 +870,143 @@ async fn test_delegate_expiry_date_null_for_seeded() {
     assert!(
         results[0]["expiryDate"].is_null(),
         "seeded delegate should have null expiryDate"
+    );
+}
+
+// ── Delegate filter parity tests ─────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_delegates_no_params_returns_400() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/delegates/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 400, "no filters should return 400");
+    assert_eq!(
+        body["detail"].as_str().unwrap_or(""),
+        "At least one query param must be provided"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_delegates_filter_by_delegator_address() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // The seeded delegate has delegator = 0xCCcC...
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/delegates/?delegator={}", OWNER_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(
+        !results.is_empty(),
+        "should find delegates for delegator 0xCCcC..."
+    );
+
+    // All returned records must have the matching delegator
+    for d in results {
+        let delegator = d["delegator"].as_str().unwrap().to_lowercase();
+        assert!(
+            delegator.contains("cccc"),
+            "delegator should contain cccc, got: {delegator}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_delegates_filter_by_label() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // The seeded delegate has label = "QA Test Delegate"
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/delegates/?label=QA%20Test%20Delegate")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(
+        !results.is_empty(),
+        "should find delegates with label 'QA Test Delegate'"
+    );
+
+    for d in results {
+        let label = d["label"].as_str().unwrap();
+        assert_eq!(label, "QA Test Delegate");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_delegates_filter_by_label_no_match() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/delegates/?label=NonExistentLabel")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(
+        results.is_empty(),
+        "should return empty for non-matching label"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_delegates_filter_by_unknown_delegator_returns_empty() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/delegates/?delegator={}", UNKNOWN_ADDR))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let results = body["results"].as_array().unwrap();
+    assert!(
+        results.is_empty(),
+        "unknown delegator should return empty results"
     );
 }
 

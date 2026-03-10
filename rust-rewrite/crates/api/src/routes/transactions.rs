@@ -1,10 +1,13 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
 };
-use serde::Serialize;
+use chrono::DateTime;
+use serde::{Deserialize, Serialize};
+use sqlx::types::BigDecimal;
+use std::str::FromStr;
 
 use crate::{
     address::{parse_address, to_checksum_hex},
@@ -14,11 +17,11 @@ use crate::{
     state::AppState,
 };
 use common::repositories::{
-    module_transaction::ModuleTransactionRepo,
+    module_transaction::{ModuleTransactionRepo, ModuleTxQueryFilter},
     multisig_confirmation::MultisigConfirmationRepo,
     multisig_transaction::MultisigTransactionRepo,
     safe_relevant_transaction::SafeRelevantTransactionRepo,
-    transfer::TransferRepo,
+    transfer::{TransferQueryFilter, TransferRepo},
 };
 
 // ── Transfer response ────────────────────────────────────────────────────────
@@ -81,6 +84,168 @@ fn transfer_row_to_response(
     }
 }
 
+// ── Transfer query filters ───────────────────────────────────────────────────
+
+/// Query parameters for transfer endpoints, matching Django's TransferListFilter.
+#[derive(Deserialize, Default, Debug)]
+pub struct TransferFilters {
+    // Pagination
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    // Address filters
+    #[serde(rename = "_from")]
+    pub from_addr: Option<String>,
+    pub to: Option<String>,
+    pub token_address: Option<String>,
+    // Transaction / block filters
+    pub transaction_hash: Option<String>,
+    pub block_number: Option<i64>,
+    pub block_number__gt: Option<i64>,
+    pub block_number__lt: Option<i64>,
+    // Execution date filters (ISO datetime strings)
+    pub execution_date__gte: Option<String>,
+    pub execution_date__lte: Option<String>,
+    pub execution_date__gt: Option<String>,
+    pub execution_date__lt: Option<String>,
+    // Value filters (BigDecimal as string)
+    pub value: Option<String>,
+    pub value__gt: Option<String>,
+    pub value__lt: Option<String>,
+    // Type filters
+    pub erc20: Option<bool>,
+    pub erc721: Option<bool>,
+    pub ether: Option<bool>,
+}
+
+/// Parse a hex address string to 20-byte Vec, or return None if invalid.
+fn parse_filter_address(s: &str) -> Option<Vec<u8>> {
+    parse_address(s).ok().map(|a| a.to_vec())
+}
+
+/// Parse a hex hash string (0x-prefixed, 64 hex chars) to 32-byte Vec.
+fn parse_filter_hash(s: &str) -> Option<Vec<u8>> {
+    let hex = s.strip_prefix("0x").unwrap_or(s);
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut bytes = vec![0u8; 32];
+    for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
+        let byte_str = std::str::from_utf8(chunk).ok()?;
+        bytes[i] = u8::from_str_radix(byte_str, 16).ok()?;
+    }
+    Some(bytes)
+}
+
+/// Parse an ISO datetime string to DateTime<Utc>.
+fn parse_filter_datetime(s: &str) -> Option<DateTime<chrono::Utc>> {
+    // Try RFC 3339 first, then common formats
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    // Try without timezone (assume UTC)
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
+        return Some(ndt.and_utc());
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Some(ndt.and_utc());
+    }
+    None
+}
+
+impl TransferFilters {
+    /// Convert query params to repo-level filter struct.
+    fn to_query_filter(&self) -> TransferQueryFilter {
+        TransferQueryFilter {
+            from_addr: self.from_addr.as_ref().and_then(|s| parse_filter_address(s)),
+            to_addr: self.to.as_ref().and_then(|s| parse_filter_address(s)),
+            token_address: self.token_address.as_ref().and_then(|s| parse_filter_address(s)),
+            transaction_hash: self.transaction_hash.as_ref().and_then(|s| parse_filter_hash(s)),
+            block_number: self.block_number,
+            block_number_gt: self.block_number__gt,
+            block_number_lt: self.block_number__lt,
+            execution_date_gte: self.execution_date__gte.as_ref().and_then(|s| parse_filter_datetime(s)),
+            execution_date_lte: self.execution_date__lte.as_ref().and_then(|s| parse_filter_datetime(s)),
+            execution_date_gt: self.execution_date__gt.as_ref().and_then(|s| parse_filter_datetime(s)),
+            execution_date_lt: self.execution_date__lt.as_ref().and_then(|s| parse_filter_datetime(s)),
+            value: self.value.as_ref().and_then(|s| BigDecimal::from_str(s).ok()),
+            value_gt: self.value__gt.as_ref().and_then(|s| BigDecimal::from_str(s).ok()),
+            value_lt: self.value__lt.as_ref().and_then(|s| BigDecimal::from_str(s).ok()),
+            erc20: self.erc20,
+            erc721: self.erc721,
+            ether: self.ether,
+        }
+    }
+
+    /// Check if any filters (beyond pagination) are set.
+    fn has_filters(&self) -> bool {
+        self.from_addr.is_some()
+            || self.to.is_some()
+            || self.token_address.is_some()
+            || self.transaction_hash.is_some()
+            || self.block_number.is_some()
+            || self.block_number__gt.is_some()
+            || self.block_number__lt.is_some()
+            || self.execution_date__gte.is_some()
+            || self.execution_date__lte.is_some()
+            || self.execution_date__gt.is_some()
+            || self.execution_date__lt.is_some()
+            || self.value.is_some()
+            || self.value__gt.is_some()
+            || self.value__lt.is_some()
+            || self.erc20.is_some()
+            || self.erc721.is_some()
+            || self.ether.is_some()
+    }
+}
+
+// ── Module transaction query filters ─────────────────────────────────────────
+
+/// Query parameters for module transaction endpoint, matching Django's ModuleTransactionFilter.
+#[derive(Deserialize, Default, Debug)]
+pub struct ModuleTxFilters {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    pub module: Option<String>,
+    pub to: Option<String>,
+    pub operation: Option<i16>,
+    pub failed: Option<bool>,
+    pub transaction_hash: Option<String>,
+    pub block_number: Option<i64>,
+    pub block_number__gt: Option<i64>,
+    pub block_number__lt: Option<i64>,
+    pub ordering: Option<String>,
+}
+
+impl ModuleTxFilters {
+    /// Convert query params to repo-level filter struct.
+    fn to_query_filter(&self) -> ModuleTxQueryFilter {
+        ModuleTxQueryFilter {
+            module: self.module.as_ref().and_then(|s| parse_filter_address(s)),
+            to: self.to.as_ref().and_then(|s| parse_filter_address(s)),
+            operation: self.operation,
+            failed: self.failed,
+            transaction_hash: self.transaction_hash.as_ref().and_then(|s| parse_filter_hash(s)),
+            block_number: self.block_number,
+            block_number_gt: self.block_number__gt,
+            block_number_lt: self.block_number__lt,
+            ordering: self.ordering.clone(),
+        }
+    }
+
+    /// Check if any filters (beyond pagination and ordering) are set.
+    fn has_filters(&self) -> bool {
+        self.module.is_some()
+            || self.to.is_some()
+            || self.operation.is_some()
+            || self.failed.is_some()
+            || self.transaction_hash.is_some()
+            || self.block_number.is_some()
+            || self.block_number__gt.is_some()
+            || self.block_number__lt.is_some()
+            || self.ordering.is_some()
+    }
+}
+
 // ── Transfer handlers ────────────────────────────────────────────────────────
 
 #[utoipa::path(
@@ -91,6 +256,23 @@ fn transfer_row_to_response(
         ("address" = String, Path, description = "Safe address"),
         ("limit" = Option<i64>, Query, description = "Pagination limit"),
         ("offset" = Option<i64>, Query, description = "Pagination offset"),
+        ("_from" = Option<String>, Query, description = "Filter by sender address"),
+        ("to" = Option<String>, Query, description = "Filter by recipient address"),
+        ("token_address" = Option<String>, Query, description = "Filter by token contract address"),
+        ("transaction_hash" = Option<String>, Query, description = "Filter by transaction hash"),
+        ("block_number" = Option<i64>, Query, description = "Filter by exact block number"),
+        ("block_number__gt" = Option<i64>, Query, description = "Filter by block number greater than"),
+        ("block_number__lt" = Option<i64>, Query, description = "Filter by block number less than"),
+        ("execution_date__gte" = Option<String>, Query, description = "Filter by execution date >= (ISO datetime)"),
+        ("execution_date__lte" = Option<String>, Query, description = "Filter by execution date <= (ISO datetime)"),
+        ("execution_date__gt" = Option<String>, Query, description = "Filter by execution date > (ISO datetime)"),
+        ("execution_date__lt" = Option<String>, Query, description = "Filter by execution date < (ISO datetime)"),
+        ("value" = Option<String>, Query, description = "Filter by exact value"),
+        ("value__gt" = Option<String>, Query, description = "Filter by value greater than"),
+        ("value__lt" = Option<String>, Query, description = "Filter by value less than"),
+        ("erc20" = Option<bool>, Query, description = "Filter to ERC20 transfers only"),
+        ("erc721" = Option<bool>, Query, description = "Filter to ERC721 transfers only"),
+        ("ether" = Option<bool>, Query, description = "Filter to Ether transfers only"),
     ),
     responses(
         (status = 200, description = "Paginated transfer list", body = Object),
@@ -100,7 +282,7 @@ fn transfer_row_to_response(
 pub async fn list_transfers(
     State(state): State<AppState>,
     Path(address): Path<String>,
-    lo: LimitOffset,
+    Query(filters): Query<TransferFilters>,
 ) -> impl IntoResponse {
     let addr_bytes = match parse_address(&address) {
         Ok(b) => b,
@@ -114,15 +296,27 @@ pub async fn list_transfers(
         }
     };
 
+    let limit = filters.limit.unwrap_or(100).min(200).max(1);
+    let offset = filters.offset.unwrap_or(0).max(0);
+
     let repo = TransferRepo { pool: &state.db };
-    let (count, rows) = match repo.list_for_safe(&addr_bytes, lo.limit, lo.offset).await {
-        Ok(r) => r,
-        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+
+    let (count, rows) = if filters.has_filters() {
+        let query_filter = filters.to_query_filter();
+        match repo.list_for_safe_filtered(&addr_bytes, &query_filter, limit, offset).await {
+            Ok(r) => r,
+            Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+        }
+    } else {
+        match repo.list_for_safe(&addr_bytes, limit, offset).await {
+            Ok(r) => r,
+            Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+        }
     };
 
     let results: Vec<TransferResponse> = rows.iter().map(transfer_row_to_response).collect();
     let base_url = format!("/api/v1/safes/{address}/transfers/");
-    let page = Page::new(count, results, lo.limit, lo.offset, &base_url);
+    let page = Page::new(count, results, limit, offset, &base_url);
     (StatusCode::OK, Json(page)).into_response()
 }
 
@@ -134,6 +328,23 @@ pub async fn list_transfers(
         ("address" = String, Path, description = "Safe address"),
         ("limit" = Option<i64>, Query, description = "Pagination limit"),
         ("offset" = Option<i64>, Query, description = "Pagination offset"),
+        ("_from" = Option<String>, Query, description = "Filter by sender address"),
+        ("to" = Option<String>, Query, description = "Filter by recipient address"),
+        ("token_address" = Option<String>, Query, description = "Filter by token contract address"),
+        ("transaction_hash" = Option<String>, Query, description = "Filter by transaction hash"),
+        ("block_number" = Option<i64>, Query, description = "Filter by exact block number"),
+        ("block_number__gt" = Option<i64>, Query, description = "Filter by block number greater than"),
+        ("block_number__lt" = Option<i64>, Query, description = "Filter by block number less than"),
+        ("execution_date__gte" = Option<String>, Query, description = "Filter by execution date >= (ISO datetime)"),
+        ("execution_date__lte" = Option<String>, Query, description = "Filter by execution date <= (ISO datetime)"),
+        ("execution_date__gt" = Option<String>, Query, description = "Filter by execution date > (ISO datetime)"),
+        ("execution_date__lt" = Option<String>, Query, description = "Filter by execution date < (ISO datetime)"),
+        ("value" = Option<String>, Query, description = "Filter by exact value"),
+        ("value__gt" = Option<String>, Query, description = "Filter by value greater than"),
+        ("value__lt" = Option<String>, Query, description = "Filter by value less than"),
+        ("erc20" = Option<bool>, Query, description = "Filter to ERC20 transfers only"),
+        ("erc721" = Option<bool>, Query, description = "Filter to ERC721 transfers only"),
+        ("ether" = Option<bool>, Query, description = "Filter to Ether transfers only"),
     ),
     responses(
         (status = 200, description = "Paginated incoming transfer list", body = Object),
@@ -143,7 +354,7 @@ pub async fn list_transfers(
 pub async fn list_incoming_transfers(
     State(state): State<AppState>,
     Path(address): Path<String>,
-    lo: LimitOffset,
+    Query(filters): Query<TransferFilters>,
 ) -> impl IntoResponse {
     let addr_bytes = match parse_address(&address) {
         Ok(b) => b,
@@ -157,18 +368,27 @@ pub async fn list_incoming_transfers(
         }
     };
 
+    let limit = filters.limit.unwrap_or(100).min(200).max(1);
+    let offset = filters.offset.unwrap_or(0).max(0);
+
     let repo = TransferRepo { pool: &state.db };
-    let (count, rows) = match repo
-        .incoming_for_safe(&addr_bytes, lo.limit, lo.offset)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+
+    let (count, rows) = if filters.has_filters() {
+        let query_filter = filters.to_query_filter();
+        match repo.incoming_for_safe_filtered(&addr_bytes, &query_filter, limit, offset).await {
+            Ok(r) => r,
+            Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+        }
+    } else {
+        match repo.incoming_for_safe(&addr_bytes, limit, offset).await {
+            Ok(r) => r,
+            Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+        }
     };
 
     let results: Vec<TransferResponse> = rows.iter().map(transfer_row_to_response).collect();
     let base_url = format!("/api/v1/safes/{address}/incoming-transfers/");
-    let page = Page::new(count, results, lo.limit, lo.offset, &base_url);
+    let page = Page::new(count, results, limit, offset, &base_url);
     (StatusCode::OK, Json(page)).into_response()
 }
 
@@ -197,6 +417,15 @@ pub struct ModuleTransactionResponse {
         ("address" = String, Path, description = "Safe address"),
         ("limit" = Option<i64>, Query, description = "Pagination limit"),
         ("offset" = Option<i64>, Query, description = "Pagination offset"),
+        ("module" = Option<String>, Query, description = "Filter by module address"),
+        ("to" = Option<String>, Query, description = "Filter by destination address"),
+        ("operation" = Option<i16>, Query, description = "Filter by operation (0=CALL, 1=DELEGATE_CALL)"),
+        ("failed" = Option<bool>, Query, description = "Filter by failed status"),
+        ("transaction_hash" = Option<String>, Query, description = "Filter by transaction hash"),
+        ("block_number" = Option<i64>, Query, description = "Filter by exact block number"),
+        ("block_number__gt" = Option<i64>, Query, description = "Filter by block number greater than"),
+        ("block_number__lt" = Option<i64>, Query, description = "Filter by block number less than"),
+        ("ordering" = Option<String>, Query, description = "Ordering: 'created' (ASC) or '-created' (DESC, default)"),
     ),
     responses(
         (status = 200, description = "Paginated module transaction list", body = Object),
@@ -206,7 +435,7 @@ pub struct ModuleTransactionResponse {
 pub async fn list_module_txs(
     State(state): State<AppState>,
     Path(address): Path<String>,
-    lo: LimitOffset,
+    Query(filters): Query<ModuleTxFilters>,
 ) -> impl IntoResponse {
     let addr_bytes = match parse_address(&address) {
         Ok(b) => b,
@@ -220,10 +449,22 @@ pub async fn list_module_txs(
         }
     };
 
+    let limit = filters.limit.unwrap_or(100).min(200).max(1);
+    let offset = filters.offset.unwrap_or(0).max(0);
+
     let repo = ModuleTransactionRepo { pool: &state.db };
-    let (count, txs) = match repo.list_for_safe(&addr_bytes, lo.limit, lo.offset).await {
-        Ok(r) => r,
-        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+
+    let (count, txs) = if filters.has_filters() {
+        let query_filter = filters.to_query_filter();
+        match repo.list_for_safe_filtered(&addr_bytes, &query_filter, limit, offset).await {
+            Ok(r) => r,
+            Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+        }
+    } else {
+        match repo.list_for_safe(&addr_bytes, limit, offset).await {
+            Ok(r) => r,
+            Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+        }
     };
 
     let results: Vec<ModuleTransactionResponse> = txs
@@ -251,7 +492,7 @@ pub async fn list_module_txs(
         .collect();
 
     let base_url = format!("/api/v1/safes/{address}/module-transactions/");
-    let page = Page::new(count, results, lo.limit, lo.offset, &base_url);
+    let page = Page::new(count, results, limit, offset, &base_url);
     (StatusCode::OK, Json(page)).into_response()
 }
 
@@ -548,5 +789,209 @@ mod tests {
         assert!(json.contains("\"transactionHash\""));
         assert!(json.contains("\"tokenAddress\""));
         assert!(json.contains("\"transferId\""));
+    }
+
+    // ── TransferFilters deserialization tests ─────────────────────────────────
+
+    #[test]
+    fn transfer_filters_deserializes_from_json() {
+        let json = r#"{"limit":10,"offset":5,"erc20":true,"block_number":100}"#;
+        let filters: TransferFilters = serde_json::from_str(json).unwrap();
+        assert_eq!(filters.limit, Some(10));
+        assert_eq!(filters.offset, Some(5));
+        assert_eq!(filters.erc20, Some(true));
+        assert_eq!(filters.block_number, Some(100));
+    }
+
+    #[test]
+    fn transfer_filters_from_addr_uses_underscore_from() {
+        let json = r#"{"_from":"0xAAAA000000000000000000000000000000000000"}"#;
+        let filters: TransferFilters = serde_json::from_str(json).unwrap();
+        assert!(filters.from_addr.is_some());
+        assert!(filters.from_addr.unwrap().contains("0xAAAA"));
+    }
+
+    #[test]
+    fn transfer_filters_has_filters_false_when_only_pagination() {
+        let filters = TransferFilters {
+            limit: Some(10),
+            offset: Some(5),
+            ..Default::default()
+        };
+        assert!(!filters.has_filters());
+    }
+
+    #[test]
+    fn transfer_filters_has_filters_true_with_erc20() {
+        let filters = TransferFilters {
+            erc20: Some(true),
+            ..Default::default()
+        };
+        assert!(filters.has_filters());
+    }
+
+    #[test]
+    fn transfer_filters_to_query_filter_parses_address() {
+        let filters = TransferFilters {
+            from_addr: Some("0xAAAA000000000000000000000000000000000000".to_string()),
+            ..Default::default()
+        };
+        let qf = filters.to_query_filter();
+        assert!(qf.from_addr.is_some());
+        assert_eq!(qf.from_addr.unwrap().len(), 20);
+    }
+
+    #[test]
+    fn transfer_filters_to_query_filter_parses_hash() {
+        let hash = "0xbbbb000000000000000000000000000000000000000000000000000000000001";
+        let filters = TransferFilters {
+            transaction_hash: Some(hash.to_string()),
+            ..Default::default()
+        };
+        let qf = filters.to_query_filter();
+        assert!(qf.transaction_hash.is_some());
+        assert_eq!(qf.transaction_hash.unwrap().len(), 32);
+    }
+
+    #[test]
+    fn transfer_filters_to_query_filter_parses_value() {
+        let filters = TransferFilters {
+            value: Some("1000000000000000000".to_string()),
+            value__gt: Some("500".to_string()),
+            ..Default::default()
+        };
+        let qf = filters.to_query_filter();
+        assert!(qf.value.is_some());
+        assert!(qf.value_gt.is_some());
+    }
+
+    #[test]
+    fn transfer_filters_to_query_filter_parses_datetime() {
+        let filters = TransferFilters {
+            execution_date__gte: Some("2024-01-01T00:00:00Z".to_string()),
+            ..Default::default()
+        };
+        let qf = filters.to_query_filter();
+        assert!(qf.execution_date_gte.is_some());
+    }
+
+    #[test]
+    fn transfer_filters_invalid_address_becomes_none() {
+        let filters = TransferFilters {
+            from_addr: Some("invalid_addr".to_string()),
+            ..Default::default()
+        };
+        let qf = filters.to_query_filter();
+        assert!(qf.from_addr.is_none());
+    }
+
+    // ── ModuleTxFilters deserialization tests ─────────────────────────────────
+
+    #[test]
+    fn module_tx_filters_deserializes_from_json() {
+        let json = r#"{"limit":10,"offset":5,"failed":true,"operation":0}"#;
+        let filters: ModuleTxFilters = serde_json::from_str(json).unwrap();
+        assert_eq!(filters.limit, Some(10));
+        assert_eq!(filters.offset, Some(5));
+        assert_eq!(filters.failed, Some(true));
+        assert_eq!(filters.operation, Some(0));
+    }
+
+    #[test]
+    fn module_tx_filters_has_filters_false_when_only_pagination() {
+        let filters = ModuleTxFilters {
+            limit: Some(10),
+            offset: Some(5),
+            ..Default::default()
+        };
+        assert!(!filters.has_filters());
+    }
+
+    #[test]
+    fn module_tx_filters_has_filters_true_with_ordering() {
+        let filters = ModuleTxFilters {
+            ordering: Some("created".to_string()),
+            ..Default::default()
+        };
+        assert!(filters.has_filters());
+    }
+
+    #[test]
+    fn module_tx_filters_to_query_filter_parses_address() {
+        let filters = ModuleTxFilters {
+            module: Some("0x3333000000000000000000000000000000000000".to_string()),
+            ..Default::default()
+        };
+        let qf = filters.to_query_filter();
+        assert!(qf.module.is_some());
+        assert_eq!(qf.module.unwrap().len(), 20);
+    }
+
+    #[test]
+    fn module_tx_filters_to_query_filter_ordering_passthrough() {
+        let filters = ModuleTxFilters {
+            ordering: Some("-created".to_string()),
+            ..Default::default()
+        };
+        let qf = filters.to_query_filter();
+        assert_eq!(qf.ordering.as_deref(), Some("-created"));
+    }
+
+    // ── Helper function tests ─────────────────────────────────────────────────
+
+    #[test]
+    fn parse_filter_address_valid() {
+        let result = parse_filter_address("0xAAAA000000000000000000000000000000000000");
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().len(), 20);
+    }
+
+    #[test]
+    fn parse_filter_address_invalid() {
+        assert!(parse_filter_address("0xinvalid").is_none());
+        assert!(parse_filter_address("short").is_none());
+    }
+
+    #[test]
+    fn parse_filter_hash_valid() {
+        let hash = "0xbbbb000000000000000000000000000000000000000000000000000000000001";
+        let result = parse_filter_hash(hash);
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().len(), 32);
+    }
+
+    #[test]
+    fn parse_filter_hash_invalid_length() {
+        assert!(parse_filter_hash("0x1234").is_none());
+    }
+
+    #[test]
+    fn parse_filter_hash_no_prefix() {
+        let hash = "bbbb000000000000000000000000000000000000000000000000000000000001";
+        let result = parse_filter_hash(hash);
+        assert!(result.is_some());
+    }
+
+    #[test]
+    fn parse_filter_datetime_rfc3339() {
+        let result = parse_filter_datetime("2024-01-01T00:00:00Z");
+        assert!(result.is_some());
+    }
+
+    #[test]
+    fn parse_filter_datetime_without_tz() {
+        let result = parse_filter_datetime("2024-01-01T00:00:00");
+        assert!(result.is_some());
+    }
+
+    #[test]
+    fn parse_filter_datetime_with_offset() {
+        let result = parse_filter_datetime("2024-01-01T00:00:00+00:00");
+        assert!(result.is_some());
+    }
+
+    #[test]
+    fn parse_filter_datetime_invalid() {
+        assert!(parse_filter_datetime("not-a-date").is_none());
     }
 }

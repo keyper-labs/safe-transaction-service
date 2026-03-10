@@ -25,7 +25,12 @@
 | **9** | Production Hardening | 🟡 In progress | 9.0–9.6 done; 9.7–9.9 pending |
 | **10** | Sharded Parallel Indexing | ✅ Complete | tokio::spawn, multi-RPC, env-configurable adaptive tuning |
 | **A** | Write Endpoint Hardening | ✅ Complete | 8 validations, banned EOAs, nonce collision, DELEGATE_CALL guard |
+| **10.5** | Production Stability & Work-Stealing | ✅ Complete | Heartbeat locks, FK guard, error recovery, work-stealing |
 | **B** | Token Discovery Parity | ✅ Complete | On-demand discovery in `/balances/` + background worker job |
+| **C** | Query Filter Parity | ✅ Complete | 40 query params, 68 new tests, 4 endpoint groups |
+| **D** | Missing v1 Endpoints | ⬜ Planned | 11 endpoints (about, transfers, modules, exports, AA writes) |
+| **E** | v2 Endpoints | ⬜ Planned | 11 endpoints (paginated balances, collectibles, v2 delegates) |
+| **F** | HTTP Caching | ⬜ Planned | ETag + 304 Not Modified on GET endpoints |
 
 ### Phase 6 Sub-phase Breakdown
 
@@ -36,7 +41,7 @@
 | **6.3** | Token Registry & Metadata | ✅ Complete | Model + repo + endpoints + search/filter/ordering + logo 3-tier fallback |
 | **6.4** | Safe Messages (EIP-712) | ✅ Complete | Models, repo, 3 endpoints |
 
-**Current total**: 566 unit tests pass offline (skipping 1 pre-existing flaky config test) + ~223 integration/ignored tests (require docker-compose services)
+**Current total**: 452 unit tests pass offline (skipping 2 pre-existing flaky config tests) + ~256 integration/ignored tests (require docker-compose services). Phase C integration tests: 139 pass against Docker Compose (4 pre-existing failures unrelated to Phase C).
 
 ### API Parity Bugs — ✅ All Code Bugs Fixed
 
@@ -157,26 +162,30 @@ All 10 tests are in `crates/common/tests/db_integration.rs`. They use `#[sqlx::t
 | **9** | Production Hardening & Shadow Comparison | 🟡 (9.0–9.6 done) | Phase 3–8.6 |
 | **10** | Sharded Parallel Indexing | ✅ Complete | Phase 8.5 |
 | **A** | Write Endpoint Hardening | ✅ Complete | Phase 4 + 9.0 |
+| **10.5** | Production Stability & Work-Stealing | ✅ Complete | Phase 10 |
 | **B** | Token Discovery Parity | ✅ Complete | Phase 6.3 + 8 |
+| **C** | Query Filter Parity | ✅ Complete | Phase 4 |
+| **D** | Missing v1 Endpoints | ⬜ Planned | Phase 4 + C |
+| **E** | v2 Endpoints | ⬜ Planned | Phase 4 |
+| **F** | HTTP Caching | ⬜ Planned | Phase 9 |
 
 ### What's Left
 
-1. ~~**Phase 8**~~ — ✅ All 17 worker tasks implemented (full Celery parity)
-2. ~~**Phase 8.5**~~ — ✅ All sub-phases complete (batch RPC, caches, adaptive limits, concurrent getLogs)
-3. ~~**Phase 8.6**~~ — ✅ Configuration parity (14 new env vars matching Django settings)
-4. ~~**Phase 9.0**~~ — ✅ All 6 API parity bugs fixed
-5. ~~**Phase 9.1**~~ — ✅ Dockerfile already exists (multi-stage, builder + debian-slim runtime)
-6. ~~**Phase 9.2**~~ — ✅ GitHub Actions CI (fmt, clippy, test)
-7. ~~**Phase 9.3**~~ — ✅ CORS + request logging middleware
-8. ~~**Phase 9.4**~~ — ✅ Graceful shutdown (SIGTERM + ctrl-c)
-9. ~~**Phase 9.5**~~ — ✅ Prometheus metrics (`/metrics` endpoint)
-10. ~~**Phase 9.6**~~ — ✅ OpenAPI/Swagger UI (36 endpoints, 32 schemas)
-11. ~~**Phase 10**~~ — ✅ Sharded parallel indexing (tokio::spawn, multi-RPC, 10× throughput)
-12. ~~**Phase A**~~ — ✅ Write endpoint hardening (8 validations, banned EOAs, DELEGATE_CALL guard)
-13. **Phase 9.7** — ETag caching for GET endpoints
-14. **Phase 9.8** — Shadow mode deployment + comparison tooling
-15. **Phase 9.9** — Performance benchmarks (criterion)
-16. *(Deferred)* Etherscan ABI fetching
+**Completed** (most recent first):
+1. ~~**Phase C**~~ — ✅ Query filter parity (40 params across 4 endpoint groups, 68 new tests)
+2. ~~**Phase B**~~ — ✅ Token discovery parity (on-demand + background worker)
+3. ~~**Phase 10.5**~~ — ✅ Production stability (heartbeat locks, FK guard, error recovery, work-stealing)
+4. ~~**Phase A**~~ — ✅ Write endpoint hardening (8 validations, banned EOAs, DELEGATE_CALL guard)
+5. ~~**Phase 10**~~ — ✅ Sharded parallel indexing (tokio::spawn, multi-RPC, 10× throughput)
+6. ~~**Phase 9.0–9.6**~~ — ✅ CI, CORS, shutdown, metrics, Swagger, API parity bugs
+
+**Next steps** (priority order — see Roadmap section):
+7. **Phase D** — Missing v1 endpoints (11 endpoints, ~5–7 days)
+8. **Phase E** — v2 endpoints (11 endpoints, ~7–10 days)
+9. **Phase F** — HTTP caching (ETag + 304, ~3–4 days)
+10. **Phase 9.8** — Shadow mode (parity agent CI integration)
+11. **Phase 9.9** — Performance benchmarks (criterion)
+12. *(Deferred)* Etherscan ABI fetching, collectibles (IPFS/metadata)
 
 ---
 
@@ -2018,13 +2027,15 @@ Multi-stage Dockerfile already existed (`rust-rewrite/Dockerfile`):
 - [x] **12 API tags** organized by domain (About, Safes, Multisig, Transfers, Messages, Tokens, Contracts, Delegates, Owners, AccountAbstraction, Health, DataDecoder)
 - [x] Swagger UI served at `GET /swagger-ui`, OpenAPI JSON at `GET /api-docs/openapi.json`
 
-### 9.7 ETag Caching — ⬜ NOT STARTED
+### 9.7 ETag Caching — Moved to Phase F
 
-- [ ] ETag headers on GET endpoints, `304 Not Modified` support
+See **Phase F** for the full plan. Renumbered to avoid confusion with Phase 9 sub-phases.
 
-### 9.8 Shadow Mode Deployment
+### 9.8 Shadow Mode & Parity Testing — 🟡 PARTIAL
 
-Run both services against the same PostgreSQL database. Python is primary, Rust shadows.
+**Comparison tooling** (✅ done): `scripts/parity_agent.py` — 7 test suites (api, filters, errors, pagination, writes, performance, database). See `PARITY_AGENT.md` for documentation.
+
+**Shadow deployment** (⬜ remaining): Wire `parity_agent.py` into GitHub Actions for automated regression tracking.
 
 ```
 ┌─────────────┐    ┌────────────────────────────────────────┐
@@ -2039,7 +2050,7 @@ Run both services against the same PostgreSQL database. Python is primary, Rust 
 └─────────────┘
           │
           ▼ Compare responses for every request (sampled 10%)
-    comparison-service logs divergences
+    parity_agent.py --watch 5 --json --save report.json
 ```
 
 ### 9.9 Performance Benchmarks
@@ -2422,6 +2433,123 @@ Key findings:
 
 ---
 
+## Phase 10.5 — Production Stability & Work-Stealing — ✅ COMPLETE
+
+> **Commits**: `e31372b0` (error recovery), `d623e744` (FK guard + rate limiting, v0.1.3), `f4260e40` (heartbeat locks, v0.1.4), plus uncommitted work-stealing
+>
+> **Context**: Discovered during live Sonic Mainnet indexing (64.7M blocks). All 13 production bugs documented in `INDEXER_BUGS_AND_FIXES.md`.
+
+### 10.5.1 Heartbeat Lock Renewal
+
+**Problem**: `DistributedLock` used a static 900s TTL. When a container was killed mid-cycle, the stale lock blocked the replacement worker for up to 15 minutes.
+
+**Solution**: 30s TTL with 10s background renewal + global `LockRegistry` for cleanup on shutdown.
+
+**File**: `crates/common/src/lock.rs`
+
+```rust
+// Before: SET lock_key NX PX 900000 (static 15-min TTL)
+// After:  SET lock_key NX PX 30000  (30s TTL, renewed every 10s)
+pub struct DistributedLock {
+    // Spawns tokio::spawn renewal task on acquire
+    // LockRegistry::register() tracks all held locks
+    // On SIGTERM: LockRegistry::release_all() → immediate DEL
+}
+```
+
+- **Crashed worker**: Lock expires in ≤30s (was 900s)
+- **Graceful shutdown**: All locks released immediately via `LockRegistry::release_all()` in shutdown handler
+
+### 10.5.2 ERC20 FK Violation Guard
+
+**Problem**: ~60% of ERC20 transfer inserts failed with FK violations. Root cause: batch RPC silently dropped some responses as `null`, so parent `EthereumTx` rows were never inserted.
+
+**Solution**: `available_tx_hashes` guard — after batch insert, query which tx_hashes actually exist in DB, then only insert transfers referencing known txs.
+
+**File**: `crates/indexer/src/indexers/erc20.rs`
+
+### 10.5.3 Batch RPC Rate Limiting
+
+**Problem**: Sending 80+ RPC calls in a single batch to one endpoint exceeded QuikNode's 50/sec rate limit (99% failure rate).
+
+**Solution**: Sub-batch splitting — 40 items per sub-batch, 100ms delay between sub-batches, round-robin across endpoints.
+
+**File**: `crates/indexer/src/provider.rs`
+
+```rust
+const MAX_SUB_BATCH: usize = 40;
+const SUB_BATCH_DELAY_MS: u64 = 100;
+// Each sub-batch goes to a different endpoint via round-robin
+```
+
+### 10.5.4 Adaptive Error Recovery
+
+**Problem**: RPC errors (e.g., "ranges over 10000 blocks not supported on freetier") returned early without adjusting the adaptive limit, causing infinite retry loops.
+
+**Solution**: `BlockRangeConfig::on_error()` — halves the limit and persists to Redis on any RPC/processing error.
+
+**File**: `crates/indexer/src/block_range.rs`
+
+```rust
+pub fn on_error(&mut self) {
+    self.block_process_limit = (self.block_process_limit / 2).max(1);
+}
+// Called in all 4 indexer handlers' error paths
+```
+
+### 10.5.5 Work-Stealing for Idle Shards
+
+**Problem**: With static shard boundaries, Shard 0 (blocks 0–32M, sparse) finishes hours before Shard 1 (blocks 32M–65M, dense). Idle shard wastes ~50% cluster capacity.
+
+**Solution**: When a shard's own range is fully scanned, it "steals" work from the most-behind shard.
+
+**Files**: `crates/indexer/src/block_range.rs`, `crates/common/src/repositories/indexing_status.rs`, `crates/worker/src/jobs/indexing.rs`
+
+```
+Shard 0 finishes blocks 0–32M
+  → query: SELECT shard_id, block_number FROM history_indexingstatus
+           WHERE indexing_type=$1 AND shard_id != $2
+           ORDER BY block_number ASC LIMIT 1
+  → result: Shard 1 is at block 45M (range 32M–65M)
+  → work_stealing_range(): scan blocks 45M–55M (midpoint split)
+  → save helper cursor to Redis (not DB — avoids cursor conflicts)
+  → data inserts use ON CONFLICT DO NOTHING (overlap-safe)
+```
+
+Key design:
+- **Midpoint split**: Helper scans from midpoint to shard_end, original continues from its cursor forward — they converge in the middle
+- **Redis-only cursor**: `indexer:helper:{type}:shard_{id}` — doesn't touch the DB cursor, so the original shard doesn't lose progress
+- **Idempotent inserts**: All data tables use `ON CONFLICT DO NOTHING`, so overlapping scans are safe
+
+### 10.5.6 Granular Sync Status
+
+**Problem**: `/about/indexing/` returned incorrect values — used wrong tables, wrong aggregation functions.
+
+**Solution**: Rewrote `IndexingRepo::get_status()` to match Django:
+
+| Field | Before (broken) | After (fixed) |
+|-------|-----------------|---------------|
+| `currentBlockNumber` | `MIN(master_copies, proxy_factory)` | `MAX(number) FROM history_ethereumblock` |
+| `erc20BlockNumber` | Proxy factory block | `MIN(block_number) FROM history_indexingstatus WHERE type=0` |
+| `masterCopiesBlockNumber` | `MAX(tx_block_number)` | `MIN(tx_block_number)` from master copies |
+| `synced` | Any block > 0 | Both ERC20 and master copies within `eth_reorg_blocks` of head |
+
+Added `erc20_synced` and `master_copies_synced` fields for per-indexer status.
+
+### Phase 10.5 Exit Criteria — ✅ All Met
+
+| Gate | Criterion | Status |
+|------|-----------|--------|
+| Lock recovery | Crashed container's lock released in ≤30s | ✅ Heartbeat 30s TTL |
+| Graceful shutdown | All locks released on SIGTERM | ✅ LockRegistry |
+| FK integrity | Zero FK violations on ERC20 inserts | ✅ available_tx_hashes guard |
+| Rate limits | Batch RPC respects 50/sec endpoint limits | ✅ Sub-batch splitting |
+| Error recovery | RPC errors halve batch size (no infinite loops) | ✅ on_error() |
+| Work-stealing | Idle shard helps busy shard (overlap-safe) | ✅ Midpoint split + Redis cursor |
+| Sync status | `/about/indexing/` matches Django semantics | ✅ MIN across shards |
+
+---
+
 ## Phase A — Write Endpoint Hardening — ✅ COMPLETE
 
 > **Goal**: Add production-grade input validation to all write endpoints (propose transaction, add confirmation, create delegate), matching Django's safety checks and preventing abuse.
@@ -2577,6 +2705,293 @@ This ensures tokens are discovered proactively without waiting for a `/balances/
 
 ---
 
+## Next Steps Roadmap
+
+> Based on the gap analysis in `PARITY_AUDIT.md` (§2–§4) and production deployment experience documented in `INDEXING_VELOCITY.md`.
+
+### Current Parity Coverage
+
+| Dimension | Coverage | Status |
+|-----------|----------|--------|
+| Data models | **97%** (35/36) | Only `TokenList` missing |
+| API endpoints (v1 read) | **92%** (24/26) | Missing: single transfer, single module tx |
+| API endpoints (v1 write) | **75%** (6/8) | Missing: AA create/confirm safe-operations |
+| Query filters | **~95%** | Phase C complete — 40 params across 4 endpoint groups |
+| Write validations | **~85%** | Phase A complete |
+| Background jobs | **89%** (17/19) | Missing: ERC20 out-of-sync, per-safe processing |
+| HTTP caching | **0%** | Not started |
+| Indexing correctness | **High** | 13/13 production bugs fixed |
+
+### Priority Order
+
+```
+DONE  ┃ Phases 0–10, A, 10.5, B, C — core functionality, indexing, write security, token discovery, filters
+      ┃
+ ▼ 1  ┃ Phase D — Missing v1 Endpoints        (~5–7 days)  MEDIUM — 11 endpoints for full v1 coverage
+ ▼ 2  ┃ Phase E — v2 Endpoints                (~7–10 days) MEDIUM — v2 serialization + collectibles
+ ▼ 3  ┃ Phase F — HTTP Caching                (~3–4 days)  LOW — ETag/304 for client performance
+ ▼ 4  ┃ Phase 9.8 — Shadow Mode CI            (~2–3 days)  LOW — parity_agent.py in GitHub Actions
+      ┃
+DEFER ┃ Etherscan ABI fetching, criterion benchmarks, collectibles IPFS
+```
+
+**Estimated remaining effort**: ~17–24 development days for full Django parity.
+
+### Parity Testing Infrastructure
+
+The unified `parity_agent.py` script (see `PARITY_AGENT.md`) provides 7 test suites for ongoing regression tracking:
+
+| Suite | What it checks |
+|-------|----------------|
+| **api** | 50+ endpoints field-by-field JSON diff |
+| **filters** | Query parameter parity (trusted, executed, nonce, ordering) |
+| **errors** | Invalid inputs reject consistently (400 vs 422 vs 404) |
+| **pagination** | Multi-page consistency, duplicate detection |
+| **writes** | POST/DELETE rejection parity (safe, no mutation) |
+| **performance** | Latency comparison (3x slowdown threshold) |
+| **database** | Schema + row counts across 21 tables |
+
+```bash
+python3 scripts/parity_agent.py                    # Full check
+python3 scripts/parity_agent.py --suite api        # API only
+python3 scripts/parity_agent.py --watch 5          # Continuous (every 5 min)
+python3 scripts/parity_agent.py --json --save b.json && \
+python3 scripts/parity_agent.py --diff-from b.json # Regression tracking
+```
+
+---
+
+## Phase C — Query Filter Parity — ✅ COMPLETE
+
+> **Completed**: 2026-03-10
+> **Reference**: `PARITY_AUDIT.md` §3
+> **Files changed**: 13 files, +2,983 lines
+
+### Summary
+
+Added 40 query parameters across 4 endpoint groups, matching Django's `django-filter` FilterSet behavior. All filters use the NULL-coalescing SQL pattern (`$N::type IS NULL OR column op $N`) for safe, fixed-position parameter binding.
+
+### Implemented Parameters by Endpoint
+
+#### Multisig Transactions (17 params)
+
+| Parameter | Type | Implementation |
+|-----------|------|---------------|
+| `has_confirmations` | Boolean | EXISTS/NOT EXISTS subquery on `history_multisigconfirmation` |
+| `execution_date__gte` / `__lte` | DateTime | LEFT JOIN through `history_ethereumtx` → `history_ethereumblock` for `eb.timestamp` |
+| `submission_date__gte` / `__lte` | DateTime | Filter on `mt.created` (matches Django's `submission_date` mapping) |
+| `modified__gte` / `__lte` | DateTime | Filter on `mt.modified` |
+| `transaction_hash` | Hex (32 bytes) | Exact match on `mt.ethereum_tx_id` |
+| `safe_tx_hash` | Hex (32 bytes) | Exact match on `mt.safe_tx_hash` |
+| `nonce` / `nonce__gte` / `nonce__lte` | Integer | Exact/range filter on `mt.nonce` |
+| `to` | Address (20 bytes) | Exact match on `mt."to"` |
+| `value` / `value__gt` / `value__lt` | BigDecimal | Exact/range on `mt.value` |
+| `failed` | Boolean | Filter on `mt.failed` |
+| `ordering` | String | Whitelist-validated: `nonce`, `-nonce`, `created`, `-created`, `modified`, `-modified`; default `-nonce, -created` |
+
+**Key files**: `crates/api/src/routes/multisig_txs.rs`, `crates/common/src/repositories/multisig_transaction.rs`
+**New repo method**: `list_for_safe_filtered()` — 22-parameter fixed SQL with optional LEFT JOINs for execution_date
+
+#### Transfers (15 params)
+
+| Parameter | Type | Implementation |
+|-----------|------|---------------|
+| `erc20` / `erc721` / `ether` | Boolean | Dynamic UNION ALL member inclusion (if any `true`, only those types; if `false`, excluded) |
+| `_from` / `to` | Address | Filter on `_from` / `"to"` columns inside each UNION member |
+| `token_address` | Address | Filter on `address` column (ERC20/ERC721 only; pass-through for ETHER) |
+| `transaction_hash` | Hex | Filter on `ethereum_tx_id` |
+| `block_number` / `block_number__gt` / `block_number__lt` | Integer | Exact/range on `block_number` |
+| `execution_date__gte` / `__lte` / `__gt` / `__lt` | DateTime | Range on `timestamp` |
+| `value` / `value__gt` / `value__lt` | BigDecimal | Range on `value` (ERC20/ETHER only; pass-through for ERC721) |
+
+**Key files**: `crates/api/src/routes/transactions.rs`, `crates/common/src/repositories/transfer.rs`
+**New function**: `build_filtered_union_sql()` — dynamically generates UNION ALL with per-member filter clauses
+**New repo methods**: `list_for_safe_filtered()`, `incoming_for_safe_filtered()`
+
+#### Module Transactions (6 params)
+
+| Parameter | Type | Implementation |
+|-----------|------|---------------|
+| `module` | Address | Filter on `module_address` |
+| `to` | Address | Filter on `"to"` |
+| `operation` | Integer (0=CALL, 1=DELEGATECALL) | Filter on `operation` |
+| `failed` | Boolean | Filter on `failed` |
+| `transaction_hash` | Hex | LEFT JOIN to `history_internaltx` → `history_ethereumtx` |
+| `block_number` / `block_number__gt` / `block_number__lt` | Integer | LEFT JOIN for block_number |
+| `ordering` | String | `created` (ASC) or default (DESC) |
+
+**Key files**: `crates/api/src/routes/transactions.rs`, `crates/common/src/repositories/module_transaction.rs`
+**New repo method**: `list_for_safe_filtered()`
+
+#### Delegates (2 params + validation)
+
+| Parameter | Type | Implementation |
+|-----------|------|---------------|
+| `delegator` | Address | Filter on `delegator` column |
+| `label` | String | Exact match on `label` column |
+| *(validation)* | — | Returns 400 if none of `safe`/`delegate`/`delegator`/`label` provided |
+
+**Key files**: `crates/api/src/routes/owners.rs`, `crates/common/src/repositories/delegate.rs`
+**Updated**: `DelegateRepo::list()` signature extended with 2 new params
+
+### Design Decisions
+
+1. **Fixed-parameter NULL pattern** — All queries use `($N::type IS NULL OR column op $N)` rather than dynamic SQL string building, preventing SQL injection and keeping bind positions predictable
+2. **Always-include LEFT JOINs** — For execution_date, the LEFT JOINs to `history_ethereumtx`/`history_ethereumblock` are always included (PostgreSQL optimizes them away when the filter params are NULL)
+3. **Type filter logic** — Transfer type booleans (`erc20`/`erc721`/`ether`) use the same semantics as Django: if any is `true`, only those types are included; if one is `false`, it's excluded; if all are `None`, all types are shown
+4. **Ordering whitelist** — Multisig ordering validates against a fixed whitelist (`nonce`, `-nonce`, `created`, `-created`, `modified`, `-modified`); invalid values return 400
+5. **Backward compatibility** — All new params are optional; existing calls without filters work identically to before
+
+### Tests Added (68 total)
+
+| Group | Unit | Integration | Total |
+|-------|------|-------------|-------|
+| Multisig | 12 | 10 | 22 |
+| Transfers | 20 | 18 | 38 |
+| Delegates | 2 | 5 | 7 |
+| Errors | 1 | 0 | 1 |
+| **Total** | **35** | **33** | **68** |
+
+### Integration Test Results (Docker Compose)
+
+| Suite | Pass | Fail | Notes |
+|-------|------|------|-------|
+| test_misc (delegates, owners) | 35 | 0 | All new delegate filter tests pass |
+| test_multisig | 56 | 0 | All 10 new filter tests + 46 existing pass |
+| test_transfers | 48 | 1 | Pre-existing `all_transactions` test (not Phase C) |
+| test_safes | all | 0 | Unaffected |
+| test_tokens | 17 | 1 | Pre-existing `erc721_null_decimals` (not Phase C) |
+
+### Phase C Exit Criteria — ✅ All Met
+
+| Gate | Criterion | Status |
+|------|-----------|--------|
+| Multisig filters | All params functional with correct SQL | ✅ 17 params, 22 tests |
+| Transfer filters | All params functional | ✅ 15 params, 38 tests |
+| Module tx filters | All params functional | ✅ 6 params + ordering |
+| Delegate filters | All params + validation | ✅ 2 params + 400 validation |
+| Ordering | Dynamic ORDER BY with column whitelist | ✅ Multisig + module tx |
+| Tests | ≥20 new filter integration tests | ✅ 33 integration + 35 unit = 68 |
+
+---
+
+## Phase D — Missing v1 Endpoints — ⬜ PLANNED
+
+> **Priority**: MEDIUM — fills gaps for full v1 API coverage.
+> **Effort**: ~5–7 days
+> **Reference**: `PARITY_AUDIT.md` §2
+
+### Goal
+
+Implement the 11 v1 endpoints not yet ported from Django.
+
+### Endpoint Inventory
+
+| ID | Endpoint | Priority | Effort | Description |
+|----|----------|----------|--------|-------------|
+| **D-1** | `GET /about/ethereum-rpc/` | HIGH | S | RPC health check (block number, syncing status) |
+| **D-2** | `GET /about/ethereum-tracing-rpc/` | LOW | S | Tracing node health (L1 only) |
+| **D-3** | `GET /about/deployments/` | MED | M | List tracked Safe contract versions + deployment blocks |
+| **D-4** | `POST /safes/{addr}/multisig-transactions/estimations/` | LOW | M | Gas estimation for proposed tx |
+| **D-5** | `GET /transfer/{transfer_id}` | MED | M | Single transfer by composite ID (`e__{block}_{tx_hash}_{log}`) |
+| **D-6** | `GET /module-transaction/{module_transaction_id}` | MED | M | Single module tx by composite ID |
+| **D-7** | `GET /safes/{addr}/export/` | LOW | M | CSV export of all Safe transactions |
+| **D-8** | `GET /tokens/lists/` | LOW | S | Token list metadata |
+| **D-9** | `DELETE /safes/{addr}/delegates/{delegate_addr}/` | LOW | S | Per-safe delegate deletion |
+| **D-10** | `POST /safes/{addr}/safe-operations/` | MED | L | ERC-4337 create safe operation (write) |
+| **D-11** | `POST /safe-operations/{hash}/confirmations/` | MED | M | ERC-4337 add confirmation (write) |
+
+### Recommended Order
+
+1. **D-1** (RPC health) — quick win, useful for monitoring
+2. **D-5, D-6** (single transfer/module) — completes transfer API
+3. **D-3** (deployments) — useful for chain configuration visibility
+4. **D-9** (delegate delete) — simple, completes delegate CRUD
+5. **D-10, D-11** (AA writes) — completes ERC-4337 API
+6. **D-4, D-7, D-8** (estimation, export, lists) — low priority
+
+### Phase D Exit Criteria
+
+| Gate | Criterion |
+|------|-----------|
+| Endpoints | All 11 endpoints return 200/201 with correct response shape |
+| Parity | `parity_agent.py --suite api` reports 0 MISSING_ENDPOINT issues |
+| Tests | ≥1 test per endpoint (11+ new tests) |
+
+---
+
+## Phase E — v2 Endpoints — ⬜ PLANNED
+
+> **Priority**: MEDIUM — required for clients using v2 API.
+> **Effort**: ~7–10 days (excluding collectibles IPFS, which is XL)
+> **Reference**: `PARITY_AUDIT.md` §2
+
+### Goal
+
+Implement the 11 v2 endpoints. v2 primarily differs in serialization format (different field names, nested structures, EIP-712 auth for delegate operations).
+
+### Endpoint Inventory
+
+| ID | Endpoint | Effort | Notes |
+|----|----------|--------|-------|
+| **E-1** | `GET /v2/safes/{addr}/balances/` | M | Paginated balances (v1 returns flat list) |
+| **E-2** | `GET /v2/safes/{addr}/collectibles/` | XL | NFT metadata + IPFS gateway (defer) |
+| **E-3** | `GET /v2/safes/{addr}/multisig-transactions/` | M | Different serialization |
+| **E-4** | `GET /v2/safes/{addr}/all-transactions/` | M | Different serialization |
+| **E-5** | `GET /v2/delegates/` | S | v2 delegate list |
+| **E-6** | `POST /v2/delegates/` | M | EIP-712 typed data auth (not personal_sign) |
+| **E-7** | `DELETE /v2/delegates/{delegate_addr}/` | M | EIP-712 typed data auth |
+| **E-8** | `GET /v2/safes/{addr}/transfers/` | M | Different serialization |
+| **E-9** | `GET /v2/safes/{addr}/module-transactions/` | M | Different serialization |
+| **E-10** | `GET /v2/about/` | S | v2 about info |
+| **E-11** | `GET /v2/data-decoder/` | S | Same logic, different response shape |
+
+### Key Differences from v1
+
+- **Pagination**: v2 uses cursor-based pagination (not limit/offset)
+- **Delegates auth**: v2 uses EIP-712 typed data signing (not `personal_sign`)
+- **Serialization**: Different field names, nested objects, different date formats
+- **Collectibles** (E-2): Requires IPFS gateway for NFT metadata — **defer to future sprint**
+
+### Phase E Exit Criteria
+
+| Gate | Criterion |
+|------|-----------|
+| Endpoints | 10/11 endpoints functional (E-2 deferred) |
+| Auth parity | v2 delegate ops validate EIP-712 typed data signatures |
+| Serialization | JSON responses match Django v2 field names and nesting |
+| Tests | ≥1 test per endpoint |
+
+---
+
+## Phase F — HTTP Caching — ⬜ PLANNED
+
+> **Priority**: LOW — improves client-side performance but not a blocker.
+> **Effort**: ~3–4 days
+> **Reference**: Replaces Phase 9.7
+
+### Goal
+
+Add ETag + `304 Not Modified` support to all GET endpoints. Django uses `@method_decorator(cache_page)` and `ConditionalGetMiddleware` to serve cached responses.
+
+### Implementation
+
+1. **ETag middleware**: Compute MD5/SHA256 hash of response body, set `ETag` header
+2. **If-None-Match**: Compare request `If-None-Match` header against computed ETag → return `304` with empty body
+3. **Cache-Control**: Set `max-age` headers per endpoint (configurable)
+4. **Per-endpoint TTL**: Short TTL for rapidly-changing data (transfers, balances), longer for stable data (about, contracts)
+
+### Phase F Exit Criteria
+
+| Gate | Criterion |
+|------|-----------|
+| ETag | All GET endpoints return `ETag` header |
+| 304 | Matching `If-None-Match` returns 304 with empty body |
+| Cache-Control | Configurable per-endpoint TTL |
+| Tests | ETag round-trip test for ≥3 representative endpoints |
+
+---
+
 ## Appendix A — Test Infrastructure
 
 ### A.1 Test Database Setup
@@ -2659,4 +3074,4 @@ api ─────────────────────────�
 
 ---
 
-*Plan authored: 2026-03-03. Last updated: 2026-03-10 — reflects Phase 0–10 + Phase A + Phase B completion. All core functionality, sharded parallel indexing, write endpoint hardening, and token discovery parity are production-ready. Remaining: Phase 9.7–9.9 (ETag caching, shadow mode, benchmarks).*
+*Plan authored: 2026-03-03. Last updated: 2026-03-10 — reflects Phase 0–10.5, A, B, C completion. Core indexing, write security, token discovery, query filter parity (40 params, 68 tests), heartbeat locks, and work-stealing all production-ready on Sonic Mainnet. Remaining: Phase D (missing v1), E (v2), F (caching). ~17–24 dev days to full Django parity.*

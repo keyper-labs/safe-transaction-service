@@ -19,6 +19,79 @@ pub struct TransferRow {
     pub trace_address: Option<String>,      // for ether transfers from InternalTx
 }
 
+/// Filter parameters for transfer queries, matching Django's TransferListFilter.
+#[derive(Debug, Default)]
+pub struct TransferQueryFilter {
+    pub from_addr: Option<Vec<u8>>,
+    pub to_addr: Option<Vec<u8>>,
+    pub token_address: Option<Vec<u8>>,
+    pub transaction_hash: Option<Vec<u8>>,
+    pub block_number: Option<i64>,
+    pub block_number_gt: Option<i64>,
+    pub block_number_lt: Option<i64>,
+    pub execution_date_gte: Option<DateTime<Utc>>,
+    pub execution_date_lte: Option<DateTime<Utc>>,
+    pub execution_date_gt: Option<DateTime<Utc>>,
+    pub execution_date_lt: Option<DateTime<Utc>>,
+    pub value: Option<BigDecimal>,
+    pub value_gt: Option<BigDecimal>,
+    pub value_lt: Option<BigDecimal>,
+    pub erc20: Option<bool>,
+    pub erc721: Option<bool>,
+    pub ether: Option<bool>,
+}
+
+impl TransferQueryFilter {
+    /// Returns true if no filters are set (all fields are None).
+    pub fn is_empty(&self) -> bool {
+        self.from_addr.is_none()
+            && self.to_addr.is_none()
+            && self.token_address.is_none()
+            && self.transaction_hash.is_none()
+            && self.block_number.is_none()
+            && self.block_number_gt.is_none()
+            && self.block_number_lt.is_none()
+            && self.execution_date_gte.is_none()
+            && self.execution_date_lte.is_none()
+            && self.execution_date_gt.is_none()
+            && self.execution_date_lt.is_none()
+            && self.value.is_none()
+            && self.value_gt.is_none()
+            && self.value_lt.is_none()
+            && self.erc20.is_none()
+            && self.erc721.is_none()
+            && self.ether.is_none()
+    }
+
+    /// Determine which transfer types to include based on the type filters.
+    ///
+    /// Logic:
+    /// - If any type is set to `true`, only include those types.
+    /// - If a type is set to `false`, exclude it.
+    /// - If no type filters are set, include all.
+    fn included_types(&self) -> (bool, bool, bool) {
+        let any_true = self.erc20 == Some(true)
+            || self.erc721 == Some(true)
+            || self.ether == Some(true);
+
+        if any_true {
+            // Only include types explicitly set to true
+            (
+                self.erc20 == Some(true),
+                self.erc721 == Some(true),
+                self.ether == Some(true),
+            )
+        } else {
+            // Include all except those explicitly set to false
+            (
+                self.erc20 != Some(false),
+                self.erc721 != Some(false),
+                self.ether != Some(false),
+            )
+        }
+    }
+}
+
 /// Repository for unified transfer queries across ERC20, ERC721, and Ether transfers.
 pub struct TransferRepo<'a> {
     pub pool: &'a sqlx::PgPool,
@@ -120,6 +193,135 @@ FROM (
 ORDER BY timestamp DESC
 "#;
 
+/// Build a filtered UNION ALL SQL for transfers.
+///
+/// Each UNION ALL member uses the NULL-coalescing pattern: `AND ($N::type IS NULL OR column op $N)`.
+/// Filter params are bound as $2..$15 (shared across all members), with $1 = safe address.
+/// The `incoming_only` flag controls whether the base WHERE uses `"to" = $1` (incoming)
+/// or `_from = $1 OR "to" = $1` (all transfers).
+fn build_filtered_union_sql(filter: &TransferQueryFilter, incoming_only: bool) -> String {
+    let (include_erc20, include_erc721, include_ether) = filter.included_types();
+
+    let safe_clause_both = if incoming_only {
+        r#""to" = $1"#
+    } else {
+        r#"(_from = $1 OR "to" = $1)"#
+    };
+
+    let safe_clause_ether = if incoming_only {
+        r#""to" = $1"#
+    } else {
+        r#"("to" = $1 OR _from = $1)"#
+    };
+
+    // Common filter clauses for address/date/block filters
+    // $2 = from_addr, $3 = to_addr, $4 = token_address, $5 = transaction_hash
+    // $6 = block_number, $7 = block_number_gt, $8 = block_number_lt
+    // $9 = exec_date_gte, $10 = exec_date_lte, $11 = exec_date_gt, $12 = exec_date_lt
+    // $13 = value, $14 = value_gt, $15 = value_lt
+    let common_filters = r#"
+      AND ($2::bytea IS NULL OR _from = $2)
+      AND ($3::bytea IS NULL OR "to" = $3)
+      AND ($5::bytea IS NULL OR ethereum_tx_id = $5)
+      AND ($6::int8 IS NULL OR block_number = $6::int4)
+      AND ($7::int8 IS NULL OR block_number > $7::int4)
+      AND ($8::int8 IS NULL OR block_number < $8::int4)
+      AND ($9::timestamptz IS NULL OR timestamp >= $9)
+      AND ($10::timestamptz IS NULL OR timestamp <= $10)
+      AND ($11::timestamptz IS NULL OR timestamp > $11)
+      AND ($12::timestamptz IS NULL OR timestamp < $12)"#;
+
+    // token_address filter for ERC20/ERC721 (column = address)
+    let token_addr_filter = "\n      AND ($4::bytea IS NULL OR address = $4)";
+
+    // value filters for ERC20 and ETHER (ERC721 has no value)
+    let value_filters = r#"
+      AND ($13::numeric IS NULL OR value::numeric = $13)
+      AND ($14::numeric IS NULL OR value::numeric > $14)
+      AND ($15::numeric IS NULL OR value::numeric < $15)"#;
+
+    // No value filters placeholder (binds but always passes)
+    let no_value_filters = r#"
+      AND ($13::numeric IS NULL OR TRUE)
+      AND ($14::numeric IS NULL OR TRUE)
+      AND ($15::numeric IS NULL OR TRUE)"#;
+
+    // No token_address filter for ETHER (bind but always passes)
+    let no_token_addr_filter = "\n      AND ($4::bytea IS NULL OR TRUE)";
+
+    let mut members = Vec::new();
+
+    if include_erc20 {
+        members.push(format!(
+            r#"    SELECT 'ERC20_TRANSFER'::text AS transfer_type,
+           ethereum_tx_id, timestamp, block_number,
+           _from AS from_addr, "to" AS to_addr,
+           address AS token_address,
+           value::numeric AS value,
+           NULL::numeric AS token_id,
+           log_index,
+           NULL::text AS trace_address
+    FROM history_erc20transfer
+    WHERE {safe_clause_both}{common_filters}{token_addr_filter}{value_filters}"#
+        ));
+    }
+
+    if include_erc721 {
+        members.push(format!(
+            r#"    SELECT 'ERC721_TRANSFER'::text AS transfer_type,
+           ethereum_tx_id, timestamp, block_number,
+           _from AS from_addr, "to" AS to_addr,
+           address AS token_address,
+           NULL::numeric AS value,
+           token_id::numeric AS token_id,
+           log_index,
+           NULL::text AS trace_address
+    FROM history_erc721transfer
+    WHERE {safe_clause_both}{common_filters}{token_addr_filter}{no_value_filters}"#
+        ));
+    }
+
+    if include_ether {
+        members.push(format!(
+            r#"    SELECT 'ETHER_TRANSFER'::text AS transfer_type,
+           ethereum_tx_id, timestamp, block_number,
+           _from AS from_addr, "to" AS to_addr,
+           NULL::bytea AS token_address,
+           value::numeric AS value,
+           NULL::numeric AS token_id,
+           NULL::int4 AS log_index,
+           trace_address
+    FROM history_internaltx
+    WHERE {safe_clause_ether} AND value > 0 AND tx_type = 0 AND call_type = 0{common_filters}{no_token_addr_filter}{value_filters}"#
+        ));
+    }
+
+    if members.is_empty() {
+        // No types selected — return an empty result set
+        return r#"SELECT transfer_type, ethereum_tx_id, timestamp, block_number, from_addr, to_addr,
+       token_address, value, token_id, log_index, trace_address
+FROM (
+    SELECT 'ERC20_TRANSFER'::text AS transfer_type,
+           NULL::bytea AS ethereum_tx_id, NULL::timestamptz AS timestamp, NULL::int4 AS block_number,
+           NULL::bytea AS from_addr, NULL::bytea AS to_addr,
+           NULL::bytea AS token_address, NULL::numeric AS value, NULL::numeric AS token_id,
+           NULL::int4 AS log_index, NULL::text AS trace_address
+    WHERE FALSE
+) transfers
+ORDER BY timestamp DESC"#.to_string();
+    }
+
+    let union_body = members.join("\n    UNION ALL\n");
+    format!(
+        r#"SELECT transfer_type, ethereum_tx_id, timestamp, block_number, from_addr, to_addr,
+       token_address, value, token_id, log_index, trace_address
+FROM (
+{union_body}
+) transfers
+ORDER BY timestamp DESC"#
+    )
+}
+
 impl<'a> TransferRepo<'a> {
     /// Returns paginated transfers (ERC20 + ERC721 + Ether) for a Safe address.
     ///
@@ -144,6 +346,127 @@ impl<'a> TransferRepo<'a> {
 
         let rows = sqlx::query_as::<_, TransferRow>(&paginated_sql)
             .bind(safe)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(self.pool)
+            .await?;
+
+        Ok((count, rows))
+    }
+
+    /// Returns paginated transfers with filters applied.
+    ///
+    /// Filters are applied inside each UNION ALL member using the NULL-coalescing
+    /// pattern (`$N::type IS NULL OR column op $N`).
+    ///
+    /// Returns `(total_count, rows)`.
+    pub async fn list_for_safe_filtered(
+        &self,
+        safe: &[u8],
+        filter: &TransferQueryFilter,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(i64, Vec<TransferRow>), AppError> {
+        let union_sql = build_filtered_union_sql(filter, false);
+
+        let count_sql = format!("SELECT COUNT(*) FROM ({}) AS counted", union_sql);
+
+        let (count,): (i64,) = sqlx::query_as(&count_sql)
+            .bind(safe)
+            .bind(&filter.from_addr)
+            .bind(&filter.to_addr)
+            .bind(&filter.token_address)
+            .bind(&filter.transaction_hash)
+            .bind(&filter.block_number)
+            .bind(&filter.block_number_gt)
+            .bind(&filter.block_number_lt)
+            .bind(&filter.execution_date_gte)
+            .bind(&filter.execution_date_lte)
+            .bind(&filter.execution_date_gt)
+            .bind(&filter.execution_date_lt)
+            .bind(&filter.value)
+            .bind(&filter.value_gt)
+            .bind(&filter.value_lt)
+            .fetch_one(self.pool)
+            .await?;
+
+        let paginated_sql = format!("{} LIMIT $16 OFFSET $17", union_sql);
+
+        let rows = sqlx::query_as::<_, TransferRow>(&paginated_sql)
+            .bind(safe)
+            .bind(&filter.from_addr)
+            .bind(&filter.to_addr)
+            .bind(&filter.token_address)
+            .bind(&filter.transaction_hash)
+            .bind(&filter.block_number)
+            .bind(&filter.block_number_gt)
+            .bind(&filter.block_number_lt)
+            .bind(&filter.execution_date_gte)
+            .bind(&filter.execution_date_lte)
+            .bind(&filter.execution_date_gt)
+            .bind(&filter.execution_date_lt)
+            .bind(&filter.value)
+            .bind(&filter.value_gt)
+            .bind(&filter.value_lt)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(self.pool)
+            .await?;
+
+        Ok((count, rows))
+    }
+
+    /// Returns paginated incoming transfers with filters applied.
+    ///
+    /// Returns `(total_count, rows)`.
+    pub async fn incoming_for_safe_filtered(
+        &self,
+        safe: &[u8],
+        filter: &TransferQueryFilter,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(i64, Vec<TransferRow>), AppError> {
+        let union_sql = build_filtered_union_sql(filter, true);
+
+        let count_sql = format!("SELECT COUNT(*) FROM ({}) AS counted", union_sql);
+
+        let (count,): (i64,) = sqlx::query_as(&count_sql)
+            .bind(safe)
+            .bind(&filter.from_addr)
+            .bind(&filter.to_addr)
+            .bind(&filter.token_address)
+            .bind(&filter.transaction_hash)
+            .bind(&filter.block_number)
+            .bind(&filter.block_number_gt)
+            .bind(&filter.block_number_lt)
+            .bind(&filter.execution_date_gte)
+            .bind(&filter.execution_date_lte)
+            .bind(&filter.execution_date_gt)
+            .bind(&filter.execution_date_lt)
+            .bind(&filter.value)
+            .bind(&filter.value_gt)
+            .bind(&filter.value_lt)
+            .fetch_one(self.pool)
+            .await?;
+
+        let paginated_sql = format!("{} LIMIT $16 OFFSET $17", union_sql);
+
+        let rows = sqlx::query_as::<_, TransferRow>(&paginated_sql)
+            .bind(safe)
+            .bind(&filter.from_addr)
+            .bind(&filter.to_addr)
+            .bind(&filter.token_address)
+            .bind(&filter.transaction_hash)
+            .bind(&filter.block_number)
+            .bind(&filter.block_number_gt)
+            .bind(&filter.block_number_lt)
+            .bind(&filter.execution_date_gte)
+            .bind(&filter.execution_date_lte)
+            .bind(&filter.execution_date_gt)
+            .bind(&filter.execution_date_lt)
+            .bind(&filter.value)
+            .bind(&filter.value_gt)
+            .bind(&filter.value_lt)
             .bind(limit)
             .bind(offset)
             .fetch_all(self.pool)
@@ -200,6 +523,8 @@ impl<'a> TransferRepo<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn test_repo_is_importable() {
         let _ = std::marker::PhantomData::<super::TransferRepo<'_>>;
@@ -222,5 +547,122 @@ mod tests {
         };
         assert_eq!(row.transfer_type, "ERC20_TRANSFER");
         assert_eq!(row.ethereum_tx_id.len(), 32);
+    }
+
+    #[test]
+    fn test_transfer_query_filter_default_is_empty() {
+        let filter = TransferQueryFilter::default();
+        assert!(filter.is_empty());
+    }
+
+    #[test]
+    fn test_transfer_query_filter_not_empty_with_from() {
+        let filter = TransferQueryFilter {
+            from_addr: Some(vec![1u8; 20]),
+            ..Default::default()
+        };
+        assert!(!filter.is_empty());
+    }
+
+    #[test]
+    fn test_included_types_defaults_to_all() {
+        let filter = TransferQueryFilter::default();
+        let (erc20, erc721, ether) = filter.included_types();
+        assert!(erc20);
+        assert!(erc721);
+        assert!(ether);
+    }
+
+    #[test]
+    fn test_included_types_erc20_true_excludes_others() {
+        let filter = TransferQueryFilter {
+            erc20: Some(true),
+            ..Default::default()
+        };
+        let (erc20, erc721, ether) = filter.included_types();
+        assert!(erc20);
+        assert!(!erc721);
+        assert!(!ether);
+    }
+
+    #[test]
+    fn test_included_types_erc20_false_excludes_erc20() {
+        let filter = TransferQueryFilter {
+            erc20: Some(false),
+            ..Default::default()
+        };
+        let (erc20, erc721, ether) = filter.included_types();
+        assert!(!erc20);
+        assert!(erc721);
+        assert!(ether);
+    }
+
+    #[test]
+    fn test_included_types_multiple_true() {
+        let filter = TransferQueryFilter {
+            erc20: Some(true),
+            ether: Some(true),
+            ..Default::default()
+        };
+        let (erc20, erc721, ether) = filter.included_types();
+        assert!(erc20);
+        assert!(!erc721);
+        assert!(ether);
+    }
+
+    #[test]
+    fn test_build_filtered_union_sql_all_types() {
+        let filter = TransferQueryFilter::default();
+        let sql = build_filtered_union_sql(&filter, false);
+        assert!(sql.contains("ERC20_TRANSFER"), "must include ERC20");
+        assert!(sql.contains("ERC721_TRANSFER"), "must include ERC721");
+        assert!(sql.contains("ETHER_TRANSFER"), "must include ETHER");
+        assert!(sql.contains("UNION ALL"), "must have UNION ALL");
+    }
+
+    #[test]
+    fn test_build_filtered_union_sql_erc20_only() {
+        let filter = TransferQueryFilter {
+            erc20: Some(true),
+            ..Default::default()
+        };
+        let sql = build_filtered_union_sql(&filter, false);
+        assert!(sql.contains("ERC20_TRANSFER"), "must include ERC20");
+        assert!(!sql.contains("ERC721_TRANSFER"), "must NOT include ERC721");
+        assert!(!sql.contains("ETHER_TRANSFER"), "must NOT include ETHER");
+        assert!(!sql.contains("UNION ALL"), "no UNION ALL with single type");
+    }
+
+    #[test]
+    fn test_build_filtered_union_sql_ether_only() {
+        let filter = TransferQueryFilter {
+            ether: Some(true),
+            ..Default::default()
+        };
+        let sql = build_filtered_union_sql(&filter, false);
+        assert!(!sql.contains("ERC20_TRANSFER"), "must NOT include ERC20");
+        assert!(!sql.contains("ERC721_TRANSFER"), "must NOT include ERC721");
+        assert!(sql.contains("ETHER_TRANSFER"), "must include ETHER");
+    }
+
+    #[test]
+    fn test_build_filtered_union_sql_incoming_only() {
+        let filter = TransferQueryFilter::default();
+        let sql = build_filtered_union_sql(&filter, true);
+        // incoming_only uses "to" = $1 instead of (_from = $1 OR "to" = $1)
+        // The ERC20/ERC721 member should use "to" = $1
+        assert!(sql.contains(r#""to" = $1"#), "incoming must use to = $1");
+    }
+
+    #[test]
+    fn test_build_filtered_union_sql_no_types_selected() {
+        let filter = TransferQueryFilter {
+            erc20: Some(false),
+            erc721: Some(false),
+            ether: Some(false),
+            ..Default::default()
+        };
+        let sql = build_filtered_union_sql(&filter, false);
+        assert!(sql.contains("WHERE FALSE"), "empty result set when no types");
     }
 }
