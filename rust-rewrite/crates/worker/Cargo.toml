@@ -27,6 +27,7 @@ redis       = { workspace = true }
 common      = { workspace = true }
 indexer     = { workspace = true }
 tower       = { workspace = true }
+tikv-jemallocator = "0.6"
 reqwest     = { workspace = true }
 
 [dev-dependencies]

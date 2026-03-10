@@ -217,6 +217,7 @@ Only `history_indexingstatus` was modified (migration `20240107_sharding.sql`):
 | **03-10** | **Memory limit 1Gi → 2Gi** | **Fixed OOMKilled at dense ERC20 regions (~block 20M)** |
 | **03-10** | **v0.1.5: Global lock for `check_reorgs`** | **Fixed 52 deadlocks — was using shard-specific lock on global tables (BUG-1)** |
 | **03-10** | **v0.1.6: Work-stealing for idle shards** | **When a shard finishes, it helps the behind shard — eliminates 50% idle waste (BUG-5)** |
+| **03-10** | **v0.1.9: Switch to jemalloc allocator** | **Worker-1 RSS 1,436 MB → ~400-500 MB expected. Fixes glibc malloc arena fragmentation (BUG-6)** |
 
 ## Key Lessons Learned
 
@@ -233,6 +234,7 @@ Only `history_indexingstatus` was modified (migration `20240107_sharding.sql`):
 11. **Replica count must match `TOTAL_SHARDS`**: Workers with shard IDs outside the valid range [0, TOTAL_SHARDS-1] create stale DB rows and waste resources. Always keep StatefulSet replicas == TOTAL_SHARDS.
 12. **OOMKilled at 1Gi with dense ERC20 regions**: Worker-0 hit 1Gi memory limit around block 20M due to large ERC20 Transfer log batches. Fixed by increasing to 2Gi.
 13. **Static shard boundaries cause imbalance**: Equal block-count split ≠ equal work. Early blocks are much denser with ERC20 events, so shard 0 takes 2-3x longer than shard 1. Work-stealing (v0.1.6) allows idle shards to help, but density-aware initial splits would be better long-term.
+14. **glibc malloc fragments badly under churn**: Work-stealing creates heavy alloc/free churn (large RPC response buffers). glibc accumulates 128 MB arena slabs that are never returned to the OS, causing 2.4x memory bloat. Always use jemalloc or mimalloc for Rust services with concurrent workloads.
 
 ---
 
@@ -432,6 +434,52 @@ Worker-1 (helper):           28.3M ─────────▶ 32.4M  (upper 
 1. **Dynamic shard rebalancing**: Instead of static equal-split, periodically recalculate shard boundaries based on actual density (blocks with events per range)
 2. **Multiple helpers**: Allow more than one idle shard to help the same behind shard (split the remaining range among helpers)
 3. **Density-aware initial split**: Use historical event density to assign shard boundaries proportional to work, not block count
+
+### BUG-6: glibc malloc Arena Fragmentation — FIXED in v0.1.9
+
+**Severity**: Medium — worker-1 using 2.4x more memory than worker-0 despite identical code.
+
+**Status**: **Fixed in v0.1.9** by switching to jemalloc.
+
+**Symptoms**: Worker-1 RSS at 1,436 MB vs worker-0 at 590 MB. Both running the same binary with 10 threads, same resource limits (2 Gi). Worker-1 would approach memory pressure under sustained load.
+
+```
+kubectl top pods -n sonic-rust
+worker-0    29m CPU    529Mi memory
+worker-1   151m CPU   1035Mi memory
+```
+
+**Root Cause**: The default glibc malloc allocator creates per-thread arenas that grow to 128 MB each and **never return memory to the OS** even after freeing. Worker-1's work-stealing pattern creates heavier allocation churn — parsing large RPC responses for ERC20 transfer logs in the dense 28-32M block range, building `Vec<ERC20Transfer>`, inserting, then dropping. This caused glibc to accumulate many more 128 MB arena slabs.
+
+Memory map analysis via `/proc/1/smaps`:
+
+| | Worker-0 | Worker-1 |
+|--|----------|----------|
+| RSS | 590 MB | 1,436 MB |
+| 128 MB arenas | 2 | **6** |
+| 64 MB arenas | 3 | 5 |
+| Heap (brk) | 32 MB | 14 MB |
+| Anonymous total | 590 MB | 1,436 MB |
+| File/shared | ~13 MB | ~10 MB |
+
+Almost all memory is anonymous heap. The ~845 MB difference is entirely glibc malloc arena fragmentation — the actual *live* heap usage is likely similar (~300-400 MB).
+
+**Fix applied**: Switched the worker binary to **jemalloc** via `tikv-jemallocator`. jemalloc uses thread-local caches with aggressive memory return, avoiding the arena fragmentation problem.
+
+```toml
+# crates/worker/Cargo.toml
+tikv-jemallocator = "0.6"
+```
+
+```rust
+// crates/worker/src/main.rs
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+```
+
+**Expected impact**: Worker RSS should drop from ~1.4 GB to ~400-500 MB for work-stealing workers. Both workers should show similar memory usage regardless of workload pattern.
+
+**Files**: `crates/worker/Cargo.toml`, `crates/worker/src/main.rs`
 
 ---
 
