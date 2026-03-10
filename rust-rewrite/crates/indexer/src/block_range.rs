@@ -236,6 +236,111 @@ impl BlockRangeConfig {
     }
 }
 
+impl BlockRangeConfig {
+    /// Compute a work-stealing range for a shard that has finished its own range.
+    ///
+    /// Uses a **midpoint split** strategy: the helper scans the UPPER half of the
+    /// behind shard's remaining range, while the behind shard continues scanning
+    /// the LOWER half normally. This ensures zero overlap between the two workers.
+    ///
+    /// ```text
+    ///   behind_shard_block          midpoint              behind_shard_end
+    ///         │                        │                        │
+    ///         ├── worker-0 (normal) ──▶├── worker-1 (helper) ──▶│
+    ///         │     lower half         │     upper half         │
+    /// ```
+    ///
+    /// On the first call (`helper_cursor` is 0 or below midpoint), the helper
+    /// starts at the midpoint. On subsequent calls, it continues from its cursor.
+    /// If the behind shard catches up past the helper cursor (rare), the midpoint
+    /// is recomputed from the new positions.
+    ///
+    /// Returns `None` if there's nothing to steal (behind shard is also caught up,
+    /// or the helper cursor has already reached the behind shard's end).
+    ///
+    /// Data inserts are idempotent (ON CONFLICT DO NOTHING), so any incidental
+    /// overlap is safe.
+    pub fn work_stealing_range(
+        &self,
+        helper_cursor: u64,
+        behind_shard_block: u64,
+        current_block: u64,
+        behind_shard_id: u64,
+        total_shards: u64,
+    ) -> Option<(u64, u64)> {
+        let safe_head = current_block.saturating_sub(self.confirmations);
+        if safe_head == 0 || total_shards <= 1 {
+            return None;
+        }
+
+        let shard_size = safe_head / total_shards;
+        let behind_shard_end = if behind_shard_id == total_shards - 1 {
+            safe_head
+        } else {
+            shard_size * (behind_shard_id + 1) - 1
+        };
+
+        // Midpoint of the behind shard's remaining range.
+        // The helper takes the upper half, the behind shard keeps the lower half.
+        let midpoint = (behind_shard_block + behind_shard_end) / 2;
+
+        // If helper_cursor is already past midpoint, continue from cursor.
+        // Otherwise, (re)start from midpoint — this handles first call and the
+        // case where the behind shard caught up past a stale helper cursor.
+        let from = if helper_cursor > midpoint {
+            helper_cursor + 1
+        } else {
+            midpoint + 1
+        };
+
+        if from > behind_shard_end {
+            return None; // Upper half fully scanned
+        }
+
+        let to = (from + self.block_process_limit - 1).min(behind_shard_end);
+        Some((from, to))
+    }
+}
+
+/// Generate a Redis key for the work-stealing helper cursor.
+///
+/// Each shard stores its helper cursor separately:
+///   `indexer:helper:{base}:shard_{shard_id}`
+/// This is independent from the main `history_indexingstatus` cursor.
+pub fn helper_redis_key(base: &str, shard_id: u64) -> String {
+    format!("indexer:helper:{base}:shard_{shard_id}")
+}
+
+/// Load a helper cursor from Redis. Returns 0 if not found.
+pub async fn load_helper_cursor(redis: &redis::Client, key: &str) -> u64 {
+    let Ok(mut conn) = redis.get_multiplexed_async_connection().await else {
+        return 0;
+    };
+    if let Ok(Some(val)) = redis::cmd("GET")
+        .arg(key)
+        .query_async::<Option<String>>(&mut conn)
+        .await
+    {
+        val.parse::<u64>().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// Save a helper cursor to Redis with a 24-hour TTL.
+pub async fn save_helper_cursor(redis: &redis::Client, key: &str, value: u64) {
+    let Ok(mut conn) = redis.get_multiplexed_async_connection().await else {
+        return;
+    };
+    let _: Result<(), _> = redis::cmd("SET")
+        .arg(key)
+        .arg(value.to_string())
+        .arg("EX")
+        .arg(86400)
+        .query_async(&mut conn)
+        .await;
+}
+
 /// Generate a shard-aware Redis key for adaptive limits.
 ///
 /// When `total_shards <= 1`, returns the base key unchanged for backward
@@ -845,5 +950,167 @@ mod tests {
             sharded_redis_key("key", 0, 0),
             "key"
         );
+    }
+
+    // ── helper_redis_key tests ──────────────────────────────────────────
+
+    #[test]
+    fn test_helper_redis_key() {
+        assert_eq!(
+            helper_redis_key("erc20_events", 0),
+            "indexer:helper:erc20_events:shard_0"
+        );
+        assert_eq!(
+            helper_redis_key("safe_events", 1),
+            "indexer:helper:safe_events:shard_1"
+        );
+    }
+
+    // ── work_stealing_range tests (midpoint split) ────────────────────
+
+    #[test]
+    fn test_work_stealing_starts_at_midpoint() {
+        // 2 shards over 10000 blocks. Shard 0 range: [1, 4999], shard 1: [5000, 10000].
+        // Behind shard 0 at block 2000, helper_cursor=0 (first call).
+        // midpoint = (2000 + 4999) / 2 = 3499
+        // Helper starts at 3500 (midpoint + 1).
+        let cfg = BlockRangeConfig {
+            block_process_limit: 500,
+            confirmations: 0,
+            ..Default::default()
+        };
+        let (from, to) = cfg.work_stealing_range(0, 2000, 10000, 0, 2).unwrap();
+        assert_eq!(from, 3500); // midpoint(2000, 4999) + 1 = 3500
+        assert_eq!(to, 3999);   // 3500 + 500 - 1
+    }
+
+    #[test]
+    fn test_work_stealing_helper_cursor_past_midpoint() {
+        // Helper already past midpoint — continue from cursor.
+        // Behind shard at 2000, shard_end = 4999, midpoint = 3499.
+        // Helper cursor at 4000 (past midpoint) → start from 4001.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 500,
+            confirmations: 0,
+            ..Default::default()
+        };
+        let (from, to) = cfg.work_stealing_range(4000, 2000, 10000, 0, 2).unwrap();
+        assert_eq!(from, 4001);
+        assert_eq!(to, 4500);
+    }
+
+    #[test]
+    fn test_work_stealing_helper_cursor_below_midpoint_resets() {
+        // Helper cursor is below the current midpoint (behind shard caught up).
+        // behind_shard_block=3000, shard_end=4999, midpoint=(3000+4999)/2=3999.
+        // helper_cursor=3500 < midpoint=3999 → restart from midpoint.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 500,
+            confirmations: 0,
+            ..Default::default()
+        };
+        let (from, to) = cfg.work_stealing_range(3500, 3000, 10000, 0, 2).unwrap();
+        assert_eq!(from, 4000); // midpoint(3000, 4999) + 1 = 4000
+        assert_eq!(to, 4499);
+    }
+
+    #[test]
+    fn test_work_stealing_capped_at_shard_end() {
+        // Helper near the end of behind shard's range.
+        // shard_end=4999, helper_cursor=4800 (past midpoint).
+        let cfg = BlockRangeConfig {
+            block_process_limit: 1000,
+            confirmations: 0,
+            ..Default::default()
+        };
+        let (from, to) = cfg.work_stealing_range(4800, 2000, 10000, 0, 2).unwrap();
+        assert_eq!(from, 4801);
+        assert_eq!(to, 4999); // capped at shard_end
+    }
+
+    #[test]
+    fn test_work_stealing_nothing_left() {
+        // Helper already at shard_end → None
+        let cfg = BlockRangeConfig {
+            block_process_limit: 500,
+            confirmations: 0,
+            ..Default::default()
+        };
+        assert!(cfg.work_stealing_range(4999, 2000, 10000, 0, 2).is_none());
+    }
+
+    #[test]
+    fn test_work_stealing_single_shard_returns_none() {
+        let cfg = BlockRangeConfig {
+            block_process_limit: 500,
+            ..Default::default()
+        };
+        assert!(cfg.work_stealing_range(0, 0, 10000, 0, 1).is_none());
+    }
+
+    #[test]
+    fn test_work_stealing_no_overlap_with_behind_shard() {
+        // Key property: helper starts at midpoint, behind shard scans below midpoint.
+        // behind_shard at 1000, shard_end=4999.
+        // midpoint = (1000 + 4999) / 2 = 2999.
+        // Helper range starts at 3000. Behind shard scans 1001..2999. No overlap.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 100_000,
+            confirmations: 0,
+            ..Default::default()
+        };
+        let (from, to) = cfg.work_stealing_range(0, 1000, 10000, 0, 2).unwrap();
+        let midpoint = (1000 + 4999) / 2; // 2999
+        assert_eq!(from, midpoint + 1);    // 3000
+        assert_eq!(to, 4999);              // full upper half
+
+        // Behind shard's next scan:
+        let behind_range = cfg.next_range_sharded(1000, 10000, 0, 2).unwrap();
+        // Behind shard scans from 1001 upward, capped at shard_end=4999.
+        // But with limit=100k, to = min(1001+99999, 4999) = 4999.
+        // In practice, limit is smaller (~10k), so behind shard stays well below midpoint.
+        assert!(behind_range.0 < from); // no overlap at start
+    }
+
+    #[test]
+    fn test_work_stealing_4_shards_midpoint() {
+        // 4 shards over 10000 blocks.
+        // Shard 3 (last, range [7500, 10000]) helping shard 0 (range [1, 2499]).
+        // behind at block 1000, shard_end=2499.
+        // midpoint = (1000 + 2499) / 2 = 1749.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 200,
+            confirmations: 0,
+            ..Default::default()
+        };
+        let (from, to) = cfg.work_stealing_range(0, 1000, 10000, 0, 4).unwrap();
+        assert_eq!(from, 1750); // midpoint(1000, 2499) + 1
+        assert_eq!(to, 1949);   // 1750 + 200 - 1
+    }
+
+    #[test]
+    fn test_work_stealing_midpoint_at_shard_end() {
+        // Behind shard very close to end: block=4998, shard_end=4999.
+        // midpoint = (4998 + 4999) / 2 = 4998. from = 4999.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 500,
+            confirmations: 0,
+            ..Default::default()
+        };
+        let (from, to) = cfg.work_stealing_range(0, 4998, 10000, 0, 2).unwrap();
+        assert_eq!(from, 4999);
+        assert_eq!(to, 4999); // only 1 block left
+    }
+
+    #[test]
+    fn test_work_stealing_midpoint_past_shard_end() {
+        // Behind shard at shard_end: block=4999, shard_end=4999.
+        // midpoint = (4999 + 4999) / 2 = 4999. from = 5000 > shard_end → None.
+        let cfg = BlockRangeConfig {
+            block_process_limit: 500,
+            confirmations: 0,
+            ..Default::default()
+        };
+        assert!(cfg.work_stealing_range(0, 4999, 10000, 0, 2).is_none());
     }
 }

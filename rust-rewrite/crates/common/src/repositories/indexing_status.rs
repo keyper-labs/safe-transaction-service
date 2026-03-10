@@ -124,6 +124,27 @@ impl<'a> IndexingStatusRepo<'a> {
         Ok(result.rows_affected())
     }
 
+    /// Find the shard with the minimum (furthest-behind) block cursor for a given indexing type.
+    ///
+    /// Returns `(shard_id, block_number)` of the most-behind shard, excluding the given shard.
+    /// Used by work-stealing: when a shard finishes its own range, it helps the most-behind shard.
+    pub async fn find_most_behind_shard(
+        &self,
+        indexing_type: i32,
+        exclude_shard_id: i64,
+    ) -> Result<Option<(i64, i64)>, sqlx::Error> {
+        let row: Option<(i32, i32)> = sqlx::query_as(
+            "SELECT shard_id, block_number FROM history_indexingstatus \
+             WHERE indexing_type = $1 AND shard_id != $2 \
+             ORDER BY block_number ASC LIMIT 1",
+        )
+        .bind(indexing_type)
+        .bind(exclude_shard_id as i32)
+        .fetch_optional(self.pool)
+        .await?;
+        Ok(row.map(|(s, b)| (s as i64, b as i64)))
+    }
+
     /// Reset block cursors across ALL shards for a given indexing type.
     ///
     /// Used by reorg detection which must reset all shards, not just the current one.

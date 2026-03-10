@@ -9,7 +9,7 @@ use apalis::prelude::Data;
 use common::config::AppConfig;
 use common::lock::{DistributedLock, sharded_lock_name};
 use common::repositories::indexing_status::IndexingStatusRepo;
-use indexer::block_range::{AdaptiveThresholds, BlockRangeConfig, sharded_redis_key};
+use indexer::block_range::{AdaptiveThresholds, BlockRangeConfig, sharded_redis_key, helper_redis_key, load_helper_cursor, save_helper_cursor};
 use indexer::cache::{BlockTimestampCache, ProcessedLogCache, SafeAddressCache};
 use indexer::indexers::erc20::Erc20EventsIndexer;
 use indexer::indexers::internal_tx::InternalTxIndexer;
@@ -160,9 +160,50 @@ pub async fn index_safe_events(
             config.block_process_limit = config.block_process_limit.min(state.config.shard_initial_batch);
         }
 
-        let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
-            tracing::debug!("index_safe_events: already up to date");
-            return Ok(());
+        // Determine if we scan our own range or help another shard (work-stealing).
+        // Work-stealing triggers when: (a) next_range_sharded returns None, or
+        // (b) the returned range is tiny (at chain head) and another shard is behind.
+        let (from, to, is_helping) = 'range: {
+            let normal_range = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards);
+
+            // Check if we should try work-stealing.
+            let should_try_steal = state.config.total_shards > 1 && match normal_range {
+                None => true,
+                Some((f, t)) => (t - f + 1) <= config.updated_blocks_behind,
+            };
+
+            if should_try_steal {
+                let behind = repo.find_most_behind_shard(1, shard_id)
+                    .await
+                    .map_err(|e| format!("failed to find behind shard: {e}"))?;
+
+                if let Some((behind_shard_id, behind_block)) = behind {
+                    let helper_key = helper_redis_key("safe_events", state.config.worker_shard_id);
+                    let helper_cursor = load_helper_cursor(&state.redis, &helper_key).await;
+
+                    if let Some((sf, st)) = config.work_stealing_range(
+                        helper_cursor, behind_block as u64, current_block,
+                        behind_shard_id as u64, state.config.total_shards,
+                    ) {
+                        tracing::info!(
+                            from = sf, to = st,
+                            behind_shard = behind_shard_id, behind_block, helper_cursor,
+                            "index_safe_events: work-stealing from shard {}",
+                            behind_shard_id
+                        );
+                        break 'range (sf, st, true);
+                    }
+                }
+            }
+
+            // No work-stealing available — use normal range or return.
+            match normal_range {
+                Some((f, t)) => (f, t, false),
+                None => {
+                    tracing::debug!("index_safe_events: already up to date");
+                    return Ok(());
+                }
+            }
         };
 
         let start = std::time::Instant::now();
@@ -178,15 +219,18 @@ pub async fn index_safe_events(
             let mut tx = state.pool.begin().await
                 .map_err(|e| format!("failed to begin transaction: {e}"))?;
 
-            // Defensive: re-check progress inside the transaction with a row lock
-            // to prevent duplicate processing if two cron ticks race.
-            let db_block = IndexingStatusRepo::get_block_number_for_update(&mut *tx, 1, shard_id)
-                .await
-                .map_err(|e| format!("failed to re-check safe events block: {e}"))?
-                .unwrap_or(0) as u64;
-            if db_block >= from {
-                tracing::warn!(from, to, db_block, "index_safe_events: range already processed, skipping duplicate");
-                return Ok(());
+            if !is_helping {
+                // Defensive: re-check progress inside the transaction with a row lock
+                // to prevent duplicate processing if two cron ticks race.
+                // Skip for work-stealing since we don't touch the DB cursor.
+                let db_block = IndexingStatusRepo::get_block_number_for_update(&mut *tx, 1, shard_id)
+                    .await
+                    .map_err(|e| format!("failed to re-check safe events block: {e}"))?
+                    .unwrap_or(0) as u64;
+                if db_block >= from {
+                    tracing::warn!(from, to, db_block, "index_safe_events: range already processed, skipping duplicate");
+                    return Ok(());
+                }
             }
 
             // Fetch block timestamps per unique block number, checking in-memory cache first.
@@ -216,10 +260,16 @@ pub async fn index_safe_events(
                 processed += 1;
             }
 
-            // Advance scan progress so the next run continues where we left off.
-            IndexingStatusRepo::upsert_block_number_with_executor(&mut *tx, 1, shard_id, (to + 1) as i64)
-                .await
-                .map_err(|e| format!("failed to update safe events scan progress: {e}"))?;
+            if is_helping {
+                // Work-stealing: advance helper cursor in Redis (not the main DB cursor).
+                let helper_key = helper_redis_key("safe_events", state.config.worker_shard_id);
+                save_helper_cursor(&state.redis, &helper_key, to).await;
+            } else {
+                // Normal scan: advance the main DB cursor.
+                IndexingStatusRepo::upsert_block_number_with_executor(&mut *tx, 1, shard_id, (to + 1) as i64)
+                    .await
+                    .map_err(|e| format!("failed to update safe events scan progress: {e}"))?;
+            }
 
             tx.commit().await
                 .map_err(|e| format!("failed to commit transaction: {e}"))?;
@@ -233,7 +283,8 @@ pub async fn index_safe_events(
             });
             config.save_adaptive_limit(&state.redis, &redis_key).await;
 
-            tracing::info!(from, to, logs = logs.len(), processed, elapsed_ms, new_limit = config.block_process_limit, "index_safe_events: completed scan");
+            let mode = if is_helping { "work-stealing" } else { "normal" };
+            tracing::info!(from, to, logs = logs.len(), processed, elapsed_ms, new_limit = config.block_process_limit, mode, "index_safe_events: completed scan");
             Ok(())
         }.await;
 
@@ -302,9 +353,48 @@ pub async fn index_erc20_events(
             config.block_process_limit = config.block_process_limit.min(state.config.shard_initial_batch);
         }
 
-        let Some((from, to)) = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards) else {
-            tracing::debug!("index_erc20_events: already up to date");
-            return Ok(());
+        // Determine if we scan our own range or help another shard (work-stealing).
+        // Work-stealing triggers when: (a) next_range_sharded returns None, or
+        // (b) the returned range is tiny (at chain head) and another shard is behind.
+        let (from, to, is_helping) = 'range: {
+            let normal_range = config.next_range_sharded(last_scanned, current_block, state.config.worker_shard_id, state.config.total_shards);
+
+            let should_try_steal = state.config.total_shards > 1 && match normal_range {
+                None => true,
+                Some((f, t)) => (t - f + 1) <= config.updated_blocks_behind,
+            };
+
+            if should_try_steal {
+                let behind = repo.find_most_behind_shard(0, shard_id)
+                    .await
+                    .map_err(|e| format!("failed to find behind shard: {e}"))?;
+
+                if let Some((behind_shard_id, behind_block)) = behind {
+                    let helper_key = helper_redis_key("erc20_events", state.config.worker_shard_id);
+                    let helper_cursor = load_helper_cursor(&state.redis, &helper_key).await;
+
+                    if let Some((sf, st)) = config.work_stealing_range(
+                        helper_cursor, behind_block as u64, current_block,
+                        behind_shard_id as u64, state.config.total_shards,
+                    ) {
+                        tracing::info!(
+                            from = sf, to = st,
+                            behind_shard = behind_shard_id, behind_block, helper_cursor,
+                            "index_erc20_events: work-stealing from shard {}",
+                            behind_shard_id
+                        );
+                        break 'range (sf, st, true);
+                    }
+                }
+            }
+
+            match normal_range {
+                Some((f, t)) => (f, t, false),
+                None => {
+                    tracing::debug!("index_erc20_events: already up to date");
+                    return Ok(());
+                }
+            }
         };
 
         let start = std::time::Instant::now();
@@ -332,10 +422,16 @@ pub async fn index_erc20_events(
                 .await
                 .map_err(|e| e.to_string())?;
 
-            // Update the indexing status so the next run picks up where we left off.
-            repo.upsert_block_number(0, shard_id, (to + 1) as i64)
-                .await
-                .map_err(|e| format!("failed to update erc20 scan progress: {e}"))?;
+            if is_helping {
+                // Work-stealing: advance helper cursor in Redis (not the main DB cursor).
+                let helper_key = helper_redis_key("erc20_events", state.config.worker_shard_id);
+                save_helper_cursor(&state.redis, &helper_key, to).await;
+            } else {
+                // Normal scan: advance the main DB cursor.
+                repo.upsert_block_number(0, shard_id, (to + 1) as i64)
+                    .await
+                    .map_err(|e| format!("failed to update erc20 scan progress: {e}"))?;
+            }
 
             let elapsed_ms = start.elapsed().as_millis() as u64;
             config.adjust_limit_with_thresholds(elapsed_ms, &AdaptiveThresholds {
@@ -346,7 +442,8 @@ pub async fn index_erc20_events(
             });
             config.save_adaptive_limit(&state.redis, &redis_key).await;
 
-            tracing::info!(from, to, inserted, elapsed_ms, new_limit = config.block_process_limit, "index_erc20_events: completed scan");
+            let mode = if is_helping { "work-stealing" } else { "normal" };
+            tracing::info!(from, to, inserted, elapsed_ms, new_limit = config.block_process_limit, mode, "index_erc20_events: completed scan");
             Ok(())
         }.await;
 
@@ -490,10 +587,12 @@ pub async fn check_reorgs(
     _job: CheckReorgsJob,
     state: Data<WorkerState>,
 ) -> Result<(), String> {
-    let lock_name = sharded_lock_name("check_reorgs", state.config.worker_shard_id, state.config.total_shards);
+    // Global lock — check_reorgs operates on shared tables (history_ethereumblock)
+    // with no shard-specific filtering, so only one worker should run it at a time.
+    // Using a sharded lock caused deadlocks when multiple workers ran concurrently (BUG-1).
     let lock = DistributedLock::new(
         state.redis.clone(),
-        &lock_name,
+        "check_reorgs",
         Duration::from_secs(state.config.task_lock_timeout_secs),
     );
     let result = lock.run_exclusive(|| async {
