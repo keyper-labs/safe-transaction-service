@@ -105,6 +105,21 @@ impl TxProcessorService {
                     itx_id = decoded.internal_tx_id,
                     "no SafeLastStatus and no setup processed yet, marking as processed without state update"
                 );
+
+                // Module transactions don't need Safe state — insert them even
+                // when we have no SafeLastStatus yet (mirrors Django which always
+                // creates the ModuleTransaction row regardless of state).
+                let is_module_tx = decoded.function_name == "execTransactionFromModule"
+                    || decoded.function_name == "execTransactionFromModuleReturnData";
+                if is_module_tx {
+                    if let Err(e) = insert_module_tx(&self.pool, decoded, safe_address).await {
+                        warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e, "failed to insert ModuleTransaction (no state)");
+                    }
+                    if let Err(e) = insert_relevant_tx(&self.pool, decoded.internal_tx_id, safe_address).await {
+                        warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e, "failed to insert SafeRelevantTransaction (no state)");
+                    }
+                }
+
                 itd_repo.mark_processed(decoded.internal_tx_id).await?;
                 continue;
             }
