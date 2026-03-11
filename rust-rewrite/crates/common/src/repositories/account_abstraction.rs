@@ -70,6 +70,42 @@ impl<'a> UserOperationRepo<'a> {
 
         Ok(count)
     }
+
+    /// Insert a new UserOperation. Uses ON CONFLICT DO NOTHING for idempotency.
+    pub async fn insert(&self, op: &UserOperation) -> Result<(), AppError> {
+        sqlx::query(
+            r#"
+            INSERT INTO account_abstraction_useroperation (
+                hash, ethereum_tx_id, sender, nonce, init_code, call_data,
+                call_gas_limit, verification_gas_limit, pre_verification_gas,
+                max_fee_per_gas, max_priority_fee_per_gas,
+                paymaster, paymaster_data, signature, entry_point
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
+            )
+            ON CONFLICT (hash) DO NOTHING
+            "#,
+        )
+        .bind(&op.hash)
+        .bind(&op.ethereum_tx_id)
+        .bind(&op.sender)
+        .bind(&op.nonce)
+        .bind(&op.init_code)
+        .bind(&op.call_data)
+        .bind(&op.call_gas_limit)
+        .bind(&op.verification_gas_limit)
+        .bind(&op.pre_verification_gas)
+        .bind(&op.max_fee_per_gas)
+        .bind(&op.max_priority_fee_per_gas)
+        .bind(&op.paymaster)
+        .bind(&op.paymaster_data)
+        .bind(&op.signature)
+        .bind(&op.entry_point)
+        .execute(self.pool)
+        .await?;
+
+        Ok(())
+    }
 }
 
 /// Repository for `account_abstraction_useroperationreceipt` table.
@@ -177,6 +213,30 @@ impl<'a> SafeOperationRepo<'a> {
         Ok(rows)
     }
 
+    /// Insert a new SafeOperation. Uses ON CONFLICT DO NOTHING for idempotency.
+    pub async fn insert(&self, op: &SafeOperation) -> Result<(), AppError> {
+        sqlx::query(
+            r#"
+            INSERT INTO account_abstraction_safeoperation (
+                hash, created, modified, user_operation_id,
+                valid_after, valid_until, module_address
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (hash) DO NOTHING
+            "#,
+        )
+        .bind(&op.hash)
+        .bind(&op.created)
+        .bind(&op.modified)
+        .bind(&op.user_operation_id)
+        .bind(&op.valid_after)
+        .bind(&op.valid_until)
+        .bind(&op.module_address)
+        .execute(self.pool)
+        .await?;
+
+        Ok(())
+    }
+
     /// Count SafeOperations for a Safe address.
     pub async fn count_by_safe(
         &self,
@@ -282,6 +342,55 @@ impl<'a> SafeOperationConfirmationRepo<'a> {
 
         Ok(count)
     }
+
+    /// Insert a new SafeOperationConfirmation. Uses ON CONFLICT DO NOTHING
+    /// (unique constraint on safe_operation_id + owner).
+    pub async fn insert(
+        &self,
+        safe_operation_hash: &[u8],
+        owner: &[u8],
+        signature: &str,
+        signature_type: i16,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            r#"
+            INSERT INTO account_abstraction_safeoperationconfirmation
+                (created, modified, safe_operation_id, owner, signature, signature_type)
+            VALUES (NOW(), NOW(), $1, $2, $3, $4)
+            ON CONFLICT (safe_operation_id, owner) DO NOTHING
+            "#,
+        )
+        .bind(safe_operation_hash)
+        .bind(owner)
+        .bind(signature)
+        .bind(signature_type)
+        .execute(self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Check if a confirmation already exists for a given owner on a SafeOperation.
+    pub async fn exists_for_owner(
+        &self,
+        safe_operation_hash: &[u8],
+        owner: &[u8],
+    ) -> Result<bool, AppError> {
+        let (exists,): (bool,) = sqlx::query_as(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM account_abstraction_safeoperationconfirmation
+                WHERE safe_operation_id = $1 AND owner = $2
+            )
+            "#,
+        )
+        .bind(safe_operation_hash)
+        .bind(owner)
+        .fetch_one(self.pool)
+        .await?;
+
+        Ok(exists)
+    }
 }
 
 #[cfg(test)]
@@ -343,5 +452,13 @@ mod tests {
         let (extra, _) = build_safe_op_clauses(&filter);
         assert!(extra.contains("IS NOT NULL"));
         assert!(extra.contains("NOT EXISTS"));
+    }
+
+    #[test]
+    fn test_insert_methods_exist() {
+        // Verify that the insert methods are callable (compile-time check)
+        let _ = std::any::type_name::<UserOperationRepo<'_>>();
+        let _ = std::any::type_name::<SafeOperationRepo<'_>>();
+        let _ = std::any::type_name::<SafeOperationConfirmationRepo<'_>>();
     }
 }

@@ -260,6 +260,18 @@ pub async fn index_safe_events(
                 processed += 1;
             }
 
+            // Advance master copy tx_block_number to match scan progress.
+            // Mirrors Python SafeEventsIndexer which updates SafeMasterCopy.tx_block_number
+            // after each cycle via the EthereumIndexer base class.
+            sqlx::query(
+                "UPDATE history_safemastercopy SET tx_block_number = $1 \
+                 WHERE l2 = true AND tx_block_number < $1",
+            )
+            .bind((to + 1) as i32)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("failed to update master copy tx_block_number: {e}"))?;
+
             if is_helping {
                 // Work-stealing: advance helper cursor in Redis (not the main DB cursor).
                 let helper_key = helper_redis_key("safe_events", state.config.worker_shard_id);
@@ -781,12 +793,16 @@ pub async fn check_sync_status(
         }
     }
 
-    // Check ERC20/721 indexing status (indexing_type = 0)
-    let shard_id = state.config.worker_shard_id as i64;
-    let repo = IndexingStatusRepo { pool: &state.pool };
-    let erc20_block = repo.get_block_number(0, shard_id)
-        .await
-        .map_err(|e| format!("check_sync_status: failed to query erc20 status: {e}"))?;
+    // Check ERC20/721 indexing status (indexing_type = 0).
+    // Use MAX across all shards — with sharding, each shard only covers a portion
+    // of the chain. The highest shard tracks chain head.
+    let erc20_block: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(block_number)::bigint FROM history_indexingstatus WHERE indexing_type = 0",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| format!("check_sync_status: failed to query erc20 status: {e}"))?
+    .flatten();
 
     if let Some(erc) = erc20_block {
         if (erc as u64) < reference_block {
@@ -800,10 +816,15 @@ pub async fn check_sync_status(
         }
     }
 
-    // Check Safe events indexing status (indexing_type = 1)
-    let safe_events_block = repo.get_block_number(1, shard_id)
-        .await
-        .map_err(|e| format!("check_sync_status: failed to query safe events status: {e}"))?;
+    // Check Safe events indexing status (indexing_type = 1).
+    // Use MAX across all shards for the same reason.
+    let safe_events_block: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(block_number)::bigint FROM history_indexingstatus WHERE indexing_type = 1",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| format!("check_sync_status: failed to query safe events status: {e}"))?
+    .flatten();
 
     if let Some(seb) = safe_events_block {
         if (seb as u64) < reference_block {

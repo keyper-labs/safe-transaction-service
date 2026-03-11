@@ -482,6 +482,131 @@ pub async fn delete_delegate(
     }
 }
 
+// ── Per-Safe delegate deletion ────────────────────────────────────────────────
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteSafeDelegateBody {
+    pub delegator: String,
+    pub signature: String,
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/safes/{address}/delegates/{delegate_address}/",
+    tag = "delegates",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+        ("delegate_address" = String, Path, description = "Delegate address"),
+    ),
+    request_body = DeleteSafeDelegateBody,
+    responses(
+        (status = 204, description = "Delegate deleted"),
+        (status = 404, description = "Delegate not found"),
+        (status = 422, description = "Invalid address or signature"),
+    )
+)]
+pub async fn delete_safe_delegate(
+    State(state): State<AppState>,
+    Path((address, delegate_address)): Path<(String, String)>,
+    Json(body): Json<DeleteSafeDelegateBody>,
+) -> impl IntoResponse {
+    let safe_bytes = match parse_address(&address) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Checksum address validation failed",
+                vec![serde_json::Value::String(address)],
+            )
+            .into_response()
+        }
+    };
+    let delegate_bytes = match parse_address(&delegate_address) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Checksum address validation failed",
+                vec![serde_json::Value::String(delegate_address)],
+            )
+            .into_response()
+        }
+    };
+    let delegator_bytes = match parse_address(&body.delegator) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Invalid delegator address",
+                vec![serde_json::Value::String(body.delegator)],
+            )
+            .into_response()
+        }
+    };
+
+    // Validate signature: delegator signs the delegate address
+    let sig_str = body
+        .signature
+        .strip_prefix("0x")
+        .unwrap_or(&body.signature);
+    if sig_str.len() != 130 {
+        return code_error(
+            22,
+            "Signature must be 65 bytes (130 hex chars)",
+            vec![],
+        )
+        .into_response();
+    }
+    {
+        let mut sig_bytes = vec![0u8; 65];
+        for (i, chunk) in sig_str.as_bytes().chunks(2).enumerate() {
+            if let Ok(b) =
+                u8::from_str_radix(std::str::from_utf8(chunk).unwrap_or("zz"), 16)
+            {
+                sig_bytes[i] = b;
+            }
+        }
+        let hash = personal_sign_hash(&delegate_bytes);
+        match recover_signer(&hash, &sig_bytes) {
+            Ok(recovered) if recovered != delegator_bytes => {
+                return code_error(22, "Signature validation failed", vec![])
+                    .into_response();
+            }
+            Err(e) => {
+                return code_error(
+                    22,
+                    &format!("Signature validation failed: {}", e.1),
+                    vec![],
+                )
+                .into_response();
+            }
+            Ok(_) => {}
+        }
+    }
+
+    let repo = DelegateRepo { pool: &state.db };
+    match repo
+        .delete(Some(&safe_bytes), &delegate_bytes, &delegator_bytes)
+        .await
+    {
+        Ok(0) => StatusCode::NOT_FOUND.into_response(),
+        Ok(_) => {
+            let event = SafeEvent::DeletedDelegate {
+                address: Some(to_checksum_hex(&safe_bytes)),
+                delegate: to_checksum_hex(&delegate_bytes),
+                delegator: to_checksum_hex(&delegator_bytes),
+                label: String::new(),
+                expiry_date_seconds: None,
+                chain_id: state.config.chain_id.clone(),
+            };
+            let _ = state.event_publisher.publish(&event).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => ApiError::internal(&e.to_string()).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

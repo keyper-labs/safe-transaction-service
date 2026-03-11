@@ -574,6 +574,32 @@ impl RpcClient {
         Ok(txs)
     }
 
+    /// Returns the client version string via `web3_clientVersion`.
+    pub async fn client_version(&self) -> Result<String, IndexerError> {
+        let result = self.call_raw("web3_clientVersion", serde_json::json!([])).await?;
+        result
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| IndexerError::Decode("web3_clientVersion: expected string".into()))
+    }
+
+    /// Returns the syncing status via `eth_syncing`.
+    ///
+    /// Returns `false` if the node is not syncing, or the syncing progress
+    /// object as a JSON value if it is.
+    pub async fn syncing(&self) -> Result<serde_json::Value, IndexerError> {
+        self.call_raw("eth_syncing", serde_json::json!([])).await
+    }
+
+    /// Returns the chain ID via `eth_chainId`.
+    pub async fn chain_id(&self) -> Result<u64, IndexerError> {
+        let result = self.call_raw("eth_chainId", serde_json::json!([])).await?;
+        let hex = result
+            .as_str()
+            .ok_or_else(|| IndexerError::Decode("eth_chainId: expected string".into()))?;
+        parse_hex_u64(hex)
+    }
+
     /// Read a storage slot from a contract.
     /// Returns the 32-byte hex value, e.g. "0x0000...0000abcdef...".
     pub async fn get_storage_at(

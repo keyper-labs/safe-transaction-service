@@ -1221,29 +1221,68 @@ def run_agent(args) -> int:
     _, py_idx = client.get("python", "/api/v1/about/indexing/", silent=True)
     _, rs_idx = client.get("rust", "/api/v1/about/indexing/", silent=True)
     if isinstance(py_idx, dict) and isinstance(rs_idx, dict):
-        py_block = py_idx.get("currentBlockNumber", "?")
-        rs_block = rs_idx.get("currentBlockNumber", "?")
+        py_head = py_idx.get("currentBlockNumber", "?")
+        rs_head = rs_idx.get("currentBlockNumber", "?")
         py_erc20 = py_idx.get("erc20BlockNumber", "?")
         rs_erc20 = rs_idx.get("erc20BlockNumber", "?")
+        py_mc = py_idx.get("masterCopiesBlockNumber", "?")
+        rs_mc = rs_idx.get("masterCopiesBlockNumber", "?")
         print(f"\n  {header('Indexing Status:')}")
-        print(f"    Safe Events:  Python={py_block}  Rust={rs_block}", end="")
-        if isinstance(py_block, int) and isinstance(rs_block, int) and py_block > 0:
-            pct = rs_block / py_block * 100
+
+        # Chain head
+        print(f"    Chain Head:      Python={py_head}  Rust={rs_head}", end="")
+        if isinstance(py_head, int) and isinstance(rs_head, int) and py_head > 0:
+            pct = rs_head / py_head * 100
             print(f"  ({pct:.1f}%)")
         else:
             print()
-        print(f"    ERC20:        Python={py_erc20}  Rust={rs_erc20}", end="")
+
+        # ERC20 progress
+        print(f"    ERC20:           Python={py_erc20}  Rust={rs_erc20}", end="")
         if isinstance(py_erc20, int) and isinstance(rs_erc20, int) and py_erc20 > 0:
             pct = rs_erc20 / py_erc20 * 100
             print(f"  ({pct:.1f}%)")
         else:
             print()
 
+        # Master copies progress
+        print(f"    Master Copies:   Python={py_mc}  Rust={rs_mc}", end="")
+        if isinstance(py_mc, int) and isinstance(rs_mc, int) and py_mc > 0:
+            pct = rs_mc / py_mc * 100
+            print(f"  ({pct:.1f}%)")
+        else:
+            print()
+
+        # If DB is accessible, show actual Safe Events progress from history_indexingstatus
+        if args.rust_dsn:
+            try:
+                import psycopg2
+                conn = psycopg2.connect(args.rust_dsn)
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT shard_id, block_number FROM history_indexingstatus "
+                    "WHERE indexing_type = 1 ORDER BY shard_id"
+                )
+                se_rows = cur.fetchall()
+                if se_rows:
+                    min_block = min(r[1] for r in se_rows)
+                    max_block = max(r[1] for r in se_rows)
+                    ref = py_head if isinstance(py_head, int) else max_block
+                    pct = min_block / ref * 100 if ref > 0 else 0
+                    shards = ", ".join(f"s{r[0]}={r[1]:,}" for r in se_rows)
+                    print(f"    Safe Events:     MIN={min_block:,}  ({pct:.1f}%)  [{shards}]")
+                conn.close()
+            except Exception:
+                pass  # psycopg2 not available or DB not reachable
+
         # Warn if Rust is significantly behind
-        if isinstance(py_block, int) and isinstance(rs_block, int):
-            lag = py_block - rs_block
+        # Use the most relevant "behind" metric: MIN of chain head and master copies
+        behind_block = rs_mc if isinstance(rs_mc, int) else rs_head
+        ref_block = py_head if isinstance(py_head, int) else None
+        if isinstance(ref_block, int) and isinstance(behind_block, int):
+            lag = ref_block - behind_block
             if lag > 1000:
-                print(warn(f"\n    Rust is {lag:,} blocks behind — "
+                print(warn(f"\n    Rust is {lag:,} blocks behind on master copies — "
                            f"expect MEDIUM indexing-lag diffs"))
 
     # Discover test Safes

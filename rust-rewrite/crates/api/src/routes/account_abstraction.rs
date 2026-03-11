@@ -5,9 +5,11 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
+use sqlx::types::BigDecimal;
 
 use crate::{
     address::{parse_address, to_checksum_hex},
+    auth::recover_signer,
     errors::{code_error, ApiError},
     pagination::{LimitOffset, Page},
     state::AppState,
@@ -17,6 +19,7 @@ use common::repositories::account_abstraction::{
     SafeOperationConfirmationRepo, SafeOperationFilter, SafeOperationRepo,
     UserOperationRepo,
 };
+use common::repositories::safe_last_status::SafeLastStatusRepo;
 
 // ─── Response types ──────────────────────────────────────────────────────────
 
@@ -549,6 +552,630 @@ pub async fn list_user_operations(
     (StatusCode::OK, Json(page)).into_response()
 }
 
+// ─── Request body types ──────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSafeOperationBody {
+    pub nonce: u64,
+    pub init_code: Option<String>,
+    pub call_data: Option<String>,
+    pub call_gas_limit: u64,
+    pub verification_gas_limit: u64,
+    pub pre_verification_gas: u64,
+    pub max_fee_per_gas: u64,
+    pub max_priority_fee_per_gas: u64,
+    pub paymaster_and_data: Option<String>,
+    pub signature: String,
+    pub entry_point: String,
+    pub valid_after: Option<String>,
+    pub valid_until: Option<String>,
+    pub module_address: String,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AddSafeOperationConfirmationBody {
+    pub signature: String,
+}
+
+// ─── EIP-712 Safe Operation hash ─────────────────────────────────────────────
+
+/// Compute the EIP-712 SafeOperation hash.
+///
+/// SafeOperation type:
+///   SafeOperation(address safe, uint256 nonce, bytes32 initCodeHash, bytes32 callDataHash,
+///     uint128 callGasLimit, uint128 verificationGasLimit, uint256 preVerificationGas,
+///     uint256 maxFeePerGas, uint256 maxPriorityFeePerGas, bytes32 paymasterAndDataHash,
+///     uint48 validAfter, uint48 validUntil, address entryPoint)
+///
+/// Domain separator uses the module_address as verifyingContract with chain_id.
+fn compute_safe_operation_hash(
+    safe: &[u8; 20],
+    nonce: u64,
+    init_code_hash: &[u8; 32],
+    call_data_hash: &[u8; 32],
+    call_gas_limit: u64,
+    verification_gas_limit: u64,
+    pre_verification_gas: u64,
+    max_fee_per_gas: u64,
+    max_priority_fee_per_gas: u64,
+    paymaster_and_data_hash: &[u8; 32],
+    valid_after: u64,
+    valid_until: u64,
+    entry_point: &[u8; 20],
+    chain_id: u64,
+    module_address: &[u8; 20],
+) -> [u8; 32] {
+    use alloy_primitives::keccak256;
+
+    // SAFE_OPERATION_TYPEHASH
+    let type_hash = keccak256(
+        b"SafeOperation(address safe,uint256 nonce,bytes32 initCodeHash,bytes32 callDataHash,uint128 callGasLimit,uint128 verificationGasLimit,uint256 preVerificationGas,uint256 maxFeePerGas,uint256 maxPriorityFeePerGas,bytes32 paymasterAndDataHash,uint48 validAfter,uint48 validUntil,address entryPoint)"
+    );
+
+    // Struct hash: keccak256(abi.encode(typehash, safe, nonce, ...))
+    let mut struct_data = Vec::with_capacity(14 * 32);
+    struct_data.extend_from_slice(&pad_left_32(&type_hash.0));
+    struct_data.extend_from_slice(&pad_left_32(&address_to_32(safe)));
+    struct_data.extend_from_slice(&pad_left_32(&u64_to_32(nonce)));
+    struct_data.extend_from_slice(init_code_hash);
+    struct_data.extend_from_slice(call_data_hash);
+    struct_data.extend_from_slice(&pad_left_32(&u64_to_32(call_gas_limit)));
+    struct_data.extend_from_slice(&pad_left_32(&u64_to_32(verification_gas_limit)));
+    struct_data.extend_from_slice(&pad_left_32(&u64_to_32(pre_verification_gas)));
+    struct_data.extend_from_slice(&pad_left_32(&u64_to_32(max_fee_per_gas)));
+    struct_data.extend_from_slice(&pad_left_32(&u64_to_32(max_priority_fee_per_gas)));
+    struct_data.extend_from_slice(paymaster_and_data_hash);
+    struct_data.extend_from_slice(&pad_left_32(&u64_to_32(valid_after)));
+    struct_data.extend_from_slice(&pad_left_32(&u64_to_32(valid_until)));
+    struct_data.extend_from_slice(&pad_left_32(&address_to_32(entry_point)));
+
+    let struct_hash = keccak256(&struct_data);
+
+    // Domain separator: keccak256(abi.encode(DOMAIN_TYPEHASH, chain_id, module_address))
+    let domain_typehash = keccak256(
+        b"EIP712Domain(uint256 chainId,address verifyingContract)"
+    );
+    let mut domain_data = Vec::with_capacity(3 * 32);
+    domain_data.extend_from_slice(&pad_left_32(&domain_typehash.0));
+    domain_data.extend_from_slice(&pad_left_32(&u64_to_32(chain_id)));
+    domain_data.extend_from_slice(&pad_left_32(&address_to_32(module_address)));
+    let domain_separator = keccak256(&domain_data);
+
+    // EIP-712: keccak256(0x19 0x01 domainSeparator structHash)
+    let mut msg = Vec::with_capacity(2 + 32 + 32);
+    msg.push(0x19);
+    msg.push(0x01);
+    msg.extend_from_slice(&domain_separator.0);
+    msg.extend_from_slice(&struct_hash.0);
+
+    keccak256(&msg).0
+}
+
+/// Compute a UserOperation hash (EIP-4337).
+///
+/// user_operation_hash = keccak256(abi.encode(pack(userOp), entryPoint, chainId))
+/// where pack(userOp) = keccak256(abi.encode(sender, nonce, initCodeHash, callDataHash,
+///   callGasLimit, verificationGasLimit, preVerificationGas, maxFeePerGas,
+///   maxPriorityFeePerGas, paymasterAndDataHash))
+fn compute_user_operation_hash(
+    sender: &[u8; 20],
+    nonce: u64,
+    init_code_hash: &[u8; 32],
+    call_data_hash: &[u8; 32],
+    call_gas_limit: u64,
+    verification_gas_limit: u64,
+    pre_verification_gas: u64,
+    max_fee_per_gas: u64,
+    max_priority_fee_per_gas: u64,
+    paymaster_and_data_hash: &[u8; 32],
+    entry_point: &[u8; 20],
+    chain_id: u64,
+) -> [u8; 32] {
+    use alloy_primitives::keccak256;
+
+    // pack_hash = keccak256(abi.encode(sender, nonce, initCodeHash, callDataHash, ...))
+    let mut pack_data = Vec::with_capacity(10 * 32);
+    pack_data.extend_from_slice(&pad_left_32(&address_to_32(sender)));
+    pack_data.extend_from_slice(&pad_left_32(&u64_to_32(nonce)));
+    pack_data.extend_from_slice(init_code_hash);
+    pack_data.extend_from_slice(call_data_hash);
+    pack_data.extend_from_slice(&pad_left_32(&u64_to_32(call_gas_limit)));
+    pack_data.extend_from_slice(&pad_left_32(&u64_to_32(verification_gas_limit)));
+    pack_data.extend_from_slice(&pad_left_32(&u64_to_32(pre_verification_gas)));
+    pack_data.extend_from_slice(&pad_left_32(&u64_to_32(max_fee_per_gas)));
+    pack_data.extend_from_slice(&pad_left_32(&u64_to_32(max_priority_fee_per_gas)));
+    pack_data.extend_from_slice(paymaster_and_data_hash);
+    let pack_hash = keccak256(&pack_data);
+
+    // user_op_hash = keccak256(abi.encode(pack_hash, entryPoint, chainId))
+    let mut outer = Vec::with_capacity(3 * 32);
+    outer.extend_from_slice(&pad_left_32(&pack_hash.0));
+    outer.extend_from_slice(&pad_left_32(&address_to_32(entry_point)));
+    outer.extend_from_slice(&pad_left_32(&u64_to_32(chain_id)));
+
+    keccak256(&outer).0
+}
+
+/// Left-pad a byte slice to 32 bytes (ABI encoding).
+fn pad_left_32(b: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    if b.len() <= 32 {
+        out[32 - b.len()..].copy_from_slice(b);
+    } else {
+        out.copy_from_slice(&b[..32]);
+    }
+    out
+}
+
+/// Convert a 20-byte address to a 32-byte left-padded ABI word.
+fn address_to_32(addr: &[u8; 20]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[12..].copy_from_slice(addr);
+    out
+}
+
+/// Convert a u64 to a 32-byte big-endian ABI word.
+fn u64_to_32(v: u64) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[24..].copy_from_slice(&v.to_be_bytes());
+    out
+}
+
+/// Decode a hex string (0x-prefixed or raw) to bytes.
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let h = s.strip_prefix("0x").unwrap_or(s);
+    if h.is_empty() {
+        return Some(Vec::new());
+    }
+    hex::decode(h).ok()
+}
+
+// ─── Write Handlers ──────────────────────────────────────────────────────────
+
+/// POST /api/v1/account-abstraction/safes/{address}/safe-operations/
+///
+/// Creates a new SafeOperation (ERC-4337) with its UserOperation and initial confirmation.
+#[utoipa::path(
+    post,
+    path = "/api/v1/account-abstraction/safes/{address}/safe-operations/",
+    tag = "account-abstraction",
+    params(
+        ("address" = String, Path, description = "Safe address"),
+    ),
+    request_body = CreateSafeOperationBody,
+    responses(
+        (status = 201, description = "SafeOperation created"),
+        (status = 400, description = "Validation error"),
+        (status = 404, description = "Safe not found"),
+        (status = 422, description = "Invalid input"),
+    )
+)]
+pub async fn create_safe_operation(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+    Json(body): Json<CreateSafeOperationBody>,
+) -> impl IntoResponse {
+    // 1. Parse and validate Safe address
+    let safe_bytes = match parse_address(&address) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Invalid Safe address",
+                vec![serde_json::Value::String(address)],
+            )
+            .into_response()
+        }
+    };
+
+    // 2. Parse entry_point address
+    let entry_point_bytes = match parse_address(&body.entry_point) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Invalid entry_point address",
+                vec![serde_json::Value::String(body.entry_point)],
+            )
+            .into_response()
+        }
+    };
+
+    // 3. Parse module_address
+    let module_bytes = match parse_address(&body.module_address) {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(
+                1,
+                "Invalid module_address",
+                vec![serde_json::Value::String(body.module_address)],
+            )
+            .into_response()
+        }
+    };
+
+    // 4. Parse and validate signature (must be at least 65 bytes)
+    let sig_bytes = match hex_decode(&body.signature) {
+        Some(b) if b.len() >= 65 => b,
+        _ => {
+            return code_error(
+                1,
+                "Signature must be at least 65 bytes",
+                vec![],
+            )
+            .into_response()
+        }
+    };
+
+    // 5. Check Safe exists in DB
+    let status_repo = SafeLastStatusRepo { pool: &state.db };
+    let owners = match status_repo.owners_for_safe(&safe_bytes).await {
+        Ok(Some(owners)) => owners,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({"detail": "Safe not found"})),
+            )
+                .into_response()
+        }
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    // 6. Parse optional hex fields
+    let init_code_bytes = body
+        .init_code
+        .as_deref()
+        .and_then(hex_decode)
+        .unwrap_or_default();
+    let call_data_bytes = body
+        .call_data
+        .as_deref()
+        .and_then(hex_decode)
+        .unwrap_or_default();
+    let paymaster_and_data_bytes = body
+        .paymaster_and_data
+        .as_deref()
+        .and_then(hex_decode)
+        .unwrap_or_default();
+
+    // 7. Compute hashes for EIP-712
+    use alloy_primitives::keccak256;
+    let init_code_hash: [u8; 32] = keccak256(&init_code_bytes).0;
+    let call_data_hash: [u8; 32] = keccak256(&call_data_bytes).0;
+    let paymaster_and_data_hash: [u8; 32] = keccak256(&paymaster_and_data_bytes).0;
+
+    // Parse valid_after/valid_until as epoch seconds
+    let valid_after_epoch = body
+        .valid_after
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp() as u64)
+        .unwrap_or(0);
+    let valid_until_epoch = body
+        .valid_until
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp() as u64)
+        .unwrap_or(0);
+
+    let chain_id: u64 = state.config.chain_id.parse().unwrap_or(1);
+
+    // 8. Compute SafeOperation EIP-712 hash
+    let safe_op_hash = compute_safe_operation_hash(
+        &safe_bytes,
+        body.nonce,
+        &init_code_hash,
+        &call_data_hash,
+        body.call_gas_limit,
+        body.verification_gas_limit,
+        body.pre_verification_gas,
+        body.max_fee_per_gas,
+        body.max_priority_fee_per_gas,
+        &paymaster_and_data_hash,
+        valid_after_epoch,
+        valid_until_epoch,
+        &entry_point_bytes,
+        chain_id,
+        &module_bytes,
+    );
+
+    // 9. Check no existing SafeOperation with same hash
+    let safe_op_repo = SafeOperationRepo { pool: &state.db };
+    match safe_op_repo.find_by_hash(&safe_op_hash).await {
+        Ok(Some(_)) => {
+            return code_error(
+                1,
+                &format!(
+                    "SafeOperation with hash=0x{} already exists",
+                    hex::encode(safe_op_hash)
+                ),
+                vec![],
+            )
+            .into_response()
+        }
+        Ok(None) => {}
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    }
+
+    // 10. Recover signer from signature — validate only first 65 bytes
+    let sig_for_recovery: [u8; 65] = match sig_bytes[..65].try_into() {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(1, "Failed to parse signature", vec![]).into_response()
+        }
+    };
+    let signer = match recover_signer(&safe_op_hash, &sig_for_recovery) {
+        Ok(addr) => addr,
+        Err(e) => {
+            return code_error(
+                22,
+                &format!("Signature recovery failed: {}", e.1),
+                vec![],
+            )
+            .into_response()
+        }
+    };
+
+    // 11. Signer must be an owner of the Safe
+    if !owners.iter().any(|o| o[..] == signer[..]) {
+        return code_error(
+            1,
+            &format!(
+                "Signer={} is not an owner of this Safe",
+                to_checksum_hex(&signer)
+            ),
+            vec![],
+        )
+        .into_response();
+    }
+
+    // 12. Compute UserOperation hash
+    let user_op_hash = compute_user_operation_hash(
+        &safe_bytes,
+        body.nonce,
+        &init_code_hash,
+        &call_data_hash,
+        body.call_gas_limit,
+        body.verification_gas_limit,
+        body.pre_verification_gas,
+        body.max_fee_per_gas,
+        body.max_priority_fee_per_gas,
+        &paymaster_and_data_hash,
+        &entry_point_bytes,
+        chain_id,
+    );
+
+    // 13. Extract paymaster address (first 20 bytes) if present
+    let paymaster = if paymaster_and_data_bytes.len() >= 20 {
+        Some(paymaster_and_data_bytes[..20].to_vec())
+    } else {
+        None
+    };
+    let paymaster_data = if paymaster_and_data_bytes.len() > 20 {
+        Some(paymaster_and_data_bytes[20..].to_vec())
+    } else {
+        None
+    };
+
+    // 14. Build models and insert
+    let now = chrono::Utc::now();
+
+    let user_op = common::models::account_abstraction::UserOperation {
+        hash: user_op_hash.to_vec(),
+        ethereum_tx_id: None,
+        sender: safe_bytes.to_vec(),
+        nonce: BigDecimal::from(body.nonce),
+        init_code: if init_code_bytes.is_empty() {
+            None
+        } else {
+            Some(init_code_bytes)
+        },
+        call_data: if call_data_bytes.is_empty() {
+            None
+        } else {
+            Some(call_data_bytes)
+        },
+        call_gas_limit: BigDecimal::from(body.call_gas_limit),
+        verification_gas_limit: BigDecimal::from(body.verification_gas_limit),
+        pre_verification_gas: BigDecimal::from(body.pre_verification_gas),
+        max_fee_per_gas: BigDecimal::from(body.max_fee_per_gas),
+        max_priority_fee_per_gas: BigDecimal::from(body.max_priority_fee_per_gas),
+        paymaster,
+        paymaster_data,
+        signature: Some(sig_bytes.clone()),
+        entry_point: entry_point_bytes.to_vec(),
+    };
+
+    let user_op_repo = UserOperationRepo { pool: &state.db };
+    if let Err(e) = user_op_repo.insert(&user_op).await {
+        return ApiError::internal(&e.to_string()).into_response();
+    }
+
+    let valid_after_dt = body
+        .valid_after
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+    let valid_until_dt = body
+        .valid_until
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+
+    let safe_op = common::models::account_abstraction::SafeOperation {
+        hash: safe_op_hash.to_vec(),
+        created: now,
+        modified: now,
+        user_operation_id: user_op_hash.to_vec(),
+        valid_after: valid_after_dt,
+        valid_until: valid_until_dt,
+        module_address: module_bytes.to_vec(),
+    };
+
+    if let Err(e) = safe_op_repo.insert(&safe_op).await {
+        return ApiError::internal(&e.to_string()).into_response();
+    }
+
+    // 15. Insert initial confirmation
+    let conf_repo = SafeOperationConfirmationRepo { pool: &state.db };
+    let sig_hex = format!("0x{}", hex::encode(&sig_bytes));
+    if let Err(e) = conf_repo
+        .insert(
+            &safe_op_hash,
+            &signer,
+            &sig_hex,
+            SignatureType::Eoa as i16,
+        )
+        .await
+    {
+        return ApiError::internal(&e.to_string()).into_response();
+    }
+
+    StatusCode::CREATED.into_response()
+}
+
+/// POST /api/v1/account-abstraction/safe-operations/{hash}/confirmations/
+///
+/// Adds a confirmation (signature) to an existing SafeOperation.
+#[utoipa::path(
+    post,
+    path = "/api/v1/account-abstraction/safe-operations/{hash}/confirmations/",
+    tag = "account-abstraction",
+    params(
+        ("hash" = String, Path, description = "Safe operation hash"),
+    ),
+    request_body = AddSafeOperationConfirmationBody,
+    responses(
+        (status = 201, description = "Confirmation added"),
+        (status = 404, description = "SafeOperation not found"),
+        (status = 422, description = "Invalid input"),
+    )
+)]
+pub async fn add_safe_operation_confirmation(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+    Json(body): Json<AddSafeOperationConfirmationBody>,
+) -> impl IntoResponse {
+    // 1. Parse and validate hash
+    let hash_bytes = match parse_hash(&hash) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    // 2. SafeOperation must exist
+    let safe_op_repo = SafeOperationRepo { pool: &state.db };
+    let safe_op = match safe_op_repo.find_by_hash(&hash_bytes).await {
+        Ok(Some(op)) => op,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    // 3. Parse and validate signature (at least 65 bytes)
+    let sig_bytes = match hex_decode(&body.signature) {
+        Some(b) if b.len() >= 65 => b,
+        _ => {
+            return code_error(
+                1,
+                "Signature must be at least 65 bytes",
+                vec![],
+            )
+            .into_response()
+        }
+    };
+
+    // 4. Look up Safe address from the associated UserOperation
+    let user_op_repo = UserOperationRepo { pool: &state.db };
+    let user_op = match user_op_repo.find_by_hash(&safe_op.user_operation_id).await {
+        Ok(Some(uo)) => uo,
+        Ok(None) => {
+            return ApiError::internal("Associated UserOperation not found").into_response()
+        }
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    // 5. Get Safe owners
+    let status_repo = SafeLastStatusRepo { pool: &state.db };
+    let owners = match status_repo.owners_for_safe(&user_op.sender).await {
+        Ok(Some(owners)) => owners,
+        Ok(None) => {
+            return code_error(
+                1,
+                "Safe not found or not yet indexed",
+                vec![],
+            )
+            .into_response()
+        }
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    // 6. Recover signer from signature (sign the safe_operation_hash directly)
+    let mut hash_arr = [0u8; 32];
+    hash_arr.copy_from_slice(&hash_bytes);
+    let sig_for_recovery: [u8; 65] = match sig_bytes[..65].try_into() {
+        Ok(b) => b,
+        Err(_) => {
+            return code_error(1, "Failed to parse signature", vec![]).into_response()
+        }
+    };
+    let signer = match recover_signer(&hash_arr, &sig_for_recovery) {
+        Ok(addr) => addr,
+        Err(e) => {
+            return code_error(
+                22,
+                &format!("Signature recovery failed: {}", e.1),
+                vec![],
+            )
+            .into_response()
+        }
+    };
+
+    // 7. Signer must be an owner
+    if !owners.iter().any(|o| o[..] == signer[..]) {
+        return code_error(
+            1,
+            &format!(
+                "Signer={} is not an owner of this Safe",
+                to_checksum_hex(&signer)
+            ),
+            vec![],
+        )
+        .into_response();
+    }
+
+    // 8. Check for duplicate confirmation
+    let conf_repo = SafeOperationConfirmationRepo { pool: &state.db };
+    match conf_repo.exists_for_owner(&hash_bytes, &signer).await {
+        Ok(true) => {
+            return code_error(
+                1,
+                "Confirmation already exists for this owner",
+                vec![],
+            )
+            .into_response()
+        }
+        Ok(false) => {}
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    }
+
+    // 9. Insert confirmation
+    let sig_hex = format!("0x{}", hex::encode(&sig_bytes));
+    if let Err(e) = conf_repo
+        .insert(
+            &hash_bytes,
+            &signer,
+            &sig_hex,
+            SignatureType::Eoa as i16,
+        )
+        .await
+    {
+        return ApiError::internal(&e.to_string()).into_response();
+    }
+
+    StatusCode::CREATED.into_response()
+}
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 fn parse_hash(s: &str) -> Result<Vec<u8>, axum::response::Response> {
@@ -746,5 +1373,172 @@ mod tests {
         // Flattened: safe_operation fields at top level
         assert!(json.contains("\"safeOperationHash\""));
         assert!(json.contains("\"userOperation\":null"));
+    }
+
+    // ─── D-10 / D-11 tests ──────────────────────────────────────────────
+
+    #[test]
+    fn test_create_safe_operation_body_deserializes() {
+        let json = serde_json::json!({
+            "nonce": 0,
+            "initCode": "0x",
+            "callData": "0xdeadbeef",
+            "callGasLimit": 100000,
+            "verificationGasLimit": 100000,
+            "preVerificationGas": 21000,
+            "maxFeePerGas": 1000000000,
+            "maxPriorityFeePerGas": 1000000000,
+            "paymasterAndData": null,
+            "signature": "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "entryPoint": "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789",
+            "validAfter": null,
+            "validUntil": null,
+            "moduleAddress": "0xa581c4A4DB7175302464fF3C06380BC3270b4037"
+        });
+        let body: CreateSafeOperationBody = serde_json::from_value(json).unwrap();
+        assert_eq!(body.nonce, 0);
+        assert_eq!(body.call_gas_limit, 100000);
+        assert_eq!(body.max_fee_per_gas, 1000000000);
+    }
+
+    #[test]
+    fn test_create_safe_operation_body_required_fields() {
+        // Missing signature should fail
+        let json = serde_json::json!({
+            "nonce": 0,
+            "callGasLimit": 100000,
+            "verificationGasLimit": 100000,
+            "preVerificationGas": 21000,
+            "maxFeePerGas": 1000000000,
+            "maxPriorityFeePerGas": 1000000000,
+            "entryPoint": "0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789",
+            "moduleAddress": "0xa581c4A4DB7175302464fF3C06380BC3270b4037"
+        });
+        let result: Result<CreateSafeOperationBody, _> = serde_json::from_value(json);
+        assert!(result.is_err(), "Should fail without 'signature' field");
+    }
+
+    #[test]
+    fn test_add_confirmation_body_deserializes() {
+        let json = serde_json::json!({
+            "signature": "0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        });
+        let body: AddSafeOperationConfirmationBody = serde_json::from_value(json).unwrap();
+        assert!(body.signature.starts_with("0x"));
+    }
+
+    #[test]
+    fn test_add_confirmation_body_requires_signature() {
+        let json = serde_json::json!({});
+        let result: Result<AddSafeOperationConfirmationBody, _> = serde_json::from_value(json);
+        assert!(result.is_err(), "Should fail without 'signature' field");
+    }
+
+    #[test]
+    fn test_hex_decode_valid() {
+        assert_eq!(hex_decode("0xdeadbeef"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(hex_decode("deadbeef"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(hex_decode("0x"), Some(vec![]));
+    }
+
+    #[test]
+    fn test_hex_decode_invalid() {
+        assert_eq!(hex_decode("0xGG"), None);
+    }
+
+    #[test]
+    fn test_pad_left_32() {
+        let small = [0x01u8];
+        let padded = pad_left_32(&small);
+        assert_eq!(padded[31], 0x01);
+        assert_eq!(padded[30], 0x00);
+    }
+
+    #[test]
+    fn test_address_to_32() {
+        let addr = [0x42u8; 20];
+        let word = address_to_32(&addr);
+        assert_eq!(&word[0..12], &[0u8; 12]);
+        assert_eq!(&word[12..32], &[0x42u8; 20]);
+    }
+
+    #[test]
+    fn test_u64_to_32() {
+        let word = u64_to_32(256);
+        assert_eq!(&word[0..24], &[0u8; 24]);
+        assert_eq!(word[30], 1);
+        assert_eq!(word[31], 0);
+    }
+
+    #[test]
+    fn test_compute_safe_operation_hash_deterministic() {
+        let safe = [0x01u8; 20];
+        let entry = [0x02u8; 20];
+        let module = [0x03u8; 20];
+        let zero_hash = [0u8; 32];
+
+        let h1 = compute_safe_operation_hash(
+            &safe, 0, &zero_hash, &zero_hash, 100000, 100000, 21000,
+            1_000_000_000, 1_000_000_000, &zero_hash, 0, 0, &entry, 1, &module,
+        );
+        let h2 = compute_safe_operation_hash(
+            &safe, 0, &zero_hash, &zero_hash, 100000, 100000, 21000,
+            1_000_000_000, 1_000_000_000, &zero_hash, 0, 0, &entry, 1, &module,
+        );
+        assert_eq!(h1, h2, "Same inputs must produce same hash");
+        assert_ne!(h1, [0u8; 32], "Hash should not be all zeros");
+    }
+
+    #[test]
+    fn test_compute_safe_operation_hash_different_nonce() {
+        let safe = [0x01u8; 20];
+        let entry = [0x02u8; 20];
+        let module = [0x03u8; 20];
+        let zero_hash = [0u8; 32];
+
+        let h1 = compute_safe_operation_hash(
+            &safe, 0, &zero_hash, &zero_hash, 100000, 100000, 21000,
+            1_000_000_000, 1_000_000_000, &zero_hash, 0, 0, &entry, 1, &module,
+        );
+        let h2 = compute_safe_operation_hash(
+            &safe, 1, &zero_hash, &zero_hash, 100000, 100000, 21000,
+            1_000_000_000, 1_000_000_000, &zero_hash, 0, 0, &entry, 1, &module,
+        );
+        assert_ne!(h1, h2, "Different nonces must produce different hashes");
+    }
+
+    #[test]
+    fn test_compute_user_operation_hash_deterministic() {
+        let sender = [0x01u8; 20];
+        let entry = [0x02u8; 20];
+        let zero_hash = [0u8; 32];
+
+        let h1 = compute_user_operation_hash(
+            &sender, 0, &zero_hash, &zero_hash, 100000, 100000, 21000,
+            1_000_000_000, 1_000_000_000, &zero_hash, &entry, 1,
+        );
+        let h2 = compute_user_operation_hash(
+            &sender, 0, &zero_hash, &zero_hash, 100000, 100000, 21000,
+            1_000_000_000, 1_000_000_000, &zero_hash, &entry, 1,
+        );
+        assert_eq!(h1, h2, "Same inputs must produce same hash");
+        assert_ne!(h1, [0u8; 32], "Hash should not be all zeros");
+    }
+
+    #[test]
+    fn test_compute_user_operation_hash_different_chain_id() {
+        let sender = [0x01u8; 20];
+        let entry = [0x02u8; 20];
+        let zero_hash = [0u8; 32];
+
+        let h1 = compute_user_operation_hash(
+            &sender, 0, &zero_hash, &zero_hash, 100000, 100000, 21000,
+            1_000_000_000, 1_000_000_000, &zero_hash, &entry, 1,
+        );
+        let h2 = compute_user_operation_hash(
+            &sender, 0, &zero_hash, &zero_hash, 100000, 100000, 21000,
+            1_000_000_000, 1_000_000_000, &zero_hash, &entry, 146,
+        );
+        assert_ne!(h1, h2, "Different chain IDs must produce different hashes");
     }
 }

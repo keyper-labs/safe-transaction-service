@@ -210,6 +210,29 @@ impl<'a> ModuleTransactionRepo<'a> {
         Ok(row.map(|r| r.0))
     }
 
+    /// Finds a single module transaction by its associated internal transaction's
+    /// ethereum_tx_id and trace_address.
+    pub async fn find_by_internal_tx(
+        &self,
+        tx_hash: &[u8],
+        trace_address: &str,
+    ) -> Result<Option<ModuleTransaction>, AppError> {
+        let row = sqlx::query_as::<_, ModuleTransaction>(
+            r#"
+            SELECT mt.*
+            FROM history_moduletransaction mt
+            JOIN history_internaltx it ON mt.internal_tx_id = it.id
+            WHERE it.ethereum_tx_id = $1
+              AND it.trace_address = $2
+            "#,
+        )
+        .bind(tx_hash)
+        .bind(trace_address)
+        .fetch_optional(self.pool)
+        .await?;
+        Ok(row)
+    }
+
     /// Returns a map from internal_tx_id to ethereum_tx_id for the given internal_tx_ids.
     pub async fn get_ethereum_tx_ids_for_internal_txs(
         &self,

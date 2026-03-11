@@ -160,6 +160,55 @@ pub async fn get_token(
     }
 }
 
+// ── D-8: Token lists ─────────────────────────────────────────────────────────
+
+/// Row returned from `tokens_tokenlist` table.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct TokenListRow {
+    #[allow(dead_code)]
+    id: i64,
+    url: String,
+    description: String,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenListResponse {
+    pub url: String,
+    pub description: String,
+}
+
+/// GET /api/v1/tokens/lists/ — list of configured token list sources
+#[utoipa::path(
+    get,
+    path = "/api/v1/tokens/lists/",
+    tag = "tokens",
+    responses(
+        (status = 200, description = "List of token list sources", body = Vec<TokenListResponse>)
+    )
+)]
+pub async fn token_lists(State(state): State<AppState>) -> impl IntoResponse {
+    let result = sqlx::query_as::<_, TokenListRow>(
+        "SELECT id, url, description FROM tokens_tokenlist ORDER BY id",
+    )
+    .fetch_all(&*state.db)
+    .await;
+
+    match result {
+        Ok(rows) => {
+            let response: Vec<TokenListResponse> = rows
+                .into_iter()
+                .map(|r| TokenListResponse {
+                    url: r.url,
+                    description: r.description,
+                })
+                .collect();
+            (StatusCode::OK, Json(response)).into_response()
+        }
+        Err(e) => ApiError::internal(&e.to_string()).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +266,37 @@ mod tests {
         let filter = params.to_filter();
         assert_eq!(filter.search.as_deref(), Some("USDC"));
         assert_eq!(filter.ordering.as_deref(), Some("-name"));
+    }
+
+    // ── D-8: Token list response serialization ──────────────────────────
+
+    #[test]
+    fn token_list_response_serializes_correctly() {
+        let resp = TokenListResponse {
+            url: "https://tokens.coingecko.com/uniswap/all.json".to_string(),
+            description: "Coingecko".to_string(),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"url\""));
+        assert!(json.contains("\"description\""));
+        assert!(json.contains("Coingecko"));
+    }
+
+    #[test]
+    fn token_list_response_vec_serializes_as_array() {
+        let resp = vec![
+            TokenListResponse {
+                url: "https://example.com/list1.json".to_string(),
+                description: "List 1".to_string(),
+            },
+            TokenListResponse {
+                url: "https://example.com/list2.json".to_string(),
+                description: "List 2".to_string(),
+            },
+        ];
+        let json = serde_json::to_string(&resp).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed.is_array());
+        assert_eq!(parsed.as_array().unwrap().len(), 2);
     }
 }

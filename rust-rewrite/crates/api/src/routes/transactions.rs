@@ -750,6 +750,347 @@ pub async fn all_transactions(
     (StatusCode::OK, Json(page)).into_response()
 }
 
+// ── Single transfer by ID ────────────────────────────────────────────────────
+
+/// Token info embedded in a single-transfer response.
+#[derive(Serialize, Clone, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenInfoResponse {
+    pub address: String,
+    pub name: String,
+    pub symbol: String,
+    pub decimals: Option<i32>,
+    pub logo_uri: Option<String>,
+}
+
+/// Response for a single transfer lookup, enriched with optional tokenInfo.
+#[derive(Serialize, Clone, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SingleTransferResponse {
+    #[serde(rename = "type")]
+    #[schema(rename = "type")]
+    pub transfer_type: String,
+    pub execution_date: String,
+    pub block_number: i32,
+    pub transaction_hash: String,
+    pub to: Option<String>,
+    #[serde(rename = "from")]
+    #[schema(rename = "from")]
+    pub from: String,
+    pub value: Option<String>,
+    pub token_id: Option<String>,
+    pub token_address: Option<String>,
+    pub transfer_id: String,
+    pub token_info: Option<TokenInfoResponse>,
+}
+
+/// Parsed transfer ID components.
+enum ParsedTransferId {
+    /// Token transfer: (tx_hash_bytes, log_index)
+    Token(Vec<u8>, i32),
+    /// Internal (ether) transfer: (tx_hash_bytes, trace_address)
+    Internal(Vec<u8>, String),
+}
+
+/// Parse a transfer_id string into its components.
+/// Token format:   `e{64 hex chars}{decimal log_index}`
+/// Internal format: `i{64 hex chars}{trace_address}` where trace_address is digits optionally separated by commas
+fn parse_transfer_id(id: &str) -> Option<ParsedTransferId> {
+    if id.len() < 2 {
+        return None;
+    }
+    let prefix = &id[0..1];
+    let rest = &id[1..];
+
+    match prefix {
+        "e" => {
+            // Regex pattern: ^[a-fA-F0-9]{64}\d+$
+            if rest.len() < 65 {
+                return None;
+            }
+            let hex_part = &rest[..64];
+            let log_index_str = &rest[64..];
+            // Validate hex
+            if !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            // Validate log index (non-empty digits)
+            if log_index_str.is_empty() || !log_index_str.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let log_index: i32 = log_index_str.parse().ok()?;
+            let tx_hash = parse_hex_bytes(hex_part)?;
+            Some(ParsedTransferId::Token(tx_hash, log_index))
+        }
+        "i" => {
+            // Regex pattern: ^[a-fA-F0-9]{64}.*$
+            // Trace address can be: "", "0", "0,1", "[0]", "[0, 1]" etc.
+            if rest.len() < 64 {
+                return None;
+            }
+            let hex_part = &rest[..64];
+            let trace_part = &rest[64..];
+            // Validate hex
+            if !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            // Validate trace_address: allow digits, commas, brackets, spaces
+            if !trace_part.is_empty()
+                && !trace_part
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == ',' || c == '[' || c == ']' || c == ' ')
+            {
+                return None;
+            }
+            let tx_hash = parse_hex_bytes(hex_part)?;
+            Some(ParsedTransferId::Internal(tx_hash, trace_part.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Parse a hex string (no 0x prefix) into a byte vector.
+fn parse_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for chunk in hex.as_bytes().chunks(2) {
+        let byte_str = std::str::from_utf8(chunk).ok()?;
+        bytes.push(u8::from_str_radix(byte_str, 16).ok()?);
+    }
+    Some(bytes)
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/transfer/{transfer_id}/",
+    tag = "transfers",
+    params(
+        ("transfer_id" = String, Path, description = "Transfer ID (e{hash}{logIndex} or i{hash}{traceAddr})"),
+    ),
+    responses(
+        (status = 200, description = "Single transfer", body = SingleTransferResponse),
+        (status = 400, description = "Invalid transfer_id format"),
+        (status = 404, description = "Transfer not found"),
+    )
+)]
+pub async fn get_transfer(
+    State(state): State<AppState>,
+    Path(transfer_id): Path<String>,
+) -> impl IntoResponse {
+    let parsed = match parse_transfer_id(&transfer_id) {
+        Some(p) => p,
+        None => {
+            return ApiError::bad_request(format!(
+                "Invalid transfer_id format: {transfer_id}"
+            ))
+            .into_response()
+        }
+    };
+
+    let repo = TransferRepo { pool: &state.db };
+    let token_repo = common::repositories::token::TokenRepo { pool: &state.db };
+    let logo_base_uri = Some(state.config.tokens_logo_base_uri.as_str());
+
+    match parsed {
+        ParsedTransferId::Token(tx_hash, log_index) => {
+            // Try ERC20 first
+            match repo.find_erc20_by_tx_and_log(&tx_hash, log_index).await {
+                Ok(Some(row)) => {
+                    let token_info = load_token_info(&token_repo, &row.address, logo_base_uri).await;
+                    let tx_hash_hex: String =
+                        row.ethereum_tx_id.iter().map(|b| format!("{b:02x}")).collect();
+                    let resp = SingleTransferResponse {
+                        transfer_type: "ERC20_TRANSFER".to_string(),
+                        execution_date: row.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        block_number: row.block_number,
+                        transaction_hash: format!("0x{tx_hash_hex}"),
+                        to: row.to.as_ref().map(|b| to_checksum_hex(b)),
+                        from: to_checksum_hex(&row.from_addr),
+                        value: Some(row.value.to_plain_string()),
+                        token_id: None,
+                        token_address: Some(to_checksum_hex(&row.address)),
+                        transfer_id: transfer_id.clone(),
+                        token_info,
+                    };
+                    return (StatusCode::OK, Json(resp)).into_response();
+                }
+                Ok(None) => {} // fall through to try ERC721
+                Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+            }
+
+            // Try ERC721
+            match repo.find_erc721_by_tx_and_log(&tx_hash, log_index).await {
+                Ok(Some(row)) => {
+                    let token_info = load_token_info(&token_repo, &row.address, logo_base_uri).await;
+                    let tx_hash_hex: String =
+                        row.ethereum_tx_id.iter().map(|b| format!("{b:02x}")).collect();
+                    let resp = SingleTransferResponse {
+                        transfer_type: "ERC721_TRANSFER".to_string(),
+                        execution_date: row.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        block_number: row.block_number,
+                        transaction_hash: format!("0x{tx_hash_hex}"),
+                        to: row.to.as_ref().map(|b| to_checksum_hex(b)),
+                        from: to_checksum_hex(&row.from_addr),
+                        value: None,
+                        token_id: Some(row.token_id.to_plain_string()),
+                        token_address: Some(to_checksum_hex(&row.address)),
+                        transfer_id: transfer_id.clone(),
+                        token_info,
+                    };
+                    return (StatusCode::OK, Json(resp)).into_response();
+                }
+                Ok(None) => {
+                    return ApiError::not_found("Transfer not found").into_response();
+                }
+                Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+            }
+        }
+        ParsedTransferId::Internal(tx_hash, trace_address) => {
+            match repo.find_ether_by_tx_and_trace(&tx_hash, &trace_address).await {
+                Ok(Some(row)) => {
+                    let tx_hash_hex: String =
+                        row.ethereum_tx_id.iter().map(|b| format!("{b:02x}")).collect();
+                    let resp = SingleTransferResponse {
+                        transfer_type: "ETHER_TRANSFER".to_string(),
+                        execution_date: row.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        block_number: row.block_number,
+                        transaction_hash: format!("0x{tx_hash_hex}"),
+                        to: row.to.as_ref().map(|b| to_checksum_hex(b)),
+                        from: to_checksum_hex(&row.from_addr),
+                        value: Some(row.value.to_plain_string()),
+                        token_id: None,
+                        token_address: None,
+                        transfer_id: transfer_id.clone(),
+                        token_info: None,
+                    };
+                    return (StatusCode::OK, Json(resp)).into_response();
+                }
+                Ok(None) => {
+                    return ApiError::not_found("Transfer not found").into_response();
+                }
+                Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+            }
+        }
+    }
+}
+
+/// Load token info from the tokens_token table for enrichment.
+async fn load_token_info(
+    token_repo: &common::repositories::token::TokenRepo<'_>,
+    token_address: &[u8],
+    logo_base_uri: Option<&str>,
+) -> Option<TokenInfoResponse> {
+    match token_repo.find_by_address(token_address).await {
+        Ok(Some(token)) => {
+            let logo_uri = token.get_full_logo_uri(logo_base_uri);
+            Some(TokenInfoResponse {
+                address: to_checksum_hex(token_address),
+                name: token.name,
+                symbol: token.symbol,
+                decimals: token.decimals,
+                logo_uri,
+            })
+        }
+        _ => None,
+    }
+}
+
+// ── Single module transaction by ID ──────────────────────────────────────────
+
+/// Parsed module transaction ID components: (tx_hash_bytes, trace_address)
+struct ParsedModuleTxId {
+    tx_hash: Vec<u8>,
+    trace_address: String,
+}
+
+/// Parse a module_transaction_id string.
+/// Format: `i{64 hex chars}{trace_address}` (same as internal transfer ID)
+fn parse_module_tx_id(id: &str) -> Option<ParsedModuleTxId> {
+    if id.len() < 2 || !id.starts_with('i') {
+        return None;
+    }
+    let rest = &id[1..];
+    if rest.len() < 64 {
+        return None;
+    }
+    let hex_part = &rest[..64];
+    let trace_part = &rest[64..];
+    if !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    // Validate trace_address: allow digits, commas, brackets, spaces
+    if !trace_part.is_empty()
+        && !trace_part
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ',' || c == '[' || c == ']' || c == ' ')
+    {
+        return None;
+    }
+    let tx_hash = parse_hex_bytes(hex_part)?;
+    Some(ParsedModuleTxId {
+        tx_hash,
+        trace_address: trace_part.to_string(),
+    })
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/module-transaction/{module_transaction_id}/",
+    tag = "transactions",
+    params(
+        ("module_transaction_id" = String, Path, description = "Module transaction ID (i{hash}{traceAddr})"),
+    ),
+    responses(
+        (status = 200, description = "Single module transaction", body = ModuleTransactionResponse),
+        (status = 400, description = "Invalid module_transaction_id format"),
+        (status = 404, description = "Module transaction not found"),
+    )
+)]
+pub async fn get_module_tx(
+    State(state): State<AppState>,
+    Path(module_transaction_id): Path<String>,
+) -> impl IntoResponse {
+    let parsed = match parse_module_tx_id(&module_transaction_id) {
+        Some(p) => p,
+        None => {
+            return ApiError::bad_request(format!(
+                "Invalid module_transaction_id format: {module_transaction_id}"
+            ))
+            .into_response()
+        }
+    };
+
+    let repo = ModuleTransactionRepo { pool: &state.db };
+
+    match repo
+        .find_by_internal_tx(&parsed.tx_hash, &parsed.trace_address)
+        .await
+    {
+        Ok(Some(tx)) => {
+            let data_hex = tx.data.as_ref().map(|d| {
+                format!(
+                    "0x{}",
+                    d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                )
+            });
+            let resp = ModuleTransactionResponse {
+                safe: to_checksum_hex(&tx.safe),
+                module: to_checksum_hex(&tx.module),
+                to: to_checksum_hex(&tx.to),
+                value: tx.value.to_plain_string(),
+                data: data_hex,
+                operation: tx.operation,
+                is_successful: !tx.failed,
+                execution_date: tx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                created: tx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                modified: tx.modified.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            };
+            (StatusCode::OK, Json(resp)).into_response()
+        }
+        Ok(None) => ApiError::not_found("Module transaction not found").into_response(),
+        Err(e) => ApiError::internal(&e.to_string()).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -993,5 +1334,180 @@ mod tests {
     #[test]
     fn parse_filter_datetime_invalid() {
         assert!(parse_filter_datetime("not-a-date").is_none());
+    }
+
+    // ── Transfer ID parsing tests ─────────────────────────────────────────────
+
+    #[test]
+    fn parse_transfer_id_erc20_valid() {
+        let hash_hex = "aa".repeat(32); // 64 hex chars
+        let id = format!("e{hash_hex}42");
+        let result = parse_transfer_id(&id);
+        assert!(result.is_some());
+        match result.unwrap() {
+            ParsedTransferId::Token(tx_hash, log_index) => {
+                assert_eq!(tx_hash.len(), 32);
+                assert_eq!(log_index, 42);
+            }
+            _ => panic!("expected Token variant"),
+        }
+    }
+
+    #[test]
+    fn parse_transfer_id_erc20_log_index_zero() {
+        let hash_hex = "bb".repeat(32);
+        let id = format!("e{hash_hex}0");
+        let result = parse_transfer_id(&id);
+        assert!(result.is_some());
+        match result.unwrap() {
+            ParsedTransferId::Token(_, log_index) => assert_eq!(log_index, 0),
+            _ => panic!("expected Token variant"),
+        }
+    }
+
+    #[test]
+    fn parse_transfer_id_erc20_missing_log_index() {
+        let hash_hex = "aa".repeat(32);
+        let id = format!("e{hash_hex}"); // no log index
+        assert!(parse_transfer_id(&id).is_none());
+    }
+
+    #[test]
+    fn parse_transfer_id_ether_valid_simple() {
+        let hash_hex = "cc".repeat(32);
+        let id = format!("i{hash_hex}0");
+        let result = parse_transfer_id(&id);
+        assert!(result.is_some());
+        match result.unwrap() {
+            ParsedTransferId::Internal(tx_hash, trace) => {
+                assert_eq!(tx_hash.len(), 32);
+                assert_eq!(trace, "0");
+            }
+            _ => panic!("expected Internal variant"),
+        }
+    }
+
+    #[test]
+    fn parse_transfer_id_ether_valid_comma_separated() {
+        let hash_hex = "dd".repeat(32);
+        let id = format!("i{hash_hex}0,1");
+        let result = parse_transfer_id(&id);
+        assert!(result.is_some());
+        match result.unwrap() {
+            ParsedTransferId::Internal(_, trace) => {
+                assert_eq!(trace, "0,1");
+            }
+            _ => panic!("expected Internal variant"),
+        }
+    }
+
+    #[test]
+    fn parse_transfer_id_ether_empty_trace() {
+        let hash_hex = "ee".repeat(32);
+        let id = format!("i{hash_hex}");
+        let result = parse_transfer_id(&id);
+        assert!(result.is_some());
+        match result.unwrap() {
+            ParsedTransferId::Internal(_, trace) => {
+                assert_eq!(trace, "");
+            }
+            _ => panic!("expected Internal variant"),
+        }
+    }
+
+    #[test]
+    fn parse_transfer_id_invalid_prefix() {
+        let hash_hex = "aa".repeat(32);
+        let id = format!("x{hash_hex}0");
+        assert!(parse_transfer_id(&id).is_none());
+    }
+
+    #[test]
+    fn parse_transfer_id_too_short() {
+        assert!(parse_transfer_id("e").is_none());
+        assert!(parse_transfer_id("i").is_none());
+        assert!(parse_transfer_id("eaabb").is_none());
+    }
+
+    #[test]
+    fn parse_transfer_id_invalid_hex() {
+        let id = format!("e{}42", "zz".repeat(32));
+        assert!(parse_transfer_id(&id).is_none());
+    }
+
+    #[test]
+    fn parse_transfer_id_ether_with_brackets() {
+        let hash_hex = "aa".repeat(32);
+        let id = format!("i{hash_hex}[0]");
+        let result = parse_transfer_id(&id);
+        assert!(result.is_some());
+        match result.unwrap() {
+            ParsedTransferId::Internal(_, trace) => {
+                assert_eq!(trace, "[0]");
+            }
+            _ => panic!("expected Internal variant"),
+        }
+    }
+
+    #[test]
+    fn parse_transfer_id_ether_with_bracket_comma() {
+        let hash_hex = "aa".repeat(32);
+        let id = format!("i{hash_hex}[0, 1]");
+        let result = parse_transfer_id(&id);
+        assert!(result.is_some());
+        match result.unwrap() {
+            ParsedTransferId::Internal(_, trace) => {
+                assert_eq!(trace, "[0, 1]");
+            }
+            _ => panic!("expected Internal variant"),
+        }
+    }
+
+    #[test]
+    fn parse_transfer_id_ether_invalid_chars() {
+        let hash_hex = "aa".repeat(32);
+        let id = format!("i{hash_hex}abc");
+        assert!(parse_transfer_id(&id).is_none());
+    }
+
+    // ── Module TX ID parsing tests ────────────────────────────────────────────
+
+    #[test]
+    fn parse_module_tx_id_valid() {
+        let hash_hex = "ff".repeat(32);
+        let id = format!("i{hash_hex}0,1");
+        let result = parse_module_tx_id(&id);
+        assert!(result.is_some());
+        let parsed = result.unwrap();
+        assert_eq!(parsed.tx_hash.len(), 32);
+        assert_eq!(parsed.trace_address, "0,1");
+    }
+
+    #[test]
+    fn parse_module_tx_id_empty_trace() {
+        let hash_hex = "ab".repeat(32);
+        let id = format!("i{hash_hex}");
+        let result = parse_module_tx_id(&id);
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().trace_address, "");
+    }
+
+    #[test]
+    fn parse_module_tx_id_wrong_prefix() {
+        let hash_hex = "aa".repeat(32);
+        let id = format!("e{hash_hex}0");
+        assert!(parse_module_tx_id(&id).is_none());
+    }
+
+    #[test]
+    fn parse_module_tx_id_too_short() {
+        assert!(parse_module_tx_id("i").is_none());
+        assert!(parse_module_tx_id("iaabb").is_none());
+    }
+
+    #[test]
+    fn parse_module_tx_id_invalid_hex() {
+        let id = format!("i{}0", "zz".repeat(32));
+        assert!(parse_module_tx_id(&id).is_none());
     }
 }

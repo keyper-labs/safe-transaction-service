@@ -1601,3 +1601,203 @@ async fn test_module_txs_no_filters_returns_all() {
     let count = body["count"].as_i64().unwrap();
     assert_eq!(count, 1, "no filters should return the same 1 module tx");
 }
+
+// ===========================================================================
+// GET /api/v1/transfer/{transfer_id}/
+// ===========================================================================
+
+// The seed data has:
+// ERC20 transfer: ethereum_tx_id=0xbbbb..., log_index=0
+// ERC721 transfer: ethereum_tx_id=0xbbbb..., log_index=1
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_transfer_erc20_returns_200() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // ERC20 transfer: tx_hash=0xbbbb...0000 (32 bytes), log_index=0
+    let tx_hash_hex = "bbbb000000000000000000000000000000000000000000000000000000000000";
+    let transfer_id = format!("e{tx_hash_hex}0");
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/transfer/{transfer_id}/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert_eq!(body["type"].as_str(), Some("ERC20_TRANSFER"));
+    assert!(body["executionDate"].is_string());
+    assert!(body["blockNumber"].is_number());
+    assert!(body["transactionHash"].is_string());
+    assert!(body["from"].is_string());
+    assert!(body["transferId"].is_string());
+    assert!(body["value"].is_string(), "ERC20 must have a value");
+    // tokenAddress should be present for ERC20
+    assert!(body["tokenAddress"].is_string());
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_transfer_erc721_returns_200() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // ERC721 transfer: tx_hash=0xbbbb...0000, log_index=1
+    let tx_hash_hex = "bbbb000000000000000000000000000000000000000000000000000000000000";
+    let transfer_id = format!("e{tx_hash_hex}1");
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/transfer/{transfer_id}/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert_eq!(body["type"].as_str(), Some("ERC721_TRANSFER"));
+    assert!(body["tokenId"].is_string(), "ERC721 must have a tokenId");
+    assert!(body["tokenAddress"].is_string());
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_transfer_invalid_id_returns_400() {
+    let pool = helpers::test_pool().await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, _body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/transfer/invalid_id/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_transfer_nonexistent_returns_404() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // Valid format but doesn't exist in DB
+    let tx_hash_hex = "0000000000000000000000000000000000000000000000000000000000000099";
+    let transfer_id = format!("e{tx_hash_hex}0");
+
+    let (status, _body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/transfer/{transfer_id}/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_transfer_wrong_prefix_returns_400() {
+    let pool = helpers::test_pool().await;
+    let app = helpers::test_app(pool).await;
+
+    let tx_hash_hex = "aa".repeat(32);
+    let bad_id = format!("x{tx_hash_hex}0");
+
+    let (status, _body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/transfer/{bad_id}/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 400);
+}
+
+// ===========================================================================
+// GET /api/v1/module-transaction/{module_transaction_id}/
+// ===========================================================================
+
+// The seed data has a module transaction with:
+// internal_tx_id=3, linked to ethereum_tx=0xeeee..., trace_address='[0]'
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_module_tx_returns_200() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    // Module tx: tx_hash=0xeeee...0000, trace_address='[0]'
+    let tx_hash_hex = "eeee000000000000000000000000000000000000000000000000000000000000";
+    let module_tx_id = format!("i{tx_hash_hex}[0]");
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/module-transaction/{module_tx_id}/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert!(body["safe"].is_string());
+    assert!(body["module"].is_string());
+    assert!(body["to"].is_string());
+    assert!(body["value"].is_string());
+    assert!(body["isSuccessful"].is_boolean());
+    assert!(body["executionDate"].is_string());
+    assert!(body["created"].is_string());
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_module_tx_invalid_id_returns_400() {
+    let pool = helpers::test_pool().await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, _body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/module-transaction/bad_id/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_get_module_tx_nonexistent_returns_404() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let tx_hash_hex = "0000000000000000000000000000000000000000000000000000000000000099";
+    let module_tx_id = format!("i{tx_hash_hex}0");
+
+    let (status, _body) = helpers::response_json(
+        app,
+        Request::get(&format!("/api/v1/module-transaction/{module_tx_id}/"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 404);
+}

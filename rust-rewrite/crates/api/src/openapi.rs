@@ -19,7 +19,11 @@ use crate::routes::{
         about::about,
         about::indexing_status,
         about::singletons,
+        about::ethereum_rpc,
+        about::ethereum_tracing_rpc,
+        about::deployments,
         // Tokens
+        tokens::token_lists,
         tokens::list_tokens,
         tokens::get_token,
         // Owners / Modules
@@ -29,6 +33,7 @@ use crate::routes::{
         owners::list_delegates,
         owners::create_delegate,
         owners::delete_delegate,
+        owners::delete_safe_delegate,
         // Safes
         safes::safe_info,
         safes::safe_creation,
@@ -47,7 +52,9 @@ use crate::routes::{
         // Transfers & Transactions
         transactions::list_transfers,
         transactions::list_incoming_transfers,
+        transactions::get_transfer,
         transactions::list_module_txs,
+        transactions::get_module_tx,
         transactions::all_transactions,
         // Safe Messages
         safe_messages::list_messages,
@@ -57,7 +64,9 @@ use crate::routes::{
         // Account Abstraction (ERC-4337)
         account_abstraction::get_safe_operation,
         account_abstraction::list_safe_operations,
+        account_abstraction::create_safe_operation,
         account_abstraction::list_safe_operation_confirmations,
+        account_abstraction::add_safe_operation_confirmation,
         account_abstraction::get_user_operation,
         account_abstraction::list_user_operations,
     ),
@@ -67,13 +76,18 @@ use crate::routes::{
         about::AboutSettings,
         about::IndexingStatusResponse,
         about::SingletonResponse,
+        about::EthereumRpcResponse,
+        about::DeploymentResponse,
+        about::DeploymentContractResponse,
         // Tokens
         tokens::TokenResponse,
+        tokens::TokenListResponse,
         // Owners
         owners::SafesResponse,
         owners::DelegateResponse,
         owners::CreateDelegateBody,
         owners::DeleteDelegateBody,
+        owners::DeleteSafeDelegateBody,
         // Safes
         safes::SafeInfoResponse,
         safes::SafeCreationResponse,
@@ -92,6 +106,8 @@ use crate::routes::{
         // Transfers
         transactions::TransferResponse,
         transactions::ModuleTransactionResponse,
+        transactions::SingleTransferResponse,
+        transactions::TokenInfoResponse,
         // Safe Messages
         safe_messages::SafeMessageResponse,
         safe_messages::SafeMessageConfirmationResponse,
@@ -103,6 +119,8 @@ use crate::routes::{
         account_abstraction::SafeOperationResponse,
         account_abstraction::SafeOperationWithUserOperationResponse,
         account_abstraction::UserOperationWithSafeOperationResponse,
+        account_abstraction::CreateSafeOperationBody,
+        account_abstraction::AddSafeOperationConfirmationBody,
     )),
     tags(
         (name = "health", description = "Health check endpoints"),

@@ -23,6 +23,9 @@ pub fn v1_router() -> Router<AppState> {
         .route("/about/", get(about::about))
         .route("/about/indexing/", get(about::indexing_status))
         .route("/about/singletons/", get(about::singletons))
+        .route("/about/ethereum-rpc/", get(about::ethereum_rpc))
+        .route("/about/ethereum-tracing-rpc/", get(about::ethereum_tracing_rpc))
+        .route("/about/deployments/", get(about::deployments))
         .route(
             "/owners/{address}/safes/",
             get(owners::safes_by_owner),
@@ -39,7 +42,22 @@ pub fn v1_router() -> Router<AppState> {
             "/delegates/{delegate_address}/",
             delete(owners::delete_delegate),
         )
+        // Single transfer lookup
+        .route(
+            "/transfer/{transfer_id}/",
+            get(transactions::get_transfer),
+        )
+        // Single module transaction lookup
+        .route(
+            "/module-transaction/{module_transaction_id}/",
+            get(transactions::get_module_tx),
+        )
         // Safe info and creation
+        // Per-safe delegate deletion
+        .route(
+            "/safes/{address}/delegates/{delegate_address}/",
+            delete(owners::delete_safe_delegate),
+        )
         .route(
             "/safes/{address}/",
             get(safes::safe_info),
@@ -95,6 +113,10 @@ pub fn v1_router() -> Router<AppState> {
         )
         // Tokens
         .route(
+            "/tokens/lists/",
+            get(tokens::token_lists),
+        )
+        .route(
             "/tokens/",
             get(tokens::list_tokens),
         )
@@ -128,11 +150,11 @@ pub fn v1_router() -> Router<AppState> {
         )
         .route(
             "/account-abstraction/safes/{address}/safe-operations/",
-            get(account_abstraction::list_safe_operations),
+            get(account_abstraction::list_safe_operations).post(account_abstraction::create_safe_operation),
         )
         .route(
             "/account-abstraction/safe-operations/{hash}/confirmations/",
-            get(account_abstraction::list_safe_operation_confirmations),
+            get(account_abstraction::list_safe_operation_confirmations).post(account_abstraction::add_safe_operation_confirmation),
         )
         .route(
             "/account-abstraction/user-operations/{hash}/",

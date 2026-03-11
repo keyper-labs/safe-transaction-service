@@ -322,6 +322,47 @@ ORDER BY timestamp DESC"#
     )
 }
 
+/// Row returned from a single ERC20 transfer lookup.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Erc20TransferRow {
+    pub ethereum_tx_id: Vec<u8>,
+    pub timestamp: DateTime<Utc>,
+    pub block_number: i32,
+    #[sqlx(rename = "_from")]
+    pub from_addr: Vec<u8>,
+    pub to: Option<Vec<u8>>,
+    pub address: Vec<u8>,       // token address
+    pub log_index: i32,
+    pub value: BigDecimal,
+}
+
+/// Row returned from a single ERC721 transfer lookup.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Erc721TransferRow {
+    pub ethereum_tx_id: Vec<u8>,
+    pub timestamp: DateTime<Utc>,
+    pub block_number: i32,
+    #[sqlx(rename = "_from")]
+    pub from_addr: Vec<u8>,
+    pub to: Option<Vec<u8>>,
+    pub address: Vec<u8>,       // token address
+    pub log_index: i32,
+    pub token_id: BigDecimal,
+}
+
+/// Row returned from a single ether transfer (InternalTx) lookup.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EtherTransferRow {
+    pub ethereum_tx_id: Vec<u8>,
+    pub timestamp: DateTime<Utc>,
+    pub block_number: i32,
+    #[sqlx(rename = "_from")]
+    pub from_addr: Vec<u8>,
+    pub to: Option<Vec<u8>>,
+    pub value: BigDecimal,
+    pub trace_address: String,
+}
+
 impl<'a> TransferRepo<'a> {
     /// Returns paginated transfers (ERC20 + ERC721 + Ether) for a Safe address.
     ///
@@ -518,6 +559,71 @@ impl<'a> TransferRepo<'a> {
             .await?;
 
         Ok((count, rows))
+    }
+
+    /// Finds a single ERC20 transfer by transaction hash and log index.
+    pub async fn find_erc20_by_tx_and_log(
+        &self,
+        tx_hash: &[u8],
+        log_index: i32,
+    ) -> Result<Option<Erc20TransferRow>, AppError> {
+        let row = sqlx::query_as::<_, Erc20TransferRow>(
+            r#"
+            SELECT ethereum_tx_id, timestamp, block_number, _from, "to", address, log_index, value
+            FROM history_erc20transfer
+            WHERE ethereum_tx_id = $1 AND log_index = $2
+            "#,
+        )
+        .bind(tx_hash)
+        .bind(log_index)
+        .fetch_optional(self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Finds a single ERC721 transfer by transaction hash and log index.
+    pub async fn find_erc721_by_tx_and_log(
+        &self,
+        tx_hash: &[u8],
+        log_index: i32,
+    ) -> Result<Option<Erc721TransferRow>, AppError> {
+        let row = sqlx::query_as::<_, Erc721TransferRow>(
+            r#"
+            SELECT ethereum_tx_id, timestamp, block_number, _from, "to", address, log_index, token_id
+            FROM history_erc721transfer
+            WHERE ethereum_tx_id = $1 AND log_index = $2
+            "#,
+        )
+        .bind(tx_hash)
+        .bind(log_index)
+        .fetch_optional(self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Finds a single ether transfer (InternalTx) by transaction hash and trace address.
+    /// Only returns rows where value > 0, tx_type = 0, and call_type = 0.
+    pub async fn find_ether_by_tx_and_trace(
+        &self,
+        tx_hash: &[u8],
+        trace_address: &str,
+    ) -> Result<Option<EtherTransferRow>, AppError> {
+        let row = sqlx::query_as::<_, EtherTransferRow>(
+            r#"
+            SELECT ethereum_tx_id, timestamp, block_number, _from, "to", value, trace_address
+            FROM history_internaltx
+            WHERE ethereum_tx_id = $1
+              AND trace_address = $2
+              AND value > 0
+              AND tx_type = 0
+              AND call_type = 0
+            "#,
+        )
+        .bind(tx_hash)
+        .bind(trace_address)
+        .fetch_optional(self.pool)
+        .await?;
+        Ok(row)
     }
 }
 
