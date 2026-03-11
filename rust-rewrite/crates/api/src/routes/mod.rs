@@ -8,6 +8,9 @@ pub mod safe_messages;
 pub mod safes;
 pub mod tokens;
 pub mod transactions;
+pub mod v2;
+pub mod v2_delegates;
+pub mod v2_transactions;
 
 use axum::middleware as axum_mw;
 use axum::routing::{delete, get, post};
@@ -17,6 +20,46 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::openapi::ApiDoc;
 use crate::state::AppState;
+
+pub fn v2_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/owners/{address}/safes/",
+            get(v2::safes_by_owner_v2),
+        )
+        .route(
+            "/modules/{address}/safes/",
+            get(v2::safes_by_module_v2),
+        )
+        .route(
+            "/safes/{address}/balances/",
+            get(v2::safe_balances_v2),
+        )
+        // V2 delegates
+        .route(
+            "/delegates/",
+            get(v2_delegates::list_delegates).post(v2_delegates::create_delegate),
+        )
+        .route(
+            "/delegates/{delegate_address}/",
+            delete(v2_delegates::delete_delegate),
+        )
+        // V2 multisig transactions
+        .route(
+            "/safes/{address}/multisig-transactions/",
+            get(v2_transactions::list_multisig_txs_v2),
+        )
+        .route(
+            "/multisig-transactions/{safe_tx_hash}/",
+            get(v2_transactions::get_multisig_tx_v2)
+                .delete(v2_transactions::delete_multisig_tx_v2),
+        )
+        // V2 all transactions
+        .route(
+            "/safes/{address}/all-transactions/",
+            get(v2_transactions::all_transactions_v2),
+        )
+}
 
 pub fn v1_router() -> Router<AppState> {
     Router::new()
@@ -183,6 +226,7 @@ pub fn router() -> Router<AppState> {
         })
         .route("/check/", get(health::health_check))
         .nest("/api/v1", v1_router())
+        .nest("/api/v2", v2_router())
         .merge(metrics_route)
         .layer(axum_mw::from_fn(
             crate::middleware::metrics::track_metrics,

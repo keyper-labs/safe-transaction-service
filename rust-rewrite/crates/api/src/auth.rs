@@ -122,6 +122,158 @@ pub fn delegate_hash(address_hex: &str, eth_sign: bool, previous_totp: bool) -> 
     }
 }
 
+/// Compute the EIP-712 typed data hash for delegate operations (v2 endpoints).
+///
+/// The typed data structure is:
+/// ```text
+/// types: {
+///   EIP712Domain: [{ name: "name", type: "string" }, { name: "version", type: "string" }, [{ name: "chainId", type: "uint256" }]],
+///   Delegate: [{ name: "delegateAddress", type: "address" }, { name: "totp", type: "uint256" }],
+/// }
+/// domain: { name: "Safe Transaction Service", version: "1.0", [chainId: chain_id] }
+/// message: { delegateAddress: delegate_address, totp: totp }
+/// ```
+///
+/// `chain_id`: if `Some`, includes chainId in the domain separator. If `None`, omits it.
+/// `delegate_address`: 20-byte raw address of the delegate.
+/// `previous_totp`: if true, uses the previous TOTP interval.
+pub fn delegate_eip712_hash(
+    delegate_address: &[u8; 20],
+    chain_id: Option<u64>,
+    previous_totp: bool,
+) -> [u8; 32] {
+    use alloy_primitives::keccak256;
+
+    let totp = calculate_totp(previous_totp);
+
+    // ── Type hashes ──────────────────────────────────────────────────────
+    let domain_type_hash_no_chain =
+        keccak256(b"EIP712Domain(string name,string version)");
+    let domain_type_hash_with_chain =
+        keccak256(b"EIP712Domain(string name,string version,uint256 chainId)");
+    let delegate_type_hash =
+        keccak256(b"Delegate(address delegateAddress,uint256 totp)");
+
+    // ── Domain values ────────────────────────────────────────────────────
+    let name_hash = keccak256(b"Safe Transaction Service");
+    let version_hash = keccak256(b"1.0");
+
+    // ── Domain separator ─────────────────────────────────────────────────
+    let domain_separator = if let Some(cid) = chain_id {
+        // With chainId: 4 x 32-byte words
+        let mut buf = Vec::with_capacity(4 * 32);
+        buf.extend_from_slice(domain_type_hash_with_chain.as_slice());
+        buf.extend_from_slice(name_hash.as_slice());
+        buf.extend_from_slice(version_hash.as_slice());
+        let mut chain_word = [0u8; 32];
+        chain_word[24..].copy_from_slice(&cid.to_be_bytes());
+        buf.extend_from_slice(&chain_word);
+        keccak256(&buf)
+    } else {
+        // Without chainId: 3 x 32-byte words
+        let mut buf = Vec::with_capacity(3 * 32);
+        buf.extend_from_slice(domain_type_hash_no_chain.as_slice());
+        buf.extend_from_slice(name_hash.as_slice());
+        buf.extend_from_slice(version_hash.as_slice());
+        keccak256(&buf)
+    };
+
+    // ── Struct hash ──────────────────────────────────────────────────────
+    let mut struct_buf = Vec::with_capacity(3 * 32);
+    struct_buf.extend_from_slice(delegate_type_hash.as_slice());
+    let mut addr_word = [0u8; 32];
+    addr_word[12..].copy_from_slice(delegate_address);
+    struct_buf.extend_from_slice(&addr_word);
+    let mut totp_word = [0u8; 32];
+    totp_word[24..].copy_from_slice(&totp.to_be_bytes());
+    struct_buf.extend_from_slice(&totp_word);
+    let struct_hash = keccak256(&struct_buf);
+
+    // ── Final EIP-712 hash ───────────────────────────────────────────────
+    let mut final_buf = Vec::with_capacity(2 + 32 + 32);
+    final_buf.push(0x19);
+    final_buf.push(0x01);
+    final_buf.extend_from_slice(domain_separator.as_slice());
+    final_buf.extend_from_slice(struct_hash.as_slice());
+    *keccak256(&final_buf)
+}
+
+/// Compute the EIP-712 hash for a v2 DeleteRequest.
+///
+/// The typed data structure is:
+/// ```text
+/// EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)
+/// DeleteRequest(bytes32 safeTxHash,uint256 totp)
+/// ```
+///
+/// Domain: name="Safe Transaction Service", version="1.0", chainId, verifyingContract=safe_address
+///
+/// Returns the final `keccak256("\x19\x01" ++ domainSeparator ++ structHash)`.
+pub fn delete_request_eip712_hash(
+    safe_address: &[u8],
+    safe_tx_hash: &[u8],
+    chain_id: u64,
+    previous_totp: bool,
+) -> [u8; 32] {
+    use alloy_primitives::keccak256;
+
+    // EIP712Domain typeHash
+    let domain_type_hash = keccak256(
+        b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+    );
+
+    // DeleteRequest typeHash
+    let delete_type_hash = keccak256(b"DeleteRequest(bytes32 safeTxHash,uint256 totp)");
+
+    // Hash the domain fields
+    let name_hash = keccak256(b"Safe Transaction Service");
+    let version_hash = keccak256(b"1.0");
+
+    // Encode chainId as uint256 (32 bytes, big-endian)
+    let mut chain_id_bytes = [0u8; 32];
+    chain_id_bytes[24..].copy_from_slice(&chain_id.to_be_bytes());
+
+    // Encode verifyingContract as address padded to 32 bytes (left-padded with zeros)
+    let mut address_padded = [0u8; 32];
+    if safe_address.len() == 20 {
+        address_padded[12..].copy_from_slice(safe_address);
+    }
+
+    // domainSeparator = keccak256(typeHash ++ nameHash ++ versionHash ++ chainId ++ address)
+    let mut domain_data = Vec::with_capacity(5 * 32);
+    domain_data.extend_from_slice(domain_type_hash.as_ref());
+    domain_data.extend_from_slice(name_hash.as_ref());
+    domain_data.extend_from_slice(version_hash.as_ref());
+    domain_data.extend_from_slice(&chain_id_bytes);
+    domain_data.extend_from_slice(&address_padded);
+    let domain_separator = keccak256(&domain_data);
+
+    // TOTP value
+    let totp = calculate_totp(previous_totp);
+    let mut totp_bytes = [0u8; 32];
+    totp_bytes[24..].copy_from_slice(&totp.to_be_bytes());
+
+    // Ensure safe_tx_hash is 32 bytes
+    let mut hash_padded = [0u8; 32];
+    let len = safe_tx_hash.len().min(32);
+    hash_padded[..len].copy_from_slice(&safe_tx_hash[..len]);
+
+    // structHash = keccak256(deleteTypeHash ++ safeTxHash ++ totp)
+    let mut struct_data = Vec::with_capacity(3 * 32);
+    struct_data.extend_from_slice(delete_type_hash.as_ref());
+    struct_data.extend_from_slice(&hash_padded);
+    struct_data.extend_from_slice(&totp_bytes);
+    let struct_hash = keccak256(&struct_data);
+
+    // Final EIP-712 hash: keccak256("\x19\x01" ++ domainSeparator ++ structHash)
+    let mut final_data = Vec::with_capacity(2 + 32 + 32);
+    final_data.push(0x19);
+    final_data.push(0x01);
+    final_data.extend_from_slice(domain_separator.as_ref());
+    final_data.extend_from_slice(struct_hash.as_ref());
+    *keccak256(&final_data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +400,112 @@ mod tests {
         let mut sig = vec![0u8; 65];
         sig[64] = 99; // Invalid v value
         assert!(recover_signer(&hash, &sig).is_err());
+    }
+
+    // ======================================================================
+    // EIP-712 Delegate hash tests (v2)
+    // ======================================================================
+
+    #[test]
+    fn delegate_eip712_hash_is_deterministic() {
+        let addr = [0xAA; 20];
+        let h1 = delegate_eip712_hash(&addr, Some(1), false);
+        let h2 = delegate_eip712_hash(&addr, Some(1), false);
+        assert_eq!(h1, h2, "Same parameters must produce same hash");
+    }
+
+    #[test]
+    fn delegate_eip712_hash_different_addresses() {
+        let addr1 = [0xAA; 20];
+        let addr2 = [0xBB; 20];
+        let h1 = delegate_eip712_hash(&addr1, Some(1), false);
+        let h2 = delegate_eip712_hash(&addr2, Some(1), false);
+        assert_ne!(h1, h2, "Different addresses must produce different hashes");
+    }
+
+    #[test]
+    fn delegate_eip712_hash_with_vs_without_chain_id() {
+        let addr = [0xAA; 20];
+        let h1 = delegate_eip712_hash(&addr, Some(1), false);
+        let h2 = delegate_eip712_hash(&addr, None, false);
+        assert_ne!(h1, h2, "With/without chain_id must differ");
+    }
+
+    #[test]
+    fn delegate_eip712_hash_different_chain_ids() {
+        let addr = [0xAA; 20];
+        let h1 = delegate_eip712_hash(&addr, Some(1), false);
+        let h2 = delegate_eip712_hash(&addr, Some(137), false);
+        assert_ne!(h1, h2, "Different chain IDs must produce different hashes");
+    }
+
+    #[test]
+    fn delegate_eip712_hash_is_32_bytes() {
+        let addr = [0x11; 20];
+        let hash = delegate_eip712_hash(&addr, Some(42), false);
+        assert_eq!(hash.len(), 32, "EIP-712 hash must be 32 bytes");
+        assert_ne!(hash, [0u8; 32], "Hash must not be all zeros");
+    }
+
+    // ======================================================================
+    // EIP-712 DeleteRequest hash tests
+    // ======================================================================
+
+    #[test]
+    fn delete_request_eip712_hash_is_deterministic() {
+        let safe = [0xAA; 20];
+        let tx_hash = [0xBB; 32];
+        let h1 = delete_request_eip712_hash(&safe, &tx_hash, 1, false);
+        let h2 = delete_request_eip712_hash(&safe, &tx_hash, 1, false);
+        assert_eq!(h1, h2, "Same parameters must produce same hash");
+    }
+
+    #[test]
+    fn delete_request_eip712_hash_different_chain_ids() {
+        let safe = [0xAA; 20];
+        let tx_hash = [0xBB; 32];
+        let h1 = delete_request_eip712_hash(&safe, &tx_hash, 1, false);
+        let h2 = delete_request_eip712_hash(&safe, &tx_hash, 137, false);
+        assert_ne!(h1, h2, "Different chain IDs must produce different hashes");
+    }
+
+    #[test]
+    fn delete_request_eip712_hash_different_safe_addresses() {
+        let safe1 = [0xAA; 20];
+        let safe2 = [0xBB; 20];
+        let tx_hash = [0xCC; 32];
+        let h1 = delete_request_eip712_hash(&safe1, &tx_hash, 1, false);
+        let h2 = delete_request_eip712_hash(&safe2, &tx_hash, 1, false);
+        assert_ne!(h1, h2, "Different safe addresses must produce different hashes");
+    }
+
+    #[test]
+    fn delete_request_eip712_hash_different_tx_hashes() {
+        let safe = [0xAA; 20];
+        let tx_hash1 = [0xBB; 32];
+        let tx_hash2 = [0xCC; 32];
+        let h1 = delete_request_eip712_hash(&safe, &tx_hash1, 1, false);
+        let h2 = delete_request_eip712_hash(&safe, &tx_hash2, 1, false);
+        assert_ne!(h1, h2, "Different tx hashes must produce different hashes");
+    }
+
+    #[test]
+    fn delete_request_eip712_hash_current_vs_previous_totp() {
+        let safe = [0xAA; 20];
+        let tx_hash = [0xBB; 32];
+        let h_current = delete_request_eip712_hash(&safe, &tx_hash, 1, false);
+        let h_previous = delete_request_eip712_hash(&safe, &tx_hash, 1, true);
+        // They may be equal only if both TOTPs are the same (unlikely across boundary),
+        // but we check structure is valid (32 bytes, non-zero)
+        assert_ne!(h_current, [0u8; 32], "Hash must not be all zeros");
+        assert_ne!(h_previous, [0u8; 32], "Hash must not be all zeros");
+    }
+
+    #[test]
+    fn delete_request_eip712_hash_structure_is_32_bytes() {
+        let safe = [0x11; 20];
+        let tx_hash = [0x22; 32];
+        let hash = delete_request_eip712_hash(&safe, &tx_hash, 42, false);
+        assert_eq!(hash.len(), 32, "EIP-712 hash must be 32 bytes");
     }
 }

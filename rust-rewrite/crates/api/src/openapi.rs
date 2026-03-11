@@ -2,7 +2,7 @@ use utoipa::OpenApi;
 
 use crate::routes::{
     about, account_abstraction, contracts, health, multisig_txs, owners, safe_messages, safes,
-    tokens, transactions,
+    tokens, transactions, v2, v2_delegates, v2_transactions,
 };
 
 #[derive(OpenApi)]
@@ -69,6 +69,17 @@ use crate::routes::{
         account_abstraction::add_safe_operation_confirmation,
         account_abstraction::get_user_operation,
         account_abstraction::list_user_operations,
+        // v2 endpoints
+        v2::safes_by_owner_v2,
+        v2::safes_by_module_v2,
+        v2::safe_balances_v2,
+        v2_delegates::list_delegates,
+        v2_delegates::create_delegate,
+        v2_delegates::delete_delegate,
+        v2_transactions::list_multisig_txs_v2,
+        v2_transactions::get_multisig_tx_v2,
+        v2_transactions::delete_multisig_tx_v2,
+        v2_transactions::all_transactions_v2,
     ),
     components(schemas(
         // About
@@ -121,6 +132,15 @@ use crate::routes::{
         account_abstraction::UserOperationWithSafeOperationResponse,
         account_abstraction::CreateSafeOperationBody,
         account_abstraction::AddSafeOperationConfirmationBody,
+        // v2
+        v2::SafeLastStatusResponse,
+        v2::PageSafeLastStatusResponse,
+        v2::PageBalanceResponse,
+        v2_delegates::DelegateResponse,
+        v2_delegates::CreateDelegateBody,
+        v2_delegates::DeleteDelegateBody,
+        v2_transactions::MultisigTxResponseV2,
+        v2_transactions::DeleteTxBodyV2,
     )),
     tags(
         (name = "health", description = "Health check endpoints"),
@@ -135,6 +155,11 @@ use crate::routes::{
         (name = "transactions", description = "Module and all-transactions views"),
         (name = "safe-messages", description = "Off-chain Safe message signing"),
         (name = "account-abstraction", description = "ERC-4337 account abstraction"),
+        (name = "v2-owners", description = "v2 Safe lookup by owner (paginated with full info)"),
+        (name = "v2-modules", description = "v2 Safe lookup by module (paginated with full info)"),
+        (name = "v2-safes", description = "v2 Safe balances (paginated)"),
+        (name = "v2-delegates", description = "v2 Delegate management (EIP-712 auth)"),
+        (name = "v2-transactions", description = "v2 Multisig and all-transactions views"),
     )
 )]
 pub struct ApiDoc;

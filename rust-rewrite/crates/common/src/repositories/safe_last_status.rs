@@ -133,6 +133,90 @@ impl<'a> SafeLastStatusRepo<'a> {
 
         Ok(rows.into_iter().map(|(addr,)| addr).collect())
     }
+
+    /// Returns full SafeLastStatus rows where the given address is an owner,
+    /// with pagination support. Returns (results, total_count).
+    ///
+    /// Used by the v2 `/owners/{address}/safes/` endpoint which returns full
+    /// Safe info instead of just addresses.
+    pub async fn safes_for_owner(
+        &self,
+        owner: &[u8],
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<SafeLastStatus>, i64), AppError> {
+        let count_row = sqlx::query_as::<_, (i64,)>(
+            r#"
+            SELECT COUNT(*)
+            FROM history_safelaststatus
+            WHERE owners @> ARRAY[$1::bytea]
+            "#,
+        )
+        .bind(owner)
+        .fetch_one(self.pool)
+        .await?;
+        let total_count = count_row.0;
+
+        let rows = sqlx::query_as::<_, SafeLastStatus>(
+            r#"
+            SELECT address, internal_tx_id, owners, threshold, nonce,
+                   master_copy, fallback_handler, guard, enabled_modules
+            FROM history_safelaststatus
+            WHERE owners @> ARRAY[$1::bytea]
+            ORDER BY address
+            LIMIT $2 OFFSET $3
+            "#,
+        )
+        .bind(owner)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(self.pool)
+        .await?;
+
+        Ok((rows, total_count))
+    }
+
+    /// Returns full SafeLastStatus rows where the given address is an enabled module,
+    /// with pagination support. Returns (results, total_count).
+    ///
+    /// Used by the v2 `/modules/{address}/safes/` endpoint which returns full
+    /// Safe info instead of just addresses.
+    pub async fn safes_for_module(
+        &self,
+        module: &[u8],
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<SafeLastStatus>, i64), AppError> {
+        let count_row = sqlx::query_as::<_, (i64,)>(
+            r#"
+            SELECT COUNT(*)
+            FROM history_safelaststatus
+            WHERE enabled_modules @> ARRAY[$1::bytea]
+            "#,
+        )
+        .bind(module)
+        .fetch_one(self.pool)
+        .await?;
+        let total_count = count_row.0;
+
+        let rows = sqlx::query_as::<_, SafeLastStatus>(
+            r#"
+            SELECT address, internal_tx_id, owners, threshold, nonce,
+                   master_copy, fallback_handler, guard, enabled_modules
+            FROM history_safelaststatus
+            WHERE enabled_modules @> ARRAY[$1::bytea]
+            ORDER BY address
+            LIMIT $2 OFFSET $3
+            "#,
+        )
+        .bind(module)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(self.pool)
+        .await?;
+
+        Ok((rows, total_count))
+    }
 }
 
 // SQL strings used by the repository — exposed as constants so tests can

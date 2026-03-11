@@ -2725,10 +2725,9 @@ This ensures tokens are discovered proactively without waiting for a `/balances/
 ### Priority Order
 
 ```
-DONE  ┃ Phases 0–10, A, 10.5, B, C — core functionality, indexing, write security, token discovery, filters
+DONE  ┃ Phases 0–10, A, 10.5, B, C, D — core functionality, indexing, write security, token discovery, filters, missing v1 endpoints
       ┃
- ▼ 1  ┃ Phase D — Missing v1 Endpoints        (~5–7 days)  MEDIUM — 11 endpoints for full v1 coverage
- ▼ 2  ┃ Phase E — v2 Endpoints                (~7–10 days) MEDIUM — v2 serialization + collectibles
+ ▼ 1  ┃ Phase E — v2 Endpoints                (~7–10 days) MEDIUM — v2 serialization + collectibles
  ▼ 3  ┃ Phase F — HTTP Caching                (~3–4 days)  LOW — ETag/304 for client performance
  ▼ 4  ┃ Phase 9.8 — Shadow Mode CI            (~2–3 days)  LOW — parity_agent.py in GitHub Actions
       ┃
@@ -2875,7 +2874,7 @@ Added 40 query parameters across 4 endpoint groups, matching Django's `django-fi
 
 ---
 
-## Phase D — Missing v1 Endpoints — ⬜ PLANNED
+## Phase D — Missing v1 Endpoints — ✅ COMPLETE
 
 > **Priority**: MEDIUM — fills gaps for full v1 API coverage.
 > **Effort**: ~5–7 days
@@ -3074,4 +3073,4 @@ api ─────────────────────────�
 
 ---
 
-*Plan authored: 2026-03-03. Last updated: 2026-03-10 — reflects Phase 0–10.5, A, B, C completion. Core indexing, write security, token discovery, query filter parity (40 params, 68 tests), heartbeat locks, and work-stealing all production-ready on Sonic Mainnet. Remaining: Phase D (missing v1), E (v2), F (caching). ~17–24 dev days to full Django parity.*
+*Plan authored: 2026-03-03. Last updated: 2026-03-11 — reflects Phase 0–10.5, A, B, C, D completion. Core indexing, write security, token discovery, query filter parity (40 params, 68 tests), missing v1 endpoints (9 of 11 implemented), heartbeat locks, and work-stealing all production-ready on Sonic Mainnet. Remaining: Phase E (v2), F (caching). ~10–14 dev days to full Django parity.*

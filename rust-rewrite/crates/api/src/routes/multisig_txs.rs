@@ -245,6 +245,16 @@ pub fn bytes_to_checksum_opt(b: &Option<Vec<u8>>) -> Option<String> {
     b.as_ref().map(|v| to_checksum_hex(v))
 }
 
+/// Public wrapper for parse_datetime, used by v2 handlers.
+pub fn parse_datetime_pub(s: &str) -> Option<DateTime<Utc>> {
+    parse_datetime(s)
+}
+
+/// Public wrapper for parse_hash, used by v2 handlers.
+pub fn parse_hash_pub(s: &str) -> Option<Vec<u8>> {
+    parse_hash(s)
+}
+
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let h = s.strip_prefix("0x").unwrap_or(s);
     if h.len() % 2 != 0 {

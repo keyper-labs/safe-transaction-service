@@ -60,7 +60,7 @@ fn transfer_id(
     }
 }
 
-fn transfer_row_to_response(
+pub fn transfer_row_to_response(
     row: &common::repositories::transfer::TransferRow,
 ) -> TransferResponse {
     let tx_hash_hex: String = row.ethereum_tx_id.iter().map(|b| format!("{b:02x}")).collect();

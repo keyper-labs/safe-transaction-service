@@ -447,6 +447,110 @@ impl<'a> MultisigTransactionRepo<'a> {
 
         Ok(())
     }
+
+    /// Returns the count of distinct nonces for trusted multisig transactions belonging to the
+    /// given Safe. Used by the v2 multisig transaction list endpoint.
+    pub async fn count_unique_nonce(&self, safe: &[u8]) -> Result<i64, AppError> {
+        let (count,): (i64,) = sqlx::query_as(
+            r#"
+            SELECT COUNT(DISTINCT nonce)
+            FROM history_multisigtransaction
+            WHERE safe = $1
+              AND trusted = true
+            "#,
+        )
+        .bind(safe)
+        .fetch_one(self.pool)
+        .await?;
+
+        Ok(count)
+    }
+
+    /// Returns the count of distinct nonces for multisig transactions belonging to the given
+    /// Safe, applying the same filter set as `list_for_safe_filtered`.
+    pub async fn count_unique_nonce_filtered(
+        &self,
+        safe: &[u8],
+        filter: &MultisigTxQueryFilter,
+    ) -> Result<i64, AppError> {
+        let join_clause =
+            "LEFT JOIN history_ethereumtx et ON mt.ethereum_tx_id = et.tx_hash \
+             LEFT JOIN history_ethereumblock eb ON et.block_id = eb.number";
+
+        let where_clause = r#"
+            WHERE mt.safe = $1
+              AND ($2::boolean IS NULL OR mt.trusted = $2)
+              AND ($3::boolean IS NULL OR (mt.ethereum_tx_id IS NOT NULL) = $3)
+              AND ($4::boolean IS NULL OR
+                   CASE WHEN $4::boolean = TRUE THEN
+                       EXISTS (SELECT 1 FROM history_multisigconfirmation mc
+                               WHERE mc.multisig_transaction_hash = mt.safe_tx_hash)
+                   ELSE
+                       NOT EXISTS (SELECT 1 FROM history_multisigconfirmation mc
+                                   WHERE mc.multisig_transaction_hash = mt.safe_tx_hash)
+                   END)
+              AND ($5::timestamptz IS NULL OR eb.timestamp >= $5)
+              AND ($6::timestamptz IS NULL OR eb.timestamp <= $6)
+              AND ($7::timestamptz IS NULL OR mt.created >= $7)
+              AND ($8::timestamptz IS NULL OR mt.created <= $8)
+              AND ($9::timestamptz IS NULL OR mt.modified >= $9)
+              AND ($10::timestamptz IS NULL OR mt.modified <= $10)
+              AND ($11::bytea IS NULL OR mt.ethereum_tx_id = $11)
+              AND ($12::bytea IS NULL OR mt.safe_tx_hash = $12)
+              AND ($13::bigint IS NULL OR mt.nonce = $13)
+              AND ($14::bigint IS NULL OR mt.nonce >= $14)
+              AND ($15::bigint IS NULL OR mt.nonce <= $15)
+              AND ($16::bytea IS NULL OR mt."to" = $16)
+              AND ($17::numeric IS NULL OR mt.value = $17)
+              AND ($18::numeric IS NULL OR mt.value > $18)
+              AND ($19::numeric IS NULL OR mt.value < $19)
+              AND ($20::boolean IS NULL OR mt.failed = $20)
+        "#;
+
+        let sql = format!(
+            "SELECT COUNT(DISTINCT mt.nonce) FROM history_multisigtransaction mt {} {}",
+            join_clause, where_clause
+        );
+
+        let (count,): (i64,) = sqlx::query_as(&sql)
+            .bind(safe)                           // $1
+            .bind(filter.trusted)                 // $2
+            .bind(filter.executed)                // $3
+            .bind(filter.has_confirmations)       // $4
+            .bind(filter.execution_date_gte)      // $5
+            .bind(filter.execution_date_lte)      // $6
+            .bind(filter.submission_date_gte)      // $7
+            .bind(filter.submission_date_lte)      // $8
+            .bind(filter.modified_gte)            // $9
+            .bind(filter.modified_lte)            // $10
+            .bind(&filter.transaction_hash)       // $11
+            .bind(&filter.safe_tx_hash)           // $12
+            .bind(filter.nonce)                   // $13
+            .bind(filter.nonce_gte)               // $14
+            .bind(filter.nonce_lte)               // $15
+            .bind(&filter.to)                     // $16
+            .bind(&filter.value)                  // $17
+            .bind(&filter.value_gt)               // $18
+            .bind(&filter.value_lt)               // $19
+            .bind(filter.failed)                  // $20
+            .fetch_one(self.pool)
+            .await?;
+
+        Ok(count)
+    }
+
+    /// Deletes a multisig transaction by its safe_tx_hash.
+    /// Returns true if a row was deleted, false if no row matched.
+    pub async fn delete_by_hash(&self, safe_tx_hash: &[u8]) -> Result<bool, AppError> {
+        let result = sqlx::query(
+            "DELETE FROM history_multisigtransaction WHERE safe_tx_hash = $1",
+        )
+        .bind(safe_tx_hash)
+        .execute(self.pool)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 #[cfg(test)]

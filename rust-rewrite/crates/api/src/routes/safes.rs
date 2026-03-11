@@ -310,7 +310,7 @@ pub async fn safe_creation(
 
 // ── Balance types and handler ────────────────────────────────────────────────
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BalanceTokenInfo {
     pub name: String,
@@ -319,7 +319,7 @@ pub struct BalanceTokenInfo {
     pub logo_uri: Option<String>,
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BalanceResponse {
     pub token_address: Option<String>,
