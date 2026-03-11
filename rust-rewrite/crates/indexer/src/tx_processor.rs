@@ -134,6 +134,8 @@ impl TxProcessorService {
             };
 
             let is_exec = decoded.function_name == "execTransaction";
+            let is_module_tx = decoded.function_name == "execTransactionFromModule"
+                || decoded.function_name == "execTransactionFromModuleReturnData";
 
             match SafeProcessor::apply(&state, func) {
                 Ok(new_state) => {
@@ -200,6 +202,40 @@ impl TxProcessorService {
                                 itx_id = decoded.internal_tx_id,
                                 error = %e,
                                 "failed to insert MultisigTransaction"
+                            );
+                        }
+                    }
+
+                    // For execTransactionFromModule, create ModuleTransaction +
+                    // SafeRelevantTransaction rows (mirrors Django's tx_processor).
+                    if is_module_tx {
+                        if let Err(e) = insert_module_tx(
+                            &self.pool,
+                            decoded,
+                            safe_address,
+                        )
+                        .await
+                        {
+                            warn!(
+                                safe = %safe_hex,
+                                itx_id = decoded.internal_tx_id,
+                                error = %e,
+                                "failed to insert ModuleTransaction"
+                            );
+                        }
+
+                        if let Err(e) = insert_relevant_tx(
+                            &self.pool,
+                            decoded.internal_tx_id,
+                            safe_address,
+                        )
+                        .await
+                        {
+                            warn!(
+                                safe = %safe_hex,
+                                itx_id = decoded.internal_tx_id,
+                                error = %e,
+                                "failed to insert SafeRelevantTransaction for module tx"
                             );
                         }
                     }
@@ -424,6 +460,72 @@ async fn insert_safe_status(
 /// Insert a `history_saferelevanttransaction` row linking this tx to the Safe.
 ///
 /// Uses a sub-select to pull timestamp and ethereum_tx_id from the InternalTx row.
+/// Insert a `ModuleTransaction` row from a decoded `execTransactionFromModule` event.
+/// Mirrors Django's `tx_processor.py` lines 644–656.
+async fn insert_module_tx(
+    pool: &sqlx::PgPool,
+    decoded: &common::models::internal_tx_decoded::InternalTxDecoded,
+    safe_address: &[u8],
+) -> Result<(), AppError> {
+    let args = &decoded.arguments;
+
+    let module = json_to_addr_bytes(args.get("module").unwrap_or(&serde_json::Value::Null))
+        .unwrap_or_else(|| vec![0u8; 20]);
+    let to = json_to_addr_bytes(args.get("to").unwrap_or(&serde_json::Value::Null))
+        .unwrap_or_else(|| vec![0u8; 20]);
+
+    let value = match args.get("value") {
+        Some(v) => {
+            let u = json_to_u256(v);
+            u256_to_bigdecimal(&u)
+        }
+        None => BigDecimal::from(0),
+    };
+
+    let operation = args
+        .get("operation")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as i16;
+
+    let data: Option<Vec<u8>> = args.get("data").and_then(|v| {
+        let hex = v.as_str()?;
+        let bytes = hex_str_to_bytes(hex);
+        if bytes.is_empty() { None } else { Some(bytes) }
+    });
+
+    let now = chrono::Utc::now();
+
+    sqlx::query(
+        r#"
+        INSERT INTO history_moduletransaction
+            (internal_tx_id, safe, module, "to", value, data, operation, failed, created, modified)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        ON CONFLICT (internal_tx_id) DO NOTHING
+        "#,
+    )
+    .bind(decoded.internal_tx_id)
+    .bind(safe_address)
+    .bind(&module)
+    .bind(&to)
+    .bind(&value)
+    .bind(&data)
+    .bind(operation)
+    .bind(false) // failed = false (Django checks ExecutionFromModuleFailure, we default to false for L2)
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map_err(AppError::Database)?;
+
+    debug!(
+        safe = hex_addr(safe_address),
+        itx_id = decoded.internal_tx_id,
+        module = hex_addr(&module),
+        "inserted ModuleTransaction"
+    );
+    Ok(())
+}
+
 async fn insert_relevant_tx(
     pool: &sqlx::PgPool,
     internal_tx_id: i64,

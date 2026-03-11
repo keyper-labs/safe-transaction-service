@@ -718,6 +718,10 @@ Also added graceful handling for entirely-rate-limited sub-batches (when the res
 | 11 | ERC20 FK violations | Critical | Silent RPC null drops + no FK guard | `erc20.rs`, `provider.rs` |
 | 12 | SafeAddressCache stale | Critical | Incremental query used `created` not `modified` | `cache.rs` |
 | 13 | Batch RPC rate limiting | High | Entire batch sent to one endpoint, exceeding 50/sec | `provider.rs` |
+| 14 | ERC20 retroactive captures | High | ERC20 indexer used CURRENT Safe set for historical blocks | `erc20.rs`, `cache.rs` |
+| 15 | ERC721 classified as ERC20 | Medium | All Transfer events stored as ERC20 regardless of topic count | `erc20.rs` |
+| 16 | approve() ABI collision | Medium | ERC721 overwriting ERC20 in selector HashMap | `tx_decoder.rs` |
+| 17 | ModuleTransaction not created | High | execTransactionFromModule treated as no-op | `safe_events.rs`, `tx_processor.rs` |
 | — | Stale local workers | Critical | Host processes competing with Docker | Operational (not a code fix) |
 | — | Slow proxy sync | Low | Small batch + long interval | `worker.rs`, `indexing.rs` |
 | — | ERC20 batch too large | High | Uniform 50k batch; 111k logs/batch on Sonic | `indexing.rs` |

@@ -511,11 +511,14 @@ pub const ERC721_ABI_JSON: &str = r#"[
 /// Creates a `TxDecoder` pre-loaded with hardcoded Safe + ERC20/721 + MultiSend ABIs.
 pub fn create_default_decoder() -> TxDecoder {
     let mut decoder = TxDecoder::new();
+    // ERC721 loaded before ERC20 so that ERC20's `approve(address,uint256)`
+    // wins the selector collision — matching Django's behaviour where the
+    // default parameter names are (spender, value) not (to, tokenId).
     decoder.load_abis(&[
         SAFE_V1_3_ABI_JSON,
         MULTISEND_ABI_JSON,
-        ERC20_ABI_JSON,
         ERC721_ABI_JSON,
+        ERC20_ABI_JSON,
     ]);
     decoder
 }
@@ -622,6 +625,33 @@ mod tests {
         assert_eq!(decoded.parameters.len(), 2);
         assert_eq!(decoded.parameters[0].name, "to");
         assert_eq!(decoded.parameters[1].name, "value");
+    }
+
+    #[test]
+    fn test_decode_approve_uses_erc20_param_names() {
+        // approve(address,uint256) → selector 0x095ea7b3
+        // ERC20 names: (spender, value) — should win over ERC721 (to, tokenId)
+        let decoder = create_default_decoder();
+
+        let mut calldata = vec![0x09, 0x5e, 0xa7, 0xb3];
+        // spender address (padded to 32 bytes)
+        let mut addr = vec![0u8; 12];
+        addr.extend_from_slice(&[0xAA; 20]);
+        calldata.extend_from_slice(&addr);
+        // value: 500
+        let mut val = vec![0u8; 30];
+        val.extend_from_slice(&[0x01, 0xF4]);
+        calldata.extend_from_slice(&val);
+
+        let result = decoder.decode_transaction_with_types(&calldata, None);
+        assert!(result.is_ok());
+        let decoded = result.unwrap();
+        assert_eq!(decoded.method, "approve");
+        assert_eq!(decoded.parameters.len(), 2);
+        assert_eq!(decoded.parameters[0].name, "spender", "must use ERC20 param name, not ERC721 'to'");
+        assert_eq!(decoded.parameters[0].param_type, "address");
+        assert_eq!(decoded.parameters[1].name, "value", "must use ERC20 param name, not ERC721 'tokenId'");
+        assert_eq!(decoded.parameters[1].param_type, "uint256");
     }
 
     #[test]

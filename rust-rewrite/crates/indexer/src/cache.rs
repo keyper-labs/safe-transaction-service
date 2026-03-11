@@ -9,36 +9,59 @@ use crate::errors::IndexerError;
 
 // ── SafeAddressCache ────────────────────────────────────────────────────────
 
-/// Caches known Safe addresses from `history_safecontract`.
-/// On first load: fetches ALL addresses.
-/// On subsequent loads: only fetches new addresses since `last_checked`.
+/// Caches known Safe addresses from `history_safecontract` together with
+/// each Safe's **creation block** (from the linked `history_ethereumtx`).
+///
+/// The ERC20 indexer uses the creation block to skip Transfer events that
+/// occurred *before* the Safe was deployed — matching Django's behaviour
+/// where the Safe address set grows incrementally and old blocks are never
+/// rescanned with new addresses.
+///
+/// On first load: fetches ALL (address, creation_block) pairs.
+/// On subsequent loads: only fetches new entries since `last_checked`.
 #[derive(Clone)]
 pub struct SafeAddressCache {
     inner: Arc<RwLock<SafeAddressCacheInner>>,
 }
 
 struct SafeAddressCacheInner {
-    addresses: HashSet<Vec<u8>>,
+    /// address (20 bytes) → creation block number
+    addresses: HashMap<Vec<u8>, i32>,
     last_checked: Option<DateTime<Utc>>,
 }
+
+/// Row returned by the Safe address + creation block query.
+#[derive(sqlx::FromRow)]
+struct SafeAddrRow {
+    address: Vec<u8>,
+    creation_block: i32,
+}
+
+/// SQL to load Safe addresses with their creation block.
+/// JOINs through `history_ethereumtx` to get the block number of the
+/// transaction that created each SafeContract.
+const SAFE_ADDR_WITH_BLOCK_SQL: &str = r#"
+    SELECT sc.address, COALESCE(et.block_id, 0) AS creation_block
+    FROM history_safecontract sc
+    LEFT JOIN history_ethereumtx et ON sc.ethereum_tx_id = et.tx_hash
+"#;
 
 impl SafeAddressCache {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(SafeAddressCacheInner {
-                addresses: HashSet::new(),
+                addresses: HashMap::new(),
                 last_checked: None,
             })),
         }
     }
 
-    /// Get a snapshot of known addresses, refreshing from DB if needed.
-    /// On first call: `SELECT address FROM history_safecontract`
-    /// On subsequent calls: `SELECT address FROM history_safecontract WHERE created >= $1`
+    /// Get a snapshot of known addresses with creation blocks, refreshing
+    /// from DB if needed.
     pub async fn get_addresses(
         &self,
         pool: &sqlx::PgPool,
-    ) -> Result<HashSet<Vec<u8>>, IndexerError> {
+    ) -> Result<HashMap<Vec<u8>, i32>, IndexerError> {
         let needs_full_load = {
             let inner = self.inner.read().await;
             inner.last_checked.is_none()
@@ -47,15 +70,18 @@ impl SafeAddressCache {
         let mut inner = self.inner.write().await;
 
         if needs_full_load {
-            let all: Vec<Vec<u8>> =
-                sqlx::query_scalar("SELECT address FROM history_safecontract")
+            let rows: Vec<SafeAddrRow> =
+                sqlx::query_as(SAFE_ADDR_WITH_BLOCK_SQL)
                     .fetch_all(pool)
                     .await
                     .map_err(|e| {
                         IndexerError::Database(common::errors::AppError::Database(e))
                     })?;
-            let count = all.len();
-            inner.addresses = all.into_iter().collect();
+            let count = rows.len();
+            inner.addresses = rows
+                .into_iter()
+                .map(|r| (r.address, r.creation_block))
+                .collect();
             inner.last_checked = Some(Utc::now());
             debug!(
                 count,
@@ -63,23 +89,22 @@ impl SafeAddressCache {
             );
         } else {
             let since = inner.last_checked.unwrap();
-            let new_addrs: Vec<Vec<u8>> = sqlx::query_scalar(
-                "SELECT address FROM history_safecontract WHERE modified >= $1",
-            )
-            .bind(since)
-            .fetch_all(pool)
-            .await
-            .map_err(|e| {
-                IndexerError::Database(common::errors::AppError::Database(e))
-            })?;
-            if !new_addrs.is_empty() {
+            let sql = format!("{SAFE_ADDR_WITH_BLOCK_SQL} WHERE sc.modified >= $1");
+            let rows: Vec<SafeAddrRow> = sqlx::query_as(&sql)
+                .bind(since)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    IndexerError::Database(common::errors::AppError::Database(e))
+                })?;
+            if !rows.is_empty() {
                 debug!(
-                    new = new_addrs.len(),
-                    total = inner.addresses.len() + new_addrs.len(),
+                    new = rows.len(),
+                    total = inner.addresses.len() + rows.len(),
                     "SafeAddressCache: incremental refresh"
                 );
-                for addr in new_addrs {
-                    inner.addresses.insert(addr);
+                for r in rows {
+                    inner.addresses.insert(r.address, r.creation_block);
                 }
             }
             inner.last_checked = Some(Utc::now());
@@ -95,7 +120,7 @@ impl SafeAddressCache {
     ) -> Result<Vec<String>, IndexerError> {
         let addrs = self.get_addresses(pool).await?;
         Ok(addrs
-            .iter()
+            .keys()
             .map(|a| format!("0x{}", hex::encode(a)))
             .collect())
     }
@@ -206,7 +231,7 @@ mod tests {
     async fn safe_address_cache_starts_empty() {
         let cache = SafeAddressCache::new();
         let inner = cache.inner.read().await;
-        assert!(inner.addresses.is_empty());
+        assert!(inner.addresses.is_empty(), "addresses HashMap should start empty");
         assert!(inner.last_checked.is_none());
     }
 

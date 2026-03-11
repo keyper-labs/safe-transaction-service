@@ -639,19 +639,10 @@ pub fn decode_event_args(function_name: &str, log: &EthLog) -> Option<serde_json
             decode_safe_multisig_tx_args(log)
         }
         "execTransactionFromModule" => {
-            // SafeModuleTransaction — extract module address for downstream processing.
             // SafeModuleTransaction(address module, address to, uint256 value, bytes data, uint8 operation)
-            // All params are non-indexed, packed in data.
-            // For now, we only need the module address.
-            let data_hex = log.data.strip_prefix("0x").unwrap_or(&log.data);
-            if data_hex.len() >= 64 {
-                let module = checksum_hex(&format!("0x{}", &data_hex[24..64]));
-                Some(serde_json::json!({
-                    "module": module,
-                }))
-            } else {
-                None
-            }
+            // All params are non-indexed, ABI-encoded in log.data.
+            // Layout: [module(32)] [to(32)] [value(32)] [data_offset(32)] [operation(32)] [data_length(32)] [data_bytes...]
+            decode_safe_module_tx_args(log)
         }
         _ => None,
     }
@@ -698,6 +689,63 @@ fn extract_single_uint_param(log: &EthLog) -> Option<u64> {
         return u64::from_str_radix(trimmed, 16).ok();
     }
     None
+}
+
+/// Decode `SafeModuleTransaction` event data → JSON with module, to, value, data, operation.
+///
+/// ABI layout (all non-indexed):
+///   `(address module, address to, uint256 value, bytes data, uint8 operation)`
+/// This is ABI-encoded as:
+///   word 0: module (address, right-padded in 32 bytes)
+///   word 1: to
+///   word 2: value
+///   word 3: offset to `data` (dynamic)
+///   word 4: operation
+///   word 5: data length
+///   word 6+: data bytes
+fn decode_safe_module_tx_args(log: &EthLog) -> Option<serde_json::Value> {
+    let data_hex = log.data.strip_prefix("0x").unwrap_or(&log.data);
+    // Minimum 5 words (160 hex chars) for module + to + value + data_offset + operation
+    if data_hex.len() < 320 {
+        // Fallback: at least extract module if we have 1 word
+        if data_hex.len() >= 64 {
+            let module = checksum_hex(&format!("0x{}", &data_hex[24..64]));
+            return Some(serde_json::json!({ "module": module }));
+        }
+        return None;
+    }
+
+    let module = checksum_hex(&format!("0x{}", &data_hex[24..64]));
+    let to = checksum_hex(&format!("0x{}", &data_hex[88..128]));
+    let value_hex = &data_hex[128..192];
+    let value = u128::from_str_radix(value_hex.trim_start_matches('0'), 16).unwrap_or(0);
+    // word 4 (offset 256..320) = operation
+    let op_hex = &data_hex[256..320];
+    let operation = u8::from_str_radix(op_hex.trim_start_matches('0'), 16).unwrap_or(0);
+
+    // word 3 (offset 192..256) = data offset (should be 0xa0 = 160 = 5 words)
+    // word 5 (offset 320..384) = data length
+    let tx_data = if data_hex.len() >= 384 {
+        let data_len_hex = &data_hex[320..384];
+        let data_len = usize::from_str_radix(data_len_hex.trim_start_matches('0'), 16).unwrap_or(0);
+        if data_len > 0 && data_hex.len() >= 384 + data_len * 2 {
+            format!("0x{}", &data_hex[384..384 + data_len * 2])
+        } else if data_len == 0 {
+            "0x".to_string()
+        } else {
+            "0x".to_string()
+        }
+    } else {
+        "0x".to_string()
+    };
+
+    Some(serde_json::json!({
+        "module": module,
+        "to": to,
+        "value": value,
+        "data": tx_data,
+        "operation": operation,
+    }))
 }
 
 /// Decode `SafeMultiSigTransaction` event data and extract fields needed by

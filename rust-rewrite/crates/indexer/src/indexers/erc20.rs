@@ -11,6 +11,19 @@ use crate::{
     provider::{block_to_hex, parse_hex_u64, EthLog, LogFilter, RpcClient},
 };
 
+/// Checks whether a Safe address existed at the given block number.
+/// Returns true if the Safe's creation block is <= the transfer's block.
+fn safe_existed_at_block(
+    safe_addresses: &HashMap<Vec<u8>, i32>,
+    addr: &[u8],
+    block_number: u64,
+) -> bool {
+    match safe_addresses.get(addr) {
+        Some(&creation_block) => (creation_block as u64) <= block_number,
+        None => false,
+    }
+}
+
 /// The ERC20/ERC721 Transfer event topic0:
 /// `keccak256("Transfer(address,address,uint256)")`
 pub const TRANSFER_TOPIC: &str =
@@ -54,14 +67,23 @@ impl Erc20EventsIndexer {
         Ok(logs)
     }
 
-    /// Load all known Safe addresses from `history_safecontract` as raw 20-byte
-    /// vectors for fast membership testing.
-    async fn load_safe_addresses(&self) -> Result<HashSet<Vec<u8>>, IndexerError> {
-        let rows: Vec<Vec<u8>> = sqlx::query_scalar("SELECT address FROM history_safecontract")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
-        Ok(rows.into_iter().collect())
+    /// Load all known Safe addresses with creation blocks from
+    /// `history_safecontract` JOIN `history_ethereumtx`.
+    async fn load_safe_addresses(&self) -> Result<HashMap<Vec<u8>, i32>, IndexerError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            address: Vec<u8>,
+            creation_block: i32,
+        }
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT sc.address, COALESCE(et.block_id, 0) AS creation_block \
+             FROM history_safecontract sc \
+             LEFT JOIN history_ethereumtx et ON sc.ethereum_tx_id = et.tx_hash",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+        Ok(rows.into_iter().map(|r| (r.address, r.creation_block)).collect())
     }
 
     /// Convenience wrapper: loads Safe addresses from DB and uses ephemeral caches.
@@ -76,7 +98,8 @@ impl Erc20EventsIndexer {
 
     /// Process a batch of Transfer logs using **batch RPC** and **DB-first lookups**:
     ///
-    /// 1. Filter to transfers involving a known Safe.
+    /// 1. Filter to transfers involving a known Safe **that existed at the
+    ///    transfer's block** (matches Django's incremental approach).
     /// 2. Collect unique block numbers and tx hashes.
     /// 3. Check DB for already-known blocks/txs — skip RPC for those.
     /// 4. Batch-fetch unknown blocks and txs in 1–2 RPC calls.
@@ -85,12 +108,12 @@ impl Erc20EventsIndexer {
     ///
     /// Returns the number of ERC20Transfer rows inserted.
     ///
-    /// Accepts pre-loaded `safe_addresses` and caches to avoid
-    /// redundant DB/RPC calls across indexing cycles.
+    /// Accepts pre-loaded `safe_addresses` (address → creation_block) and
+    /// caches to avoid redundant DB/RPC calls across indexing cycles.
     pub async fn process_logs_cached(
         &self,
         logs: Vec<EthLog>,
-        safe_addresses: &HashSet<Vec<u8>>,
+        safe_addresses: &HashMap<Vec<u8>, i32>,
         block_ts_cache: &BlockTimestampCache,
         processed_log_cache: &ProcessedLogCache,
     ) -> Result<usize, IndexerError> {
@@ -103,16 +126,21 @@ impl Erc20EventsIndexer {
             return Ok(0);
         }
 
-        // Filter logs: keep only those where `from` or `to` is a known Safe.
+        // Filter logs: keep only those where `from` or `to` is a known Safe
+        // that existed at the block of the transfer. This prevents
+        // retroactively capturing transfers to addresses that later become
+        // Safes, matching Django's incremental indexing behaviour.
         let relevant_logs: Vec<&EthLog> = logs
             .iter()
             .filter(|log| {
                 if log.topics.len() < 3 {
                     return false;
                 }
+                let block_num = parse_hex_u64(&log.block_number).unwrap_or(0);
                 let from_bytes = address_from_topic(&log.topics[1]);
                 let to_bytes = address_from_topic(&log.topics[2]);
-                safe_addresses.contains(&from_bytes) || safe_addresses.contains(&to_bytes)
+                safe_existed_at_block(safe_addresses, &from_bytes, block_num)
+                    || safe_existed_at_block(safe_addresses, &to_bytes, block_num)
             })
             .collect();
 
@@ -235,8 +263,12 @@ impl Erc20EventsIndexer {
             );
         }
 
-        // ── Step 5: Insert ERC20Transfer + SafeRelevantTransaction rows ──
-        let mut inserted = 0usize;
+        // ── Step 5: Insert ERC20/ERC721 Transfer + SafeRelevantTransaction rows ──
+        //
+        // ERC20 Transfer:  3 topics (from, to indexed; value in data)
+        // ERC721 Transfer: 4 topics (from, to, tokenId all indexed; data empty)
+        let mut inserted_erc20 = 0usize;
+        let mut inserted_erc721 = 0usize;
         let mut skipped_missing_tx = 0usize;
         for log in &relevant_logs {
             let block_num = parse_hex_u64(&log.block_number).unwrap_or(0);
@@ -259,7 +291,7 @@ impl Erc20EventsIndexer {
                 debug!(
                     tx = %log.transaction_hash,
                     log_index,
-                    "skipping ERC20Transfer: parent EthereumTx not available"
+                    "skipping transfer: parent EthereumTx not available"
                 );
                 continue;
             }
@@ -267,36 +299,65 @@ impl Erc20EventsIndexer {
             let token_addr_bytes = hex_to_bytes_or_default(&log.address, 20);
             let from_bytes = address_from_topic(&log.topics[1]);
             let to_bytes = address_from_topic(&log.topics[2]);
-            let value = parse_uint256_from_data(&log.data);
 
             let timestamp = block_timestamps
                 .get(&block_num)
                 .copied()
                 .unwrap_or_else(chrono::Utc::now);
 
-            // ── ERC20Transfer ──
-            let result = sqlx::query(
-                r#"
-                INSERT INTO history_erc20transfer
-                    (ethereum_tx_id, timestamp, block_number, address, _from, "to", log_index, value)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                ON CONFLICT (ethereum_tx_id, log_index) DO NOTHING
-                "#,
-            )
-            .bind(&tx_hash_bytes)
-            .bind(timestamp)
-            .bind(block_num_i32)
-            .bind(&token_addr_bytes)
-            .bind(&from_bytes)
-            .bind(&to_bytes)
-            .bind(log_index)
-            .bind(&value)
-            .execute(&self.pool)
-            .await;
+            let is_erc721 = log.topics.len() >= 4;
+
+            let result = if is_erc721 {
+                // ── ERC721 Transfer — tokenId is the 4th indexed topic ──
+                let token_id = parse_uint256_from_topic(&log.topics[3]);
+                sqlx::query(
+                    r#"
+                    INSERT INTO history_erc721transfer
+                        (ethereum_tx_id, timestamp, block_number, address, _from, "to", log_index, token_id)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    ON CONFLICT (ethereum_tx_id, log_index) DO NOTHING
+                    "#,
+                )
+                .bind(&tx_hash_bytes)
+                .bind(timestamp)
+                .bind(block_num_i32)
+                .bind(&token_addr_bytes)
+                .bind(&from_bytes)
+                .bind(&to_bytes)
+                .bind(log_index)
+                .bind(&token_id)
+                .execute(&self.pool)
+                .await
+            } else {
+                // ── ERC20 Transfer — value is in log.data (not indexed) ──
+                let value = parse_uint256_from_data(&log.data);
+                sqlx::query(
+                    r#"
+                    INSERT INTO history_erc20transfer
+                        (ethereum_tx_id, timestamp, block_number, address, _from, "to", log_index, value)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    ON CONFLICT (ethereum_tx_id, log_index) DO NOTHING
+                    "#,
+                )
+                .bind(&tx_hash_bytes)
+                .bind(timestamp)
+                .bind(block_num_i32)
+                .bind(&token_addr_bytes)
+                .bind(&from_bytes)
+                .bind(&to_bytes)
+                .bind(log_index)
+                .bind(&value)
+                .execute(&self.pool)
+                .await
+            };
 
             match result {
                 Ok(r) if r.rows_affected() > 0 => {
-                    inserted += 1;
+                    if is_erc721 {
+                        inserted_erc721 += 1;
+                    } else {
+                        inserted_erc20 += 1;
+                    }
                     processed_log_cache
                         .insert(tx_hash_bytes.clone(), log_index)
                         .await;
@@ -311,15 +372,16 @@ impl Erc20EventsIndexer {
                     warn!(
                         tx = %log.transaction_hash,
                         log_index,
+                        is_erc721,
                         error = %e,
-                        "failed to insert ERC20Transfer"
+                        "failed to insert transfer"
                     );
                 }
             }
 
             // ── SafeRelevantTransaction — one per Safe involved ──
             for safe_addr in [&from_bytes, &to_bytes] {
-                if safe_addresses.contains(safe_addr) {
+                if safe_existed_at_block(safe_addresses, safe_addr, block_num as u64) {
                     let _ = sqlx::query(
                         r#"
                         INSERT INTO history_saferelevanttransaction
@@ -340,11 +402,16 @@ impl Erc20EventsIndexer {
         if skipped_missing_tx > 0 {
             warn!(
                 skipped_missing_tx,
-                inserted,
                 "Erc20EventsIndexer: skipped transfers due to missing parent EthereumTx"
             );
         }
-        info!(inserted, "Erc20EventsIndexer: inserted ERC20Transfer rows");
+        let inserted = inserted_erc20 + inserted_erc721;
+        info!(
+            inserted_erc20,
+            inserted_erc721,
+            total = inserted,
+            "Erc20EventsIndexer: inserted transfer rows"
+        );
         Ok(inserted)
     }
 
@@ -562,6 +629,16 @@ pub fn address_from_topic(topic: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Parse a uint256 from an indexed topic (32-byte padded hex, e.g. ERC721 tokenId).
+/// Topics are "0x" + 64 hex chars representing a big-endian uint256.
+pub fn parse_uint256_from_topic(topic: &str) -> BigDecimal {
+    let s = topic.strip_prefix("0x").unwrap_or(topic);
+    if s.is_empty() {
+        return BigDecimal::from(0u64);
+    }
+    hex_to_bigdecimal_u256(s)
+}
+
 /// Parse a uint256 value from `data` field (32 bytes, big-endian hex).
 pub fn parse_uint256_from_data(data: &str) -> BigDecimal {
     let s = data.strip_prefix("0x").unwrap_or(data);
@@ -638,6 +715,33 @@ mod tests {
     use alloy_primitives::keccak256;
     use alloy_sol_types::SolEvent;
     use crate::indexers::events::Transfer;
+
+    #[test]
+    fn safe_existed_at_block_returns_false_before_creation() {
+        let mut addrs: HashMap<Vec<u8>, i32> = HashMap::new();
+        let safe = vec![0xAA; 20];
+        addrs.insert(safe.clone(), 1_000_000); // created at block 1M
+        assert!(!safe_existed_at_block(&addrs, &safe, 999_999), "should not exist before creation block");
+        assert!(safe_existed_at_block(&addrs, &safe, 1_000_000), "should exist at creation block");
+        assert!(safe_existed_at_block(&addrs, &safe, 2_000_000), "should exist after creation block");
+    }
+
+    #[test]
+    fn safe_existed_at_block_returns_false_for_unknown() {
+        let addrs: HashMap<Vec<u8>, i32> = HashMap::new();
+        let unknown = vec![0xBB; 20];
+        assert!(!safe_existed_at_block(&addrs, &unknown, 1_000_000));
+    }
+
+    #[test]
+    fn safe_existed_at_block_zero_creation() {
+        let mut addrs: HashMap<Vec<u8>, i32> = HashMap::new();
+        let safe = vec![0xCC; 20];
+        addrs.insert(safe.clone(), 0); // creation_block = 0 (COALESCE default)
+        // Block 0 means we don't know the real creation block — treat as always existing
+        assert!(safe_existed_at_block(&addrs, &safe, 0));
+        assert!(safe_existed_at_block(&addrs, &safe, 100));
+    }
 
     #[test]
     fn transfer_topic0_matches_keccak256_of_solidity_signature() {
@@ -808,6 +912,59 @@ mod tests {
         // Verify value = 10 (0x0a)
         let value = parse_uint256_from_data(data);
         assert_eq!(value, BigDecimal::from(10u64), "value must be 10");
+    }
+
+    #[test]
+    fn parse_uint256_from_topic_small_value() {
+        // tokenId = 42 → padded to 32 bytes
+        let topic = format!("0x{:0>64}", "2a");
+        let result = parse_uint256_from_topic(&topic);
+        assert_eq!(result, BigDecimal::from(42u64));
+    }
+
+    #[test]
+    fn parse_uint256_from_topic_large_value() {
+        // tokenId = 1000000
+        let topic = format!("0x{:0>64}", "f4240");
+        let result = parse_uint256_from_topic(&topic);
+        assert_eq!(result, BigDecimal::from(1_000_000u64));
+    }
+
+    #[test]
+    fn parse_uint256_from_topic_zero() {
+        let topic = format!("0x{}", "0".repeat(64));
+        let result = parse_uint256_from_topic(&topic);
+        assert_eq!(result, BigDecimal::from(0u64));
+    }
+
+    #[test]
+    fn erc721_detected_by_4_topics() {
+        // ERC721 Transfer has 4 topics: topic0, from, to, tokenId
+        let topics = vec![
+            TRANSFER_TOPIC.to_string(),
+            format!("0x{:0>64}", "aabb"),        // from
+            format!("0x{:0>64}", "ccdd"),        // to
+            format!("0x{:0>64}", "2a"),           // tokenId = 42
+        ];
+        assert!(topics.len() >= 4, "ERC721 should have >= 4 topics");
+
+        let token_id = parse_uint256_from_topic(&topics[3]);
+        assert_eq!(token_id, BigDecimal::from(42u64));
+    }
+
+    #[test]
+    fn erc20_detected_by_3_topics() {
+        // ERC20 Transfer has 3 topics: topic0, from, to (value in data)
+        let topics = vec![
+            TRANSFER_TOPIC.to_string(),
+            format!("0x{:0>64}", "aabb"),        // from
+            format!("0x{:0>64}", "ccdd"),        // to
+        ];
+        assert!(topics.len() < 4, "ERC20 should have < 4 topics");
+
+        let data = format!("0x{:0>64}", "3e8"); // value = 1000
+        let value = parse_uint256_from_data(&data);
+        assert_eq!(value, BigDecimal::from(1000u64));
     }
 
     /// Port: verify Transfer event can be decoded by alloy sol! macro.

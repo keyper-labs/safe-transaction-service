@@ -1,6 +1,6 @@
 # Rust Rewrite — Full Parity Audit & Gap Analysis
 
-**Date**: 2026-03-08
+**Date**: 2026-03-08 (initial), 2026-03-11 (deep parity run + RC-1/2/3/5 fixes)
 **Branch**: `claude/analyze-rust-migration-6F8IG`
 **Scope**: Complete feature comparison — Django (Python) vs Rust rewrite
 
@@ -20,6 +20,7 @@
 10. [What's Working Well](#10-whats-working-well)
 11. [Known Operational Issues](#11-known-operational-issues)
 12. [Implementation Roadmap](#12-implementation-roadmap)
+13. [Live Parity Check Results (Sonic Mainnet)](#13-live-parity-check-results-sonic-mainnet)
 
 ---
 
@@ -385,6 +386,7 @@ All core models are implemented with correct field types, constraints, and index
 | `get_transactions_per_safe_app_task` | `TransactionsPerSafeAppJob` | Weekly Sunday | OK |
 | `reindex_master_copies_task` | `ReindexMasterCopiesJob` | Manual CLI | OK |
 | `reindex_erc20_events_task` | `ReindexErc20EventsJob` | Manual CLI | OK |
+| *(implicit in BalanceService)* | `DiscoverTokensFromTransfersJob` | Every 10 min | **NEW** — mirrors Django's on-demand `create_from_blockchain()` |
 
 ### 6.2 Missing Jobs
 
@@ -639,10 +641,22 @@ These gaps break API consumers who rely on query parameters for filtering.
 
 ---
 
+### Phase B-token — Token Discovery Parity ✅ COMPLETE
+
+**Completed**: 2026-03-10 | **Validated**: Live on Sonic Mainnet (3,318 tokens discovered)
+
+| Task | What | Status |
+|------|------|--------|
+| B-token-1 | On-demand token discovery in `/balances/` endpoint via RPC | ✅ |
+| B-token-2 | `DiscoverTokensFromTransfersJob` background worker (apalis cron, 10min, 200/batch) | ✅ |
+
+**Files modified**: `crates/api/src/routes/safes.rs` (on-demand discovery), `crates/worker/src/jobs/tokens.rs` (background job), `crates/worker/src/worker.rs` (job registration)
+
 ### Recommended Execution Order
 
 ```
 ✅ DONE:  Phase A (write validations) — completed 2026-03-08
+✅ DONE:  Phase B-token (token discovery) — completed 2026-03-10
 Week 1:   Phase B (filter parity) — HIGH for API consumer compatibility
 Week 2:   Phase C (missing v1 endpoints) + Phase F (operational)
 Week 3:   Phase D (v2 endpoints, excluding collectibles)
@@ -650,7 +664,213 @@ Week 4:   Phase E (HTTP caching)
 Future:   D-9 (collectibles), Phase 9.8 (shadow mode), Phase 9.9 (benchmarks)
 ```
 
-**Remaining estimated effort: ~22-31 development days** (Phase A complete)
+**Remaining estimated effort: ~22-31 development days** (Phase A + B-token complete)
+
+---
+
+## 13. Live Parity Check Results (Sonic Mainnet)
+
+### 13.1 Run — 2026-03-10 21:20 UTC
+
+**Environment**: Rust service running in `sonic-rust` k8s namespace on GKE, Python service at `prod.sonic.keypersafe.xyz`. Both pointed at Sonic mainnet (chain ID 146).
+
+**Indexing Status at time of run** (from `history_indexingstatus` DB table, not `/about/indexing/` API):
+
+| Indexer | Python | Rust (shard 0 / shard 1) | Parity |
+|---------|--------|--------------------------|--------|
+| **ERC20 Events** | 64,914,399 | 31,752,538 / 64,914,558 | shard 1 **synced**, shard 0 at 49% |
+| **Safe Events** | 64,914,404 | 32,457,228 / 64,914,558 | shard 1 **synced**, shard 0 at 50% |
+| **Chain Head** (`history_ethereumblock MAX`) | 64,914,404 | 64,914,161 | **synced** |
+| **Token Discovery** | 1,245 tokens | 3,318 tokens (auto-discovered from ERC20 transfers) | Rust has **more** (includes non-standard) |
+
+> **Note**: The `/about/indexing/` API endpoint on the deployed (pre-fix) image incorrectly reported `currentBlockNumber: 5,780,860` and was labeled as "Safe Events 8.9%" in earlier parity runs. This was a bug in the old `IndexingRepo::get_status()` which computed `currentBlockNumber` from `MIN(MAX(safemastercopy), MAX(proxyfactory))` instead of `MAX(history_ethereumblock.number)`. Fixed in commit `0f5f0632`.
+
+**Results:**
+
+| Suite | HIGH | MEDIUM | LOW/INFO | Status |
+|-------|------|--------|----------|--------|
+| **API** | 0 | 4 | 0 | Tokens count display difference only |
+| **DB** | 0 | 0 | 1 | Skipped (no psycopg2 in test env) |
+| **Filters** | 0 | 0 | 0 | **Clean** |
+| **Errors** | 1 | 0 | 0 | Pre-existing data gap (zero-address contract) |
+| **Pagination** | 0 | 0 | 0 | **Clean** |
+| **Writes** | 0 | 0 | 0 | **Clean** |
+| **Perf** | 0 | 0 | 0 | **Clean** |
+| **Total** | **1** | **4** | **1** | |
+
+**Improvement from previous run (same day, ~6h earlier):**
+
+| Metric | Before | After | Change |
+|--------|--------|-------|--------|
+| HIGH issues | 8 | 1 | -87.5% |
+| MEDIUM issues | 3,712 | 4 | -99.9% |
+| Suites clean | 2/7 | 5/7 | +3 suites |
+
+**Issue Details:**
+
+| # | Severity | Suite | Issue | Root Cause | Action |
+|---|----------|-------|-------|-----------|--------|
+| 1 | HIGH | errors | `contracts/0x000...000/` Python 200 vs Rust 404 | Zero-address contract exists in Django's DB but was never seeded into Rust | Seed data — not a code bug |
+| 2 | MEDIUM | api | Singletons: 1 extra in Rust | Rust DB has an additional master copy entry | Verify — may be correct |
+| 3 | MEDIUM | api | Token count: Python 1,245 vs Rust 1 (API response) | Token list endpoint pagination/display — DB actually has 3,318 | Investigate list endpoint response |
+| 4 | MEDIUM | api | Token results: items differ between services | Different token sets (Django has curated; Rust discovered all from ERC20 transfers) | Expected — Rust discovers more |
+
+**Note**: Per-Safe endpoint checks (balances, multisig-txs, transfers, all-transactions, messages, module-transactions) were **skipped** because Safe Events indexing at ~50% means most `SafeContract` entries don't exist yet. These checks will activate once Safe Events catches up.
+
+### 13.2 Phase B — Token Discovery Fix (validated in this run)
+
+The token discovery gap was the root cause of the previous run's 7 HIGH `/balances/` failures. After implementing Phase B:
+
+1. **Background job** (`DiscoverTokensFromTransfersJob`): Ran 16+ times over ~2.5 hours, discovered all 3,318 unique token addresses from `history_erc20transfer` with 0 failures.
+2. **On-demand discovery** in `/balances/`: No longer times out because tokens are pre-populated by the background job.
+3. **Distributed lock** verified: Only 1 worker runs the discovery job per cycle; others skip correctly.
+
+### 13.3 Indexing Architecture (3 workers, sharded)
+
+```
+worker-0:  shard 0 — Safe Events (32.4M), ERC20 (23.7M)
+worker-1:  shard 1 — Safe Events (64.8M ≈ tip), ERC20 (64.8M ≈ tip)
+worker-2:  token discovery + overflow work-stealing
+```
+
+Both shard-1 indexers are at chain tip. Shard-0 is catching up (50% Safe Events, 37% ERC20). Once shard-0 finishes, the parity agent will enable all per-Safe checks and the remaining MEDIUM issues should resolve.
+
+### 13.4 Deep Parity Run — 2026-03-11 00:51 UTC
+
+**Environment**: Updated Rust image deployed with indexing status fix + token discovery. Safe Events shard 0 still at ~50%. Full deep parity agent run covering 10 Safes, all endpoint categories.
+
+**Summary**: 0 CRITICAL, 2 HIGH, 3,932 MEDIUM, 5 LOW, 1 INFO — **3,940 total issues**
+
+| Suite | Count | HIGH | MEDIUM | Status |
+|-------|-------|------|--------|--------|
+| **API** | 3,929 | 1 | 3,928 | Per-Safe diffs dominate |
+| **DB** | 1 | 0 | 0 | Skipped (psycopg2 not available) |
+| **Filters** | 7 | 0 | 2 | Token filter count diffs |
+| **Errors** | 1 | 1 | 0 | Zero-address contract (known) |
+| **Pagination** | 1 | 0 | 1 | All-transactions page size |
+| **Writes** | 1 | 0 | 1 | data-decoder diff |
+
+#### Issue Breakdown by Kind
+
+| Kind | Count | Description |
+|------|-------|-------------|
+| `VALUE_MISMATCH` | 2,639 | Field value differs between Python and Rust |
+| `MISSING_IN_RUST` | 995 | Field exists in Python but null/absent in Rust |
+| `EXTRA_IN_RUST` | 258 | Field exists in Rust but not in Python |
+| `COUNT_MISMATCH` | 32 | List length differs |
+| `FILTER_COUNT_MISMATCH` | 7 | Filter returns different count |
+| `INDEXING_LAG` | 3 | Rust missing data due to incomplete indexing |
+| `TYPE_MISMATCH` | 2 | Value type differs (e.g., bool formatting) |
+| Other | 4 | Ordering, decode status, error status, skipped |
+
+#### Root Cause Analysis
+
+**RC-1: Transfer Count Divergence (drives ~2,500+ issues)** — ✅ FIXED
+
+Rust stored significantly more ERC20 transfers than Django for most Safes (2x–615x more).
+
+**Root cause**: Rust's shard 0 scanned from block 0 with the CURRENT Safe address set, retroactively capturing transfers to addresses that later became Safes. Django processes each block with the Safe set known at that time and never rescans old blocks — so pre-deployment transfers are never captured.
+
+**Fix**: `SafeAddressCache` now stores `HashMap<address, creation_block>` (JOINed from `history_ethereumtx.block_id`). The ERC20 indexer filter checks `creation_block <= transfer_block` via `safe_existed_at_block()`. This prevents retroactive capture during full-chain backfills.
+
+**Data cleanup** (one-time, run in batches of 100k):
+```sql
+WITH to_delete AS (
+    SELECT t.ctid FROM history_erc20transfer t
+    WHERE NOT EXISTS (
+        SELECT 1 FROM history_safecontract sc
+        JOIN history_ethereumtx et ON sc.ethereum_tx_id = et.tx_hash
+        WHERE (sc.address = t._from OR sc.address = t."to")
+          AND et.block_id <= t.block_number
+    ) LIMIT 100000
+)
+DELETE FROM history_erc20transfer WHERE ctid IN (SELECT ctid FROM to_delete);
+```
+
+**Files changed**: `cache.rs` (HashMap + JOIN), `erc20.rs` (`safe_existed_at_block()` + 3 tests).
+
+**RC-2: ERC721 vs ERC20 Type Classification (178 issues)** — ✅ FIXED
+
+Token `0xAA30F09776...` transfers classified as `ERC721_TRANSFER` in Django but `ERC20_TRANSFER` in Rust.
+
+**Root cause**: ERC20 and ERC721 both emit `Transfer(address,address,uint256)` with the same topic0. The difference is that ERC721's `tokenId` is **indexed** (4 topics total), while ERC20's `value` is **not indexed** (3 topics, value in data). Rust was treating all Transfer events as ERC20.
+
+**Fix**: In `erc20.rs` Step 5 insertion loop, check `log.topics.len()`:
+- **4 topics** → ERC721: extract `tokenId` from `topics[3]`, insert into `history_erc721transfer`
+- **3 topics** → ERC20: parse `value` from `log.data`, insert into `history_erc20transfer`
+
+Added `parse_uint256_from_topic()` helper + 5 new unit tests.
+
+**Files changed**: `erc20.rs` (ERC721 classification + insert, `parse_uint256_from_topic()`, 5 tests).
+
+**RC-3: dataDecoded ABI Parameter Name Differences (118+ issues)** — ✅ FIXED
+
+The `approve(address,uint256)` selector `0x095ea7b3` is shared between ERC20 (`spender`, `value`) and ERC721 (`to`, `tokenId`). Rust was using ERC721 parameter names because `ERC721_ABI_JSON` was loaded after `ERC20_ABI_JSON` in `create_default_decoder()`, overwriting the ERC20 entry.
+
+| Field | Django | Rust (before) | Rust (after) |
+|-------|--------|---------------|-------------|
+| `parameters[0].name` | `spender` | `to` | `spender` ✅ |
+| `parameters[1].name` | `value` | `tokenId` | `value` ✅ |
+
+**Fix**: Swapped ABI loading order in `create_default_decoder()`: ERC721 loaded before ERC20, so ERC20's `approve` wins the selector collision (ERC20 `approve` is far more common). Added test `test_decode_approve_uses_erc20_param_names`.
+
+**Files changed**: `tx_decoder.rs` (ABI load order swap + 1 test).
+
+**RC-4: Nonce / Owner / masterCopy Mismatches (8/10 Safes)**
+
+All caused by Safe Events shard 0 being at ~50% — events after block ~32M haven't been processed yet. These mismatches will auto-resolve when shard 0 catches up.
+
+| Safe | Python Nonce | Rust Nonce | Gap |
+|------|-------------|------------|-----|
+| `0xAdB5A1...` | 2,051 | 1,447 | -604 |
+| `0xb7fF0D...` | 3,377 | 3,093 | -284 |
+| `0x5Be2e8...` | 1,276 | 978 | -298 |
+| `0xD79fd4...` | 1,468 | 1,006 | -462 |
+| `0x48eEC0...` | 1,983 | 827 | -1,156 |
+| `0x5c61F8...` | 1,267 | 633 | -634 |
+| `0x0b2a31...` | 805 | 600 | -205 |
+
+Owner list differences follow from the same cause — owner-change events (addOwner/removeOwner/swapOwner) after block 32M not yet processed.
+
+**RC-5: MODULE_TRANSACTION vs ETHEREUM_TRANSACTION in all-transactions (54 issues on 0x023C5829...)** — ✅ FIXED
+
+Django's all-transactions endpoint returns module transactions with `txType: MODULE_TRANSACTION` including fields like `module`, `moduleTransactionId`. Rust returned them as `txType: ETHEREUM_TRANSACTION`.
+
+**Root cause**: Two issues:
+1. `safe_events.rs` only extracted `module` from `SafeModuleTransaction` events, missing `to`, `value`, `data`, `operation`.
+2. `tx_processor.rs` treated `execTransactionFromModule` as a no-op and never created `ModuleTransaction` rows.
+
+**Fix**:
+- Added `decode_safe_module_tx_args()` in `safe_events.rs` — full ABI decoding of all 5 params
+- Added `insert_module_tx()` in `tx_processor.rs` — creates `history_moduletransaction` rows
+- Wired `insert_relevant_tx()` for module txs (creates `SafeRelevantTransaction` rows)
+
+**Files changed**: `safe_events.rs` (`decode_safe_module_tx_args()`), `tx_processor.rs` (`insert_module_tx()`, processing loop).
+
+**RC-6: confirmationsRequired Mismatch (3 multisig txs)**
+
+Python returns `confirmationsRequired: 1` vs Rust returns `2`. This is likely because Rust reads the threshold from the `SafeLastStatus` at current state, while Django stores the threshold at the time the transaction was mined. Since shard 0 is behind, Rust's `SafeLastStatus` may reflect an older threshold.
+
+**RC-7: Executor Address Mismatch (2 multisig txs)**
+
+`0x19609a...` and `0x85802e...` show different executors. Python has `0xbE0ca4...`, Rust has `0x9641d7...`. This may be a bug in how the executor is derived from the transaction — needs investigation.
+
+**RC-8: Missing dataDecoded for deposit/withdraw (2 multisig txs)**
+
+Django decodes `deposit(uint256)` and `withdraw(uint256)` but Rust returns `null`. These function selectors are not in Rust's hardcoded ABI list. The Django service has them from contract ABIs loaded at runtime from Etherscan or the `contracts_contract` table.
+
+#### Priority Matrix
+
+| Root Cause | Impact | Priority | Fix Effort | Phase |
+|-----------|--------|----------|------------|-------|
+| **RC-1** Transfer count divergence | 2,500+ issues | ✅ **FIXED** | Creation-block filter in ERC20 indexer | Done |
+| **RC-2** ERC721 classification | 178 issues | ✅ **FIXED** | Topic count check in ERC20 indexer | Done |
+| **RC-3** dataDecoded ABI names | 118 issues | ✅ **FIXED** | ABI load order swap in tx_decoder | Done |
+| **RC-4** Nonce/owner lag | All Safes | **P3** (auto-resolves) | None — wait for shard 0 | N/A |
+| **RC-5** Module tx type | 54 issues | ✅ **FIXED** | ModuleTransaction creation in tx_processor | Done |
+| **RC-6** confirmationsRequired | 3 issues | **P3** (auto-resolves) | None — threshold at shard 0 catch-up | N/A |
+| **RC-7** Executor mismatch | 2 issues | **P2** | S — investigate derivation logic | Phase C-executor |
+| **RC-8** Missing ABI decode | 2 issues | **P3** | S — load ABIs from contracts table | Phase C-decode |
 
 ---
 
