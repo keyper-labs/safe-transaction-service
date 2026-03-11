@@ -631,7 +631,7 @@ pub async fn all_transactions(
         .unwrap_or_default();
 
     // Index module txs by ethereum_tx_id
-    let mut module_by_tx: std::collections::HashMap<Vec<u8>, Vec<common::models::module_transaction::ModuleTransaction>> =
+    let mut module_by_tx: std::collections::HashMap<Vec<u8>, Vec<common::models::module_transaction::ModuleTransactionWithTrace>> =
         std::collections::HashMap::new();
     for mtx in module_txs {
         if let Some(etx_id) = itx_to_etx.get(&mtx.internal_tx_id) {
@@ -719,7 +719,7 @@ pub async fn all_transactions(
                     data: data_hex,
                     operation: mtx.operation,
                     data_decoded: mod_data_decoded,
-                    module_transaction_id: format!("i{tx_hash_hex}"),
+                    module_transaction_id: format!("i{tx_hash_hex}{}", mtx.trace_address),
                     transfers: item_transfers.clone(),
                     tx_type: "MODULE_TRANSACTION".to_string(),
                 }));

@@ -169,19 +169,20 @@ impl<'a> ModuleTransactionRepo<'a> {
         Ok((count, rows))
     }
 
-    /// Returns module transactions whose internal_tx links to any of the given ethereum_tx_ids.
+    /// Returns module transactions (with trace_address) whose internal_tx links to any of the given ethereum_tx_ids.
     /// Used by the all-transactions endpoint to identify which tx ids are module txs.
     pub async fn find_by_ethereum_tx_ids(
         &self,
         safe: &[u8],
         tx_ids: &[Vec<u8>],
-    ) -> Result<Vec<ModuleTransaction>, AppError> {
+    ) -> Result<Vec<crate::models::module_transaction::ModuleTransactionWithTrace>, AppError> {
+        use crate::models::module_transaction::ModuleTransactionWithTrace;
         if tx_ids.is_empty() {
             return Ok(vec![]);
         }
-        let rows = sqlx::query_as::<_, ModuleTransaction>(
+        let rows = sqlx::query_as::<_, ModuleTransactionWithTrace>(
             r#"
-            SELECT mt.*
+            SELECT mt.*, it.trace_address
             FROM history_moduletransaction mt
             JOIN history_internaltx it ON mt.internal_tx_id = it.id
             WHERE mt.safe = $1

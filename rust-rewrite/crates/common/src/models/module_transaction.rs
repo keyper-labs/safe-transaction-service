@@ -16,6 +16,23 @@ pub struct ModuleTransaction {
     pub modified: DateTime<Utc>,
 }
 
+/// ModuleTransaction joined with `history_internaltx.trace_address`.
+/// Used by all-transactions to build `moduleTransactionId = "i" + tx_hash + trace_address`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ModuleTransactionWithTrace {
+    pub internal_tx_id: i64,
+    pub safe: Vec<u8>,
+    pub module: Vec<u8>,
+    pub to: Vec<u8>,
+    pub value: BigDecimal,
+    pub data: Option<Vec<u8>>,
+    pub operation: i16,
+    pub failed: bool,
+    pub created: DateTime<Utc>,
+    pub modified: DateTime<Utc>,
+    pub trace_address: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
