@@ -493,13 +493,12 @@ async fn insert_module_tx(
         if bytes.is_empty() { None } else { Some(bytes) }
     });
 
-    let now = chrono::Utc::now();
-
     sqlx::query(
         r#"
         INSERT INTO history_moduletransaction
             (internal_tx_id, safe, module, "to", value, data, operation, failed, created, modified)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        SELECT $1, $2, $3, $4, $5, $6, $7, $8, it.timestamp, it.timestamp
+        FROM history_internaltx it WHERE it.id = $1
         ON CONFLICT (internal_tx_id) DO NOTHING
         "#,
     )
@@ -511,8 +510,6 @@ async fn insert_module_tx(
     .bind(&data)
     .bind(operation)
     .bind(false) // failed = false (Django checks ExecutionFromModuleFailure, we default to false for L2)
-    .bind(now)
-    .bind(now)
     .execute(pool)
     .await
     .map_err(AppError::Database)?;

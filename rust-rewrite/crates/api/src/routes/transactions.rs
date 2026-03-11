@@ -407,6 +407,80 @@ pub struct ModuleTransactionResponse {
     pub execution_date: String,
     pub created: String,
     pub modified: String,
+    pub block_number: Option<i64>,
+    pub transaction_hash: Option<String>,
+    pub module_transaction_id: Option<String>,
+    pub data_decoded: Option<serde_json::Value>,
+}
+
+/// Enrichment data for module transactions fetched via a batch JOIN query.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct ModuleTxEnrichment {
+    internal_tx_id: i64,
+    ethereum_tx_id: Vec<u8>,
+    trace_address: String,
+    block_id: Option<i32>,
+}
+
+/// Batch-fetch enrichment data (tx_hash, block_number, trace_address) for a set of module txs.
+async fn fetch_module_tx_enrichment(
+    pool: &sqlx::PgPool,
+    internal_tx_ids: &[i64],
+) -> std::collections::HashMap<i64, ModuleTxEnrichment> {
+    if internal_tx_ids.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let rows: Vec<ModuleTxEnrichment> = sqlx::query_as(
+        r#"
+        SELECT it.id as internal_tx_id, it.ethereum_tx_id, it.trace_address, et.block_id
+        FROM history_internaltx it
+        JOIN history_ethereumtx et ON it.ethereum_tx_id = et.tx_hash
+        WHERE it.id = ANY($1::bigint[])
+        "#,
+    )
+    .bind(internal_tx_ids)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    rows.into_iter().map(|r| (r.internal_tx_id, r)).collect()
+}
+
+/// Build a ModuleTransactionResponse from a ModuleTransaction and optional enrichment data.
+fn build_module_tx_response(
+    tx: &common::models::module_transaction::ModuleTransaction,
+    enrichment: Option<&ModuleTxEnrichment>,
+) -> ModuleTransactionResponse {
+    let data_hex = tx.data.as_ref().map(|d| {
+        format!(
+            "0x{}",
+            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        )
+    });
+    let tx_hash_hex = enrichment.map(|e| {
+        e.ethereum_tx_id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    });
+    ModuleTransactionResponse {
+        safe: to_checksum_hex(&tx.safe),
+        module: to_checksum_hex(&tx.module),
+        to: to_checksum_hex(&tx.to),
+        value: tx.value.to_plain_string(),
+        data: data_hex,
+        operation: tx.operation,
+        is_successful: !tx.failed,
+        execution_date: tx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        created: tx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        modified: tx.modified.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        block_number: enrichment.and_then(|e| e.block_id.map(|b| b as i64)),
+        transaction_hash: tx_hash_hex.as_ref().map(|h| format!("0x{h}")),
+        module_transaction_id: tx_hash_hex.as_ref().map(|h| {
+            let trace = enrichment.map(|e| e.trace_address.as_str()).unwrap_or("");
+            format!("i{h}{trace}")
+        }),
+        data_decoded: None, // TODO: decode data if tx_decoder is available
+    }
 }
 
 #[utoipa::path(
@@ -467,27 +541,15 @@ pub async fn list_module_txs(
         }
     };
 
+    // Batch-fetch enrichment data (tx_hash, block_number, trace_address) for all module txs
+    let internal_tx_ids: Vec<i64> = txs.iter().map(|tx| tx.internal_tx_id).collect();
+    let enrichment_map = fetch_module_tx_enrichment(&state.db, &internal_tx_ids).await;
+
     let results: Vec<ModuleTransactionResponse> = txs
         .iter()
         .map(|tx| {
-            let data_hex = tx.data.as_ref().map(|d| {
-                format!(
-                    "0x{}",
-                    d.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                )
-            });
-            ModuleTransactionResponse {
-                safe: to_checksum_hex(&tx.safe),
-                module: to_checksum_hex(&tx.module),
-                to: to_checksum_hex(&tx.to),
-                value: tx.value.to_plain_string(),
-                data: data_hex,
-                operation: tx.operation,
-                is_successful: !tx.failed,
-                execution_date: tx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                created: tx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                modified: tx.modified.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            }
+            let lookup = enrichment_map.get(&tx.internal_tx_id);
+            build_module_tx_response(tx, lookup)
         })
         .collect();
 
@@ -1066,24 +1128,9 @@ pub async fn get_module_tx(
         .await
     {
         Ok(Some(tx)) => {
-            let data_hex = tx.data.as_ref().map(|d| {
-                format!(
-                    "0x{}",
-                    d.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                )
-            });
-            let resp = ModuleTransactionResponse {
-                safe: to_checksum_hex(&tx.safe),
-                module: to_checksum_hex(&tx.module),
-                to: to_checksum_hex(&tx.to),
-                value: tx.value.to_plain_string(),
-                data: data_hex,
-                operation: tx.operation,
-                is_successful: !tx.failed,
-                execution_date: tx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                created: tx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                modified: tx.modified.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            };
+            let enrichment_map = fetch_module_tx_enrichment(&state.db, &[tx.internal_tx_id]).await;
+            let lookup = enrichment_map.get(&tx.internal_tx_id);
+            let resp = build_module_tx_response(&tx, lookup);
             (StatusCode::OK, Json(resp)).into_response()
         }
         Ok(None) => ApiError::not_found("Module transaction not found").into_response(),

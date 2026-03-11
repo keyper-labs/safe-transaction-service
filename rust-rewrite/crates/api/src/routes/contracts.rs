@@ -160,20 +160,30 @@ pub async fn get_contract(
     };
 
     let repo = ContractRepo { pool: &state.db };
-    let contract = match repo.find_by_address(&addr_bytes).await {
-        Ok(Some(c)) => c,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
-    };
-
-    let abi_repo = ContractAbiRepo { pool: &state.db };
-    let abi = if let Some(abi_id) = contract.contract_abi_id {
-        abi_repo.find_by_id(abi_id).await.ok().flatten()
-    } else {
-        None
-    };
-
-    (StatusCode::OK, Json(contract_to_response(&contract, abi.as_ref()))).into_response()
+    match repo.find_by_address(&addr_bytes).await {
+        Ok(Some(contract)) => {
+            let abi_repo = ContractAbiRepo { pool: &state.db };
+            let abi = if let Some(abi_id) = contract.contract_abi_id {
+                abi_repo.find_by_id(abi_id).await.ok().flatten()
+            } else {
+                None
+            };
+            (StatusCode::OK, Json(contract_to_response(&contract, abi.as_ref()))).into_response()
+        }
+        Ok(None) => {
+            // Return a default response with just the address, matching Django behavior
+            let resp = ContractResponse {
+                address: to_checksum_hex(&addr_bytes),
+                name: String::new(),
+                display_name: String::new(),
+                logo_uri: None,
+                contract_abi: None,
+                trusted_for_delegate_call: false,
+            };
+            (StatusCode::OK, Json(resp)).into_response()
+        }
+        Err(e) => ApiError::internal(&e.to_string()).into_response(),
+    }
 }
 
 // ─── Data Decoder ────────────────────────────────────────────────────────────
