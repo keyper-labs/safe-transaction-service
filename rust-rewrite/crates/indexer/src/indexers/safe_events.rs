@@ -742,7 +742,7 @@ fn decode_safe_module_tx_args(log: &EthLog) -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "module": module,
         "to": to,
-        "value": value,
+        "value": value.to_string(),
         "data": tx_data,
         "operation": operation,
     }))
