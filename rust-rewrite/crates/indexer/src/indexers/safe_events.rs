@@ -334,39 +334,55 @@ impl SafeEventsIndexer {
         // the proxy's storage slot 0. This is how Safe proxies store the
         // implementation address. The SafeSetup event's "initiator" is NOT
         // the master copy — it's the address that called setup().
+        // Retry up to 3 times — a failed lookup produces a zero masterCopy
+        // that corrupts SafeLastStatus for the lifetime of the Safe.
         if function_name == "setup" {
-            match self.client.get_storage_at(&log.address, "0x0").await {
-                Ok(slot0_hex) => {
-                    if let Some(mc) = extract_address_from_padded_hex(&slot0_hex) {
-                        // Skip zero-address — slot0 was empty or proxy not yet initialized.
-                        let is_zero = mc.strip_prefix("0x").unwrap_or(&mc).chars().all(|c| c == '0');
-                        if !is_zero {
-                            if let Some(obj) = args.as_object_mut() {
-                                obj.insert(
-                                    "masterCopy".to_string(),
-                                    serde_json::Value::String(mc.clone()),
+            let mut mc_resolved = false;
+            for attempt in 0..3u32 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(200 * 2u64.pow(attempt - 1))).await;
+                }
+                match self.client.get_storage_at(&log.address, "0x0").await {
+                    Ok(slot0_hex) => {
+                        if let Some(mc) = extract_address_from_padded_hex(&slot0_hex) {
+                            let is_zero = mc.strip_prefix("0x").unwrap_or(&mc).chars().all(|c| c == '0');
+                            if !is_zero {
+                                if let Some(obj) = args.as_object_mut() {
+                                    obj.insert(
+                                        "masterCopy".to_string(),
+                                        serde_json::Value::String(mc.clone()),
+                                    );
+                                }
+                                debug!(
+                                    master_copy = %mc,
+                                    safe = %log.address,
+                                    "resolved master copy from proxy slot 0"
+                                );
+                                mc_resolved = true;
+                            } else {
+                                debug!(
+                                    safe = %log.address,
+                                    "proxy slot 0 is zero, not setting masterCopy"
                                 );
                             }
-                            debug!(
-                                master_copy = %mc,
-                                safe = %log.address,
-                                "resolved master copy from proxy slot 0"
-                            );
-                        } else {
-                            debug!(
-                                safe = %log.address,
-                                "proxy slot 0 is zero, not setting masterCopy"
-                            );
                         }
+                        break; // RPC succeeded, stop retrying
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            safe = %log.address,
+                            attempt = attempt + 1,
+                            "failed to read proxy slot 0 for master copy, retrying"
+                        );
                     }
                 }
-                Err(e) => {
-                    debug!(
-                        error = %e,
-                        safe = %log.address,
-                        "could not read proxy slot 0 for master copy"
-                    );
-                }
+            }
+            if !mc_resolved {
+                tracing::warn!(
+                    safe = %log.address,
+                    "could not resolve master copy after 3 attempts — SafeLastStatus will have zero masterCopy"
+                );
             }
         }
 

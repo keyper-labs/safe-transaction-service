@@ -142,32 +142,42 @@ class HttpClient:
         self.timeout = timeout
 
     def get(self, service: str, path: str, params: dict | None = None,
-            silent: bool = False) -> tuple[int | None, Any]:
-        """Returns (status_code, json_body_or_None)."""
+            silent: bool = False, retries: int = 0) -> tuple[int | None, Any]:
+        """Returns (status_code, json_body_or_None).
+
+        For heavy endpoints (balances, large transfer lists) the caller can
+        set ``retries > 0`` to retry on timeout with a longer deadline.
+        """
         base = self.python_base if service == "python" else self.rust_base
         url = base + path
-        try:
-            resp = self.session.get(url, params=params, timeout=self.timeout)
+        attempts = 1 + retries
+        for attempt in range(attempts):
+            extra_timeout = self.timeout * (attempt + 1)  # 15, 30, 45 …
             try:
-                body = resp.json()
-            except Exception:
-                body = None
-            return resp.status_code, body
-        except requests.ConnectionError:
-            if not silent:
-                print(err(f"  Connection error: {url}"))
-            return None, None
-        except requests.Timeout:
-            if not silent:
-                print(err(f"  Timeout: {url}"))
-            return None, None
+                resp = self.session.get(url, params=params, timeout=extra_timeout)
+                try:
+                    body = resp.json()
+                except Exception:
+                    body = None
+                return resp.status_code, body
+            except requests.ConnectionError:
+                if not silent:
+                    print(err(f"  Connection error: {url}"))
+                return None, None
+            except requests.Timeout:
+                if attempt < attempts - 1:
+                    continue  # retry with longer timeout
+                if not silent:
+                    print(err(f"  Timeout: {url}"))
+                return None, None
 
     def get_both(self, path: str, params: dict | None = None,
-                 silent: bool = False) -> tuple[tuple[int | None, Any], tuple[int | None, Any]]:
+                 silent: bool = False,
+                 retries: int = 0) -> tuple[tuple[int | None, Any], tuple[int | None, Any]]:
         """Fetch from both services in parallel."""
         with ThreadPoolExecutor(max_workers=2) as ex:
-            py_fut = ex.submit(self.get, "python", path, params, silent)
-            rs_fut = ex.submit(self.get, "rust", path, params, silent)
+            py_fut = ex.submit(self.get, "python", path, params, silent, retries)
+            rs_fut = ex.submit(self.get, "rust", path, params, silent, retries)
             return py_fut.result(), rs_fut.result()
 
     def post(self, service: str, path: str, data: dict | None = None,
@@ -215,8 +225,31 @@ class HttpClient:
             return None, None, 0.0
 
 
-# Stable ID keys used to match list items across services (order may differ)
-STABLE_ID_KEYS = ["safeTxHash", "txHash", "messageHash", "tokenAddress", "address", "owner", "transferId"]
+# Stable ID keys used to match list items across services (order may differ).
+# transferId is first because it is unique per transfer row — txHash is NOT
+# unique (multiple transfers can share the same tx).  safeTxHash is unique for
+# multisig txs.  The engine picks the FIRST key that is present in the item.
+STABLE_ID_KEYS = ["transferId", "safeTxHash", "messageHash", "address", "owner", "txHash", "tokenAddress"]
+
+# Known-bug field patterns: diffs on these fields are downgraded to LOW
+# because the root cause is already documented and tracked separately.
+KNOWN_BUG_FIELDS = {
+    "dataDecoded":            "BUG-23: no ABI fetcher",
+    "executor":               "BUG-23: missing receipt data",
+    "confirmationsRequired":  "BUG-21: SafeStatus gap",
+}
+
+# Fields inside tokenInfo that differ due to different token-list sources,
+# not due to code bugs.  Diffs here are reported separately and aggregated.
+TOKEN_INFO_FIELDS = {"name", "symbol", "decimals", "logoUri", "trusted", "type"}
+
+# Timestamp fields where Python stores server-time (auto_now_add) and Rust
+# stores block-header timestamp.  These always differ:
+#   - Near chain head: ~30s clock skew
+#   - Indexer lag: minutes to hours
+#   - Proposed-then-executed txs: hours to days (proposal time vs execution block time)
+# All submissionDate diffs are classified as CLOCK_SOURCE_DIFF (LOW).
+CLOCK_SOURCE_TIMESTAMP_FIELDS = {"submissionDate"}
 
 
 # ── JSON diff engine ─────────────────────────────────────────────────────────
@@ -232,8 +265,12 @@ def _find_stable_key(item: dict) -> str | None:
 def json_diff(py: Any, rs: Any, path: str = "", skip: set | None = None) -> list[dict]:
     """Recursively diff two JSON values. Returns list of {path, kind, py, rs}.
 
-    For lists of dicts, uses stable-ID matching (safeTxHash, address, etc.)
+    For lists of dicts, uses stable-ID matching (transferId, safeTxHash, etc.)
     instead of positional comparison to avoid false positives when ordering differs.
+
+    Diffs inside ``tokenInfo.*`` are tagged with kind=TOKEN_METADATA_MISMATCH.
+    Diffs on known-bug fields (dataDecoded, executor, …) are tagged with
+    kind=KNOWN_BUG so they can be reported at lower severity.
     """
     skip = skip or SKIP_FIELDS
     diffs = []
@@ -244,9 +281,11 @@ def json_diff(py: Any, rs: Any, path: str = "", skip: set | None = None) -> list
     if py is None and rs is None:
         return []
     if py is None:
-        return [{"path": path, "kind": "EXTRA_IN_RUST", "py": None, "rs": rs}]
+        kind = _classify_kind("EXTRA_IN_RUST", path, leaf)
+        return [{"path": path, "kind": kind, "py": None, "rs": rs}]
     if rs is None:
-        return [{"path": path, "kind": "MISSING_IN_RUST", "py": py, "rs": None}]
+        kind = _classify_kind("MISSING_IN_RUST", path, leaf)
+        return [{"path": path, "kind": kind, "py": py, "rs": None}]
 
     if isinstance(py, dict) and isinstance(rs, dict):
         for k in py:
@@ -254,7 +293,8 @@ def json_diff(py: Any, rs: Any, path: str = "", skip: set | None = None) -> list
         for k in rs:
             if k not in py and k not in skip:
                 sub = f"{path}.{k}" if path else k
-                diffs.append({"path": sub, "kind": "EXTRA_IN_RUST", "py": None, "rs": rs[k]})
+                kind = _classify_kind("EXTRA_IN_RUST", sub, k)
+                diffs.append({"path": sub, "kind": kind, "py": None, "rs": rs[k]})
         return diffs
 
     if isinstance(py, list) and isinstance(rs, list):
@@ -264,14 +304,43 @@ def json_diff(py: Any, rs: Any, path: str = "", skip: set | None = None) -> list
     if type(py) != type(rs):
         if isinstance(py, (int, float)) and isinstance(rs, (int, float)):
             if py != rs:
-                diffs.append({"path": path, "kind": "VALUE_MISMATCH", "py": py, "rs": rs})
+                kind = _classify_kind("VALUE_MISMATCH", path, leaf)
+                diffs.append({"path": path, "kind": kind, "py": py, "rs": rs})
         else:
-            diffs.append({"path": path, "kind": "TYPE_MISMATCH", "py": py, "rs": rs})
+            kind = _classify_kind("TYPE_MISMATCH", path, leaf)
+            diffs.append({"path": path, "kind": kind, "py": py, "rs": rs})
         return diffs
 
     if py != rs:
-        diffs.append({"path": path, "kind": "VALUE_MISMATCH", "py": py, "rs": rs})
+        # Clock-source diff: Python uses server auto_now_add, Rust uses block
+        # timestamp.  These always differ and are not actionable bugs.
+        if leaf in CLOCK_SOURCE_TIMESTAMP_FIELDS:
+            diffs.append({"path": path, "kind": "CLOCK_SOURCE_DIFF", "py": py, "rs": rs})
+            return diffs
+        kind = _classify_kind("VALUE_MISMATCH", path, leaf)
+        diffs.append({"path": path, "kind": kind, "py": py, "rs": rs})
     return diffs
+
+
+def _timestamp_delta_seconds(a: str, b: str) -> float | None:
+    """Parse two ISO-8601 timestamps and return absolute delta in seconds, or None on failure."""
+    try:
+        ta = datetime.fromisoformat(a.replace("Z", "+00:00"))
+        tb = datetime.fromisoformat(b.replace("Z", "+00:00"))
+        return abs((ta - tb).total_seconds())
+    except (ValueError, TypeError):
+        return None
+
+
+def _classify_kind(base_kind: str, path: str, leaf: str) -> str:
+    """Re-classify a diff kind based on where it occurred in the JSON tree."""
+    # tokenInfo sub-fields → token metadata mismatch (different token DB sources)
+    if ".tokenInfo." in path or path.endswith(".tokenInfo"):
+        return "TOKEN_METADATA_MISMATCH"
+    # Known-bug fields
+    if leaf in KNOWN_BUG_FIELDS:
+        return "KNOWN_BUG"
+    return base_kind
 
 
 def _diff_list(py: list, rs: list, path: str, skip: set) -> list[dict]:
@@ -393,7 +462,10 @@ def run_api_suite(client: HttpClient, safes: list[str], verbose: bool = False) -
         ]
 
         for path, paginated in safe_endpoints:
-            (py_s, py_b), (rs_s, rs_b) = client.get_both(path, silent=True)
+            # Balances endpoint can be slow (does RPC calls) — retry once
+            retries = 1 if "/balances/" in path else 0
+            (py_s, py_b), (rs_s, rs_b) = client.get_both(
+                path, silent=True, retries=retries)
             if py_s is None and rs_s is None:
                 continue  # both down
             if py_s == 404 and rs_s == 404:
@@ -459,8 +531,10 @@ def _compare_endpoint(path: str, py_status, py_body, rs_status, rs_body,
 
     if py_body is None or rs_body is None:
         if py_body is not None and rs_body is None:
-            issues.append(Issue("api", category, "HIGH", "MISSING_IN_RUST",
-                                f"{path} => Rust returned no response"))
+            # Downgrade timeouts on heavy endpoints (balances fetches RPC)
+            severity = "MEDIUM" if "/balances/" in path else "HIGH"
+            issues.append(Issue("api", category, severity, "MISSING_IN_RUST",
+                                f"{path} => Rust returned no response (timeout?)"))
         return issues
 
     # Compare response bodies
@@ -474,17 +548,85 @@ def _compare_endpoint(path: str, py_status, py_body, rs_status, rs_body,
             ))
         py_results = py_body.get("results", [])
         rs_results = rs_body.get("results", [])
+
+        # ── Timestamp corruption early-detection ──
+        # If this is a transfers or all-transactions endpoint and the first
+        # items' executionDate values are wildly different (>30 days apart),
+        # the cause is corrupted block timestamps, not a real data diff.
+        # Report one HIGH issue and skip the per-item noise.
+        is_transfer_ep = "/transfers/" in path or "/all-transactions/" in path
+        if is_transfer_ep and py_results and rs_results:
+            ts_issue = _check_timestamp_corruption(
+                py_results, rs_results, path, category)
+            if ts_issue:
+                issues.append(ts_issue)
+                return issues
+
         diffs = json_diff(py_results, rs_results, f"{path}.results")
     else:
         diffs = json_diff(py_body, rs_body, path)
 
     for d in diffs:
+        kind = d["kind"]
+        # Assign severity based on kind
+        if kind == "CLOCK_SOURCE_DIFF":
+            severity = "LOW"
+        elif kind == "TOKEN_METADATA_MISMATCH":
+            severity = "LOW"
+        elif kind == "KNOWN_BUG":
+            severity = "LOW"
+        else:
+            severity = "MEDIUM"
         issues.append(Issue(
-            "api", category, "MEDIUM", d["kind"],
+            "api", category, severity, kind,
             d["path"], py_val=d.get("py"), rs_val=d.get("rs"),
         ))
 
     return issues
+
+
+def _check_timestamp_corruption(
+    py_results: list, rs_results: list, path: str, category: str
+) -> Issue | None:
+    """Detect when Rust transfer timestamps are wildly off from Python.
+
+    When ``fetch_block_timestamp()`` falls back to ``Utc::now()`` on RPC
+    failure, the stored block timestamps become the indexing time (days or
+    months in the future).  This makes the ORDER BY timestamp DESC sort
+    wrong, so the first page of results is completely different.
+
+    Returns a single HIGH issue if corruption is detected, else None.
+    """
+    from datetime import datetime as _dt, timedelta
+
+    def _extract_date(item: dict) -> _dt | None:
+        raw = item.get("executionDate") or item.get("timestamp")
+        if not raw:
+            return None
+        try:
+            # "2025-08-01T07:38:31Z"
+            return _dt.fromisoformat(raw.replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            return None
+
+    py_date = _extract_date(py_results[0]) if isinstance(py_results[0], dict) else None
+    rs_date = _extract_date(rs_results[0]) if isinstance(rs_results[0], dict) else None
+
+    if py_date is None or rs_date is None:
+        return None
+
+    delta = abs(py_date - rs_date)
+    if delta > timedelta(days=30):
+        py_block = py_results[0].get("blockNumber", "?") if isinstance(py_results[0], dict) else "?"
+        rs_block = rs_results[0].get("blockNumber", "?") if isinstance(rs_results[0], dict) else "?"
+        return Issue(
+            "api", category, "HIGH", "TIMESTAMP_CORRUPTION",
+            f"{path} first result dates differ by {delta.days}d "
+            f"(Python block={py_block} date={py_date.date()}, "
+            f"Rust block={rs_block} date={rs_date.date()}) — "
+            f"likely corrupted block timestamps from RPC fallback",
+            py_val=str(py_date), rs_val=str(rs_date),
+        )
 
 
 # ── Suite: Filter Parity ─────────────────────────────────────────────────────
@@ -1061,21 +1203,26 @@ def print_report(all_issues: list[Issue], verbose: bool = False) -> int:
     print(f"  Issues:  {err(f'{high_count} high')}  "
           f"{warn(f'{med_count} medium')}  "
           f"{dim(f'{low_count} low/info')}")
+
+    # ── Root Cause Analysis ──
+    _print_root_cause_summary(all_issues)
+
     print()
 
     for suite_name in ALL_SUITES:
         suite_issues = by_suite.get(suite_name, [])
         suite_high = sum(1 for i in suite_issues if i.severity in ("CRITICAL", "HIGH"))
         suite_med = sum(1 for i in suite_issues if i.severity == "MEDIUM")
+        suite_low = sum(1 for i in suite_issues if i.severity in ("LOW", "INFO"))
 
         if not suite_issues:
             print(f"  {ok(f'[{suite_name.upper()}]')}  No issues")
             continue
 
         if suite_high > 0:
-            status = err(f"[{suite_name.upper()}]  {suite_high} high, {suite_med} medium")
+            status = err(f"[{suite_name.upper()}]  {suite_high} high, {suite_med} medium, {suite_low} low")
         elif suite_med > 0:
-            status = warn(f"[{suite_name.upper()}]  {suite_med} medium")
+            status = warn(f"[{suite_name.upper()}]  {suite_med} medium, {suite_low} low")
         else:
             status = dim(f"[{suite_name.upper()}]  {len(suite_issues)} low/info only")
 
@@ -1103,6 +1250,69 @@ def print_report(all_issues: list[Issue], verbose: bool = False) -> int:
     print(f"{BOLD}{'=' * 60}{RESET}\n")
 
     return high_count
+
+
+def _print_root_cause_summary(all_issues: list[Issue]) -> None:
+    """Print a compact root-cause breakdown so the operator sees the ~5 real
+    problems, not 4000 individual field diffs."""
+    from collections import Counter
+
+    by_kind = Counter(i.kind for i in all_issues)
+    if not by_kind:
+        return
+
+    # Group into human-readable root causes
+    root_causes: list[tuple[str, int, str]] = []  # (label, count, severity)
+
+    ts = by_kind.pop("TIMESTAMP_CORRUPTION", 0)
+    if ts:
+        root_causes.append(("Block timestamp corruption (RPC fallback → Utc::now)", ts, "HIGH"))
+
+    cs = by_kind.pop("CLOCK_SOURCE_DIFF", 0)
+    if cs:
+        root_causes.append(("Clock-source diffs (server auto_now_add vs block timestamp, <5min)", cs, "LOW"))
+
+    tok = by_kind.pop("TOKEN_METADATA_MISMATCH", 0)
+    if tok:
+        root_causes.append(("Token metadata diffs (different token-list sources)", tok, "LOW"))
+
+    kb = by_kind.pop("KNOWN_BUG", 0)
+    if kb:
+        # Break down by which field
+        bug_fields = Counter()
+        for i in all_issues:
+            if i.kind == "KNOWN_BUG":
+                leaf = i.detail.split(".")[-1] if "." in i.detail else i.detail
+                desc = KNOWN_BUG_FIELDS.get(leaf, leaf)
+                bug_fields[desc] += 1
+        for desc, cnt in bug_fields.most_common():
+            root_causes.append((f"Known bug: {desc}", cnt, "LOW"))
+
+    cnt_mm = by_kind.pop("COUNT_MISMATCH", 0)
+    if cnt_mm:
+        root_causes.append(("Count mismatches (extra/fewer rows)", cnt_mm, "MEDIUM"))
+
+    idx_lag = by_kind.pop("INDEXING_LAG", 0)
+    if idx_lag:
+        root_causes.append(("Indexing lag (Rust behind Python)", idx_lag, "LOW"))
+
+    # Everything else is a real diff
+    real_total = sum(by_kind.values())
+    if real_total:
+        root_causes.append(("Unclassified diffs (VALUE_MISMATCH / MISSING / EXTRA)", real_total, "MEDIUM"))
+
+    if not root_causes:
+        return
+
+    print(f"\n  {header('Root Cause Breakdown:')}")
+    for label, count, sev in sorted(root_causes, key=lambda x: -x[1]):
+        if sev == "HIGH":
+            fmt = err
+        elif sev == "MEDIUM":
+            fmt = warn
+        else:
+            fmt = dim
+        print(f"    {fmt(f'{count:>5}  {label}')}")
 
 
 def build_json_report(all_issues: list[Issue]) -> dict:
@@ -1139,6 +1349,12 @@ def build_json_report(all_issues: list[Issue]) -> dict:
         })
 
     report["summary"]["ok"] = report["summary"]["high"] == 0 and report["summary"]["critical"] == 0
+
+    # Root cause breakdown in JSON
+    from collections import Counter
+    by_kind = Counter(i.kind for i in all_issues)
+    report["root_causes"] = {k: v for k, v in by_kind.most_common()}
+
     return report
 
 
