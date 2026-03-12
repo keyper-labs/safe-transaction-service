@@ -35,12 +35,15 @@ Usage:
 
 import argparse
 import json
+import os
 import sys
 import time
 import traceback
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -80,6 +83,8 @@ SKIP_FIELDS = {
 
 ALL_SUITES = ["api", "db", "filters", "errors", "pagination", "writes", "perf"]
 
+HISTORY_DIR = Path(__file__).parent / "parity_history"
+
 # ── ANSI colours ──────────────────────────────────────────────────────────────
 
 GREEN = "\033[92m"
@@ -96,6 +101,37 @@ def warn(msg): return f"{YELLOW}{msg}{RESET}"
 def err(msg): return f"{RED}{msg}{RESET}"
 def dim(msg): return f"{DIM}{msg}{RESET}"
 def header(msg): return f"{CYAN}{BOLD}{msg}{RESET}"
+
+
+# ── Indexing status ───────────────────────────────────────────────────────────
+
+@dataclass
+class IndexingStatus:
+    """Tracks Rust indexing progress relative to Python. Used to auto-downgrade
+    issues that are likely caused by incomplete indexing rather than code bugs."""
+    erc20_pct: float = 100.0
+    master_copies_pct: float = 100.0
+    chain_head_pct: float = 100.0
+
+    @property
+    def is_synced(self) -> bool:
+        return self.erc20_pct >= 90.0 and self.master_copies_pct >= 90.0
+
+    @classmethod
+    def from_indexing_responses(cls, py_idx: dict | None, rs_idx: dict | None) -> "IndexingStatus":
+        if not isinstance(py_idx, dict) or not isinstance(rs_idx, dict):
+            return cls()  # assume synced if we can't tell
+        def pct(key):
+            py_v = py_idx.get(key)
+            rs_v = rs_idx.get(key)
+            if isinstance(py_v, (int, float)) and isinstance(rs_v, (int, float)) and py_v > 0:
+                return min(rs_v / py_v * 100, 100.0)
+            return 100.0
+        return cls(
+            erc20_pct=pct("erc20BlockNumber"),
+            master_copies_pct=pct("masterCopiesBlockNumber"),
+            chain_head_pct=pct("currentBlockNumber"),
+        )
 
 
 # ── Diff model ────────────────────────────────────────────────────────────────
@@ -130,6 +166,60 @@ class Issue:
 def _short(val: Any, max_len: int = 120) -> str:
     s = str(val)
     return s[:max_len] + "..." if len(s) > max_len else s
+
+
+# ── Grouped issues (dedup) ───────────────────────────────────────────────────
+
+SEV_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+
+
+@dataclass
+class GroupedIssue:
+    """Collapsed group of similar issues for display dedup."""
+    suite: str
+    category: str
+    kind: str
+    count: int
+    fields: list[str]
+    severity: str
+    samples: list[Issue]
+
+    def __str__(self) -> str:
+        sev_colors = {"CRITICAL": RED, "HIGH": RED, "MEDIUM": YELLOW, "LOW": DIM, "INFO": DIM}
+        c = sev_colors.get(self.severity, "")
+        field_str = ", ".join(self.fields[:5])
+        if len(self.fields) > 5:
+            field_str += f", +{len(self.fields) - 5} more"
+        return f"{c}[{self.severity}] {self.kind} x{self.count}: {field_str}{RESET}"
+
+
+def group_issues(issues: list[Issue]) -> list[GroupedIssue]:
+    """Group issues by (suite, category, kind) and collapse field-level diffs."""
+    groups: dict[tuple[str, str, str], list[Issue]] = defaultdict(list)
+    for iss in issues:
+        groups[(iss.suite, iss.category, iss.kind)].append(iss)
+
+    result = []
+    for (suite, category, kind), group in groups.items():
+        fields = []
+        seen: set[str] = set()
+        for iss in group:
+            leaf = iss.detail.rsplit(".", 1)[-1] if "." in iss.detail else iss.detail
+            if "[" in leaf:
+                leaf = leaf.split("[")[0] or leaf
+            if leaf not in seen:
+                seen.add(leaf)
+                fields.append(leaf)
+
+        worst_sev = min(group, key=lambda i: SEV_ORDER.get(i.severity, 5)).severity
+        result.append(GroupedIssue(
+            suite=suite, category=category, kind=kind,
+            count=len(group), fields=fields, severity=worst_sev,
+            samples=group[:3],
+        ))
+
+    result.sort(key=lambda g: (SEV_ORDER.get(g.severity, 5), -g.count))
+    return result
 
 
 # ── HTTP helpers ──────────────────────────────────────────────────────────────
@@ -428,9 +518,29 @@ def _diff_list_by_id(py: list, rs: list, path: str, id_key: str, skip: set) -> l
     return diffs
 
 
+# ── Reindex-aware downgrade ───────────────────────────────────────────────────
+
+_DOWNGRADE_KINDS = {"COUNT_MISMATCH", "FILTER_COUNT_MISMATCH", "INDEXING_LAG"}
+
+
+def _downgrade_for_reindex(issues: list[Issue], status: IndexingStatus) -> None:
+    """Downgrade count/missing issues to LOW when Rust indexing is incomplete."""
+    tag = f" [reindex: ERC20={status.erc20_pct:.0f}% MC={status.master_copies_pct:.0f}%]"
+    for iss in issues:
+        if iss.severity in ("LOW", "INFO"):
+            continue
+        if iss.kind in _DOWNGRADE_KINDS:
+            iss.severity = "LOW"
+            iss.detail += tag
+        elif "missing_in_rust" in iss.detail.lower() or "extra_in_rust" in iss.detail.lower():
+            iss.severity = "LOW"
+            iss.detail += tag
+
+
 # ── Suite: API Parity ─────────────────────────────────────────────────────────
 
-def run_api_suite(client: HttpClient, safes: list[str], verbose: bool = False) -> list[Issue]:
+def run_api_suite(client: HttpClient, safes: list[str], verbose: bool = False,
+                  indexing_status: IndexingStatus | None = None) -> list[Issue]:
     """Core API parity: compare GET endpoints on both services."""
     issues: list[Issue] = []
 
@@ -486,6 +596,10 @@ def run_api_suite(client: HttpClient, safes: list[str], verbose: bool = False) -
                     iss = _compare_endpoint(path, py_s2, py_b2, rs_s2, rs_b2,
                                             category=f"multisig-tx:{stx_hash[:12]}")
                     issues.extend(iss)
+
+    # Reindex-aware: downgrade count/missing issues when Rust indexing is incomplete
+    if indexing_status and not indexing_status.is_synced:
+        _downgrade_for_reindex(issues, indexing_status)
 
     return issues
 
@@ -631,7 +745,8 @@ def _check_timestamp_corruption(
 
 # ── Suite: Filter Parity ─────────────────────────────────────────────────────
 
-def run_filter_suite(client: HttpClient, safes: list[str]) -> list[Issue]:
+def run_filter_suite(client: HttpClient, safes: list[str],
+                     indexing_status: IndexingStatus | None = None) -> list[Issue]:
     """Test that query parameters produce identical results on both services."""
     issues: list[Issue] = []
     if not safes:
@@ -751,6 +866,9 @@ def run_filter_suite(client: HttpClient, safes: list[str]) -> list[Issue]:
                     "filters", "delegates", "LOW", "FILTER_COUNT_MISMATCH",
                     f"?{label} => count differs", py_val=py_count, rs_val=rs_count,
                 ))
+
+    if indexing_status and not indexing_status.is_synced:
+        _downgrade_for_reindex(issues, indexing_status)
 
     return issues
 
@@ -1207,17 +1325,26 @@ def print_report(all_issues: list[Issue], verbose: bool = False) -> int:
     # ── Root Cause Analysis ──
     _print_root_cause_summary(all_issues)
 
+    # ── Top Bugs to Fix ──
+    _print_top_bugs(all_issues)
+
+    # ── Schema Diffs (static) ──
+    _print_schema_section(all_issues)
+
     print()
 
     for suite_name in ALL_SUITES:
         suite_issues = by_suite.get(suite_name, [])
-        suite_high = sum(1 for i in suite_issues if i.severity in ("CRITICAL", "HIGH"))
-        suite_med = sum(1 for i in suite_issues if i.severity == "MEDIUM")
-        suite_low = sum(1 for i in suite_issues if i.severity in ("LOW", "INFO"))
-
+        # Schema issues shown in dedicated section above
+        if suite_name == "db":
+            suite_issues = [i for i in suite_issues if not i.kind.startswith("SCHEMA_")]
         if not suite_issues:
             print(f"  {ok(f'[{suite_name.upper()}]')}  No issues")
             continue
+
+        suite_high = sum(1 for i in suite_issues if i.severity in ("CRITICAL", "HIGH"))
+        suite_med = sum(1 for i in suite_issues if i.severity == "MEDIUM")
+        suite_low = sum(1 for i in suite_issues if i.severity in ("LOW", "INFO"))
 
         if suite_high > 0:
             status = err(f"[{suite_name.upper()}]  {suite_high} high, {suite_med} medium, {suite_low} low")
@@ -1228,19 +1355,20 @@ def print_report(all_issues: list[Issue], verbose: bool = False) -> int:
 
         print(f"  {status}")
 
-        # Show issues (verbose shows all, non-verbose shows HIGH + first 5 MEDIUM)
-        shown = 0
-        for iss in suite_issues:
-            if verbose or iss.severity in ("CRITICAL", "HIGH"):
+        if verbose:
+            for iss in suite_issues:
                 print(f"    {iss}")
-                shown += 1
-            elif iss.severity == "MEDIUM" and shown < 8:
-                print(f"    {iss}")
-                shown += 1
-
-        remaining = len(suite_issues) - shown
-        if remaining > 0:
-            print(dim(f"    ... and {remaining} more (use -v to see all)"))
+        else:
+            # Grouped/deduped display
+            grouped = group_issues(suite_issues)
+            shown = 0
+            for g in grouped:
+                if g.severity in ("CRITICAL", "HIGH") or shown < 8:
+                    print(f"    {g}")
+                    shown += 1
+            remaining = len(grouped) - shown
+            if remaining > 0:
+                print(dim(f"    ... and {remaining} more groups (use -v to see all)"))
 
     print(f"\n{BOLD}{'=' * 60}{RESET}")
     if high_count == 0:
@@ -1255,8 +1383,6 @@ def print_report(all_issues: list[Issue], verbose: bool = False) -> int:
 def _print_root_cause_summary(all_issues: list[Issue]) -> None:
     """Print a compact root-cause breakdown so the operator sees the ~5 real
     problems, not 4000 individual field diffs."""
-    from collections import Counter
-
     by_kind = Counter(i.kind for i in all_issues)
     if not by_kind:
         return
@@ -1315,6 +1441,95 @@ def _print_root_cause_summary(all_issues: list[Issue]) -> None:
         print(f"    {fmt(f'{count:>5}  {label}')}")
 
 
+# Noise kinds excluded from "Top Bugs" list
+_NOISE_KINDS = {
+    "TOKEN_METADATA_MISMATCH", "KNOWN_BUG", "CLOCK_SOURCE_DIFF",
+    "INDEXING_LAG", "SLOW_RESPONSE", "DATA_MISMATCH",
+}
+
+
+def _print_top_bugs(all_issues: list[Issue], n: int = 5) -> None:
+    """Print Top N actionable bugs, filtering out noise and known issues."""
+    actionable = []
+    for iss in all_issues:
+        if iss.kind in _NOISE_KINDS:
+            continue
+        if iss.suite == "db" and iss.kind.startswith("SCHEMA_"):
+            continue
+        if iss.severity in ("LOW", "INFO"):
+            continue
+        if "[reindex:" in iss.detail or "[downgraded:" in iss.detail:
+            continue
+        actionable.append(iss)
+
+    if not actionable:
+        return
+
+    # Group by (suite, kind, leaf_field) to find root causes
+    groups: dict[tuple[str, str, str], list[Issue]] = defaultdict(list)
+    for iss in actionable:
+        leaf = iss.detail.rsplit(".", 1)[-1] if "." in iss.detail else iss.kind
+        if "[" in leaf:
+            leaf = leaf.split("[")[0] or iss.kind
+        groups[(iss.suite, iss.kind, leaf)].append(iss)
+
+    ranked = sorted(
+        groups.items(),
+        key=lambda kv: (SEV_ORDER.get(kv[1][0].severity, 5), -len(kv[1]))
+    )
+
+    count = min(n, len(ranked))
+    print(f"\n  {header(f'Top {count} Bugs to Fix:')}")
+    for i, ((suite, kind, leaf), group) in enumerate(ranked[:n]):
+        worst = min(group, key=lambda x: SEV_ORDER.get(x.severity, 5))
+        fmt = err if worst.severity in ("CRITICAL", "HIGH") else warn
+        safes_affected = len({iss.category for iss in group})
+        extra = f" ({safes_affected} safes)" if safes_affected > 1 else ""
+        # Extract readable endpoint from detail path
+        detail = group[0].detail
+        endpoint = ""
+        for seg in ["/all-transactions/", "/transfers/", "/module-transactions/",
+                    "/multisig-transactions/", "/balances/", "/tokens/", "/messages/"]:
+            if seg in detail:
+                endpoint = seg.strip("/")
+                break
+        label = f"{endpoint}.{leaf}" if endpoint else leaf
+        print(f"    {fmt(f'{i+1}. [{worst.severity}] {kind} ({len(group)}x){extra}: {label}')}")
+
+
+def _print_schema_section(all_issues: list[Issue]) -> None:
+    """Print DB schema issues in a separate static section."""
+    schema_issues = [i for i in all_issues if i.kind.startswith("SCHEMA_")]
+    if not schema_issues:
+        return
+
+    print(f"\n  {header('Schema Diffs (static):')}")
+
+    by_table: dict[str, list[Issue]] = {}
+    for iss in schema_issues:
+        by_table.setdefault(iss.category, []).append(iss)
+
+    for table, issues in sorted(by_table.items()):
+        missing = [i for i in issues if i.kind == "SCHEMA_MISSING"]
+        extra = [i for i in issues if i.kind == "SCHEMA_EXTRA"]
+        type_diff = [i for i in issues if i.kind == "SCHEMA_TYPE"]
+
+        parts = []
+        if missing:
+            cols = [i.detail.split(".")[-1].split(" ")[0] if "." in i.detail else "?" for i in missing]
+            parts.append(err(f"Rust missing: {', '.join(cols)}"))
+        if extra:
+            cols = [i.detail.split(".")[-1].split(" ")[0] if "." in i.detail else "?" for i in extra]
+            parts.append(warn(f"Rust extra: {', '.join(cols)}"))
+        if type_diff:
+            descs = [f"{i.detail.split('.')[-1].split(' ')[0]}({i.py_val}→{i.rs_val})"
+                     if "." in i.detail else "?" for i in type_diff]
+            parts.append(dim(f"type: {', '.join(descs)}"))
+
+        line = "; ".join(parts)
+        print(f"    {table}: {line}")
+
+
 def build_json_report(all_issues: list[Issue]) -> dict:
     report = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -1351,7 +1566,6 @@ def build_json_report(all_issues: list[Issue]) -> dict:
     report["summary"]["ok"] = report["summary"]["high"] == 0 and report["summary"]["critical"] == 0
 
     # Root cause breakdown in JSON
-    from collections import Counter
     by_kind = Counter(i.kind for i in all_issues)
     report["root_causes"] = {k: v for k, v in by_kind.most_common()}
 
@@ -1405,6 +1619,70 @@ def compare_to_baseline(all_issues: list[Issue], baseline_path: str) -> None:
     print(f"{BOLD}{'=' * 60}{RESET}\n")
 
 
+# ── History auto-save + trend ────────────────────────────────────────────────
+
+def auto_save_history(report: dict) -> Path:
+    """Save report to scripts/parity_history/YYYY-MM-DD_HH-MM.json."""
+    HISTORY_DIR.mkdir(exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M")
+    path = HISTORY_DIR / f"{ts}.json"
+    with open(path, "w") as f:
+        json.dump(report, f, indent=2, default=str)
+    return path
+
+
+def print_trend() -> None:
+    """Read all saved reports from parity_history/ and print issue count over time."""
+    if not HISTORY_DIR.exists():
+        print(warn("No history directory found. Run the agent at least once first."))
+        return
+
+    files = sorted(HISTORY_DIR.glob("*.json"))
+    if not files:
+        print(warn("No history files found."))
+        return
+
+    print(f"\n{BOLD}{'=' * 70}{RESET}")
+    print(header(" PARITY TREND"))
+    print(f"{BOLD}{'=' * 70}{RESET}")
+    print(f"  {'Date':20s} {'Total':>7s} {'High':>6s} {'Med':>6s} {'Low':>6s}")
+    print(f"  {'-' * 20} {'-' * 7} {'-' * 6} {'-' * 6} {'-' * 6}")
+
+    prev_total = None
+    for fp in files:
+        try:
+            with open(fp) as f:
+                data = json.load(f)
+            s = data.get("summary", {})
+            total = s.get("total", 0)
+            high = s.get("critical", 0) + s.get("high", 0)
+            med = s.get("medium", 0)
+            low = s.get("low", 0) + s.get("info", 0)
+
+            delta = ""
+            if prev_total is not None:
+                diff = total - prev_total
+                if diff > 0:
+                    delta = err(f"  +{diff}")
+                elif diff < 0:
+                    delta = ok(f"  {diff}")
+
+            date_str = fp.stem
+            line = f"  {date_str:20s} {total:>7d} {high:>6d} {med:>6d} {low:>6d}"
+            if high > 0:
+                print(err(line) + delta)
+            elif med > 0:
+                print(warn(line) + delta)
+            else:
+                print(ok(line) + delta)
+
+            prev_total = total
+        except (json.JSONDecodeError, KeyError):
+            print(dim(f"  {fp.name:20s}  (corrupt)"))
+
+    print(f"{BOLD}{'=' * 70}{RESET}\n")
+
+
 # ── Main orchestrator ─────────────────────────────────────────────────────────
 
 def run_agent(args) -> int:
@@ -1436,6 +1714,8 @@ def run_agent(args) -> int:
     # Show indexing progress to contextualize results
     _, py_idx = client.get("python", "/api/v1/about/indexing/", silent=True)
     _, rs_idx = client.get("rust", "/api/v1/about/indexing/", silent=True)
+    indexing_status = IndexingStatus.from_indexing_responses(py_idx, rs_idx)
+
     if isinstance(py_idx, dict) and isinstance(rs_idx, dict):
         py_head = py_idx.get("currentBlockNumber", "?")
         rs_head = rs_idx.get("currentBlockNumber", "?")
@@ -1501,6 +1781,11 @@ def run_agent(args) -> int:
                 print(warn(f"\n    Rust is {lag:,} blocks behind on master copies — "
                            f"expect MEDIUM indexing-lag diffs"))
 
+    if not indexing_status.is_synced:
+        print(warn(f"    Reindex-aware mode: ERC20={indexing_status.erc20_pct:.0f}% "
+                   f"MC={indexing_status.master_copies_pct:.0f}% — "
+                   f"count/missing issues auto-downgraded to LOW"))
+
     # Discover test Safes
     safes = list(args.safes) if args.safes else []
     if not args.no_discover:
@@ -1516,8 +1801,10 @@ def run_agent(args) -> int:
     all_issues: list[Issue] = []
 
     suite_runners = {
-        "api": lambda: run_api_suite(client, safes, verbose=args.verbose),
-        "filters": lambda: run_filter_suite(client, safes),
+        "api": lambda: run_api_suite(client, safes, verbose=args.verbose,
+                                      indexing_status=indexing_status),
+        "filters": lambda: run_filter_suite(client, safes,
+                                             indexing_status=indexing_status),
         "errors": lambda: run_error_suite(client),
         "pagination": lambda: run_pagination_suite(client, safes),
         "writes": lambda: run_write_suite(client, safes),
@@ -1552,17 +1839,20 @@ def run_agent(args) -> int:
             all_issues.append(Issue(suite_name, "runner", "HIGH", "SUITE_ERROR", str(e)))
 
     # Report
+    report = build_json_report(all_issues)
     use_json = args.json or bool(args.save)
 
     if use_json:
-        report = build_json_report(all_issues)
         print(json.dumps(report, indent=2, default=str))
         high_count = report["summary"]["high"] + report["summary"]["critical"]
     else:
         high_count = print_report(all_issues, verbose=args.verbose)
 
+    # Auto-save to history
+    history_path = auto_save_history(report)
+    print(dim(f"  History saved to {history_path}"), file=sys.stderr)
+
     if args.save:
-        report = build_json_report(all_issues)
         with open(args.save, "w") as f:
             json.dump(report, f, indent=2, default=str)
         print(dim(f"  Report saved to {args.save}"), file=sys.stderr)
@@ -1595,7 +1885,13 @@ def main():
     parser.add_argument("--watch", type=int, metavar="MINUTES",
                         help="Re-run every N minutes")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show all issues")
+    parser.add_argument("--trend", action="store_true",
+                        help="Print issue count trend from saved history")
     args = parser.parse_args()
+
+    if args.trend:
+        print_trend()
+        sys.exit(0)
 
     if args.watch:
         run_count = 0

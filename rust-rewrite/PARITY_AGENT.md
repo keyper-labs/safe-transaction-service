@@ -31,6 +31,9 @@ python3 scripts/parity_agent.py --watch 5
 
 # Verbose (show all issues, not just high-severity)
 python3 scripts/parity_agent.py -v
+
+# View issue count trend over time
+python3 scripts/parity_agent.py --trend
 ```
 
 **Requirements**: `requests`, `psycopg2` (only for the `db` suite)
@@ -169,6 +172,74 @@ python3 scripts/parity_agent.py [OPTIONS]
 | `--diff-from FILE` | — | Compare against a saved baseline |
 | `--watch MINUTES` | — | Re-run every N minutes |
 | `-v, --verbose` | false | Show all issues (default shows HIGH + first few MEDIUM) |
+| `--trend` | false | Print issue count trend from saved history |
+
+---
+
+## Reindex-Aware Mode
+
+When the agent detects that Rust indexing is below 90% on ERC20 or master copies (from `/api/v1/about/indexing/`), it automatically enters **reindex-aware mode**:
+
+- `COUNT_MISMATCH` and `FILTER_COUNT_MISMATCH` issues are downgraded to `LOW`
+- `missing_in_rust` / `extra_in_rust` summary issues are downgraded to `LOW`
+- A banner is printed showing the sync percentages
+
+This prevents noise from incomplete indexing from masking real bugs. The mode activates automatically — no flags needed.
+
+---
+
+## Report Improvements
+
+### Grouped Display
+
+In non-verbose mode, issues are **grouped by (suite, category, kind)** and collapsed into single lines showing the count and affected fields. E.g.:
+
+```
+[API]  58 medium, 13 low
+  [MEDIUM] VALUE_MISMATCH x30: extra_in_rust, length, executionDate, blockNumber, +11 more
+  [MEDIUM] MISSING_IN_RUST x24: blockNumber, created, isSuccessful, +17 more
+```
+
+Use `-v` to see every individual issue.
+
+### Top Bugs to Fix
+
+The report includes a **Top 5 Bugs to Fix** section that filters out noise (token metadata, known bugs, clock diffs, DB data mismatches) and groups remaining actionable issues by root cause:
+
+```
+Top 5 Bugs to Fix:
+  1. [MEDIUM] VALUE_MISMATCH (4x): all-transactions.length
+  2. [MEDIUM] MISSING_IN_RUST (3x): all-transactions.blockNumber
+  3. [MEDIUM] VALUE_MISMATCH (3x): all-transactions.executionDate
+```
+
+### Schema Diffs (Static)
+
+DB schema differences (extra/missing columns, type mismatches) are shown in a dedicated section and excluded from the per-suite issue listing, since they don't change between runs.
+
+---
+
+## History & Trend Tracking
+
+Every run is **automatically saved** to `scripts/parity_history/YYYY-MM-DD_HH-MM.json`.
+
+View the trend over time:
+
+```bash
+python3 scripts/parity_agent.py --trend
+```
+
+```
+ PARITY TREND
+======================================================================
+  Date                   Total   High    Med    Low
+  -------------------- ------- ------ ------ ------
+  2026-03-11_13-07        3000      1   2992      7
+  2026-03-12_23-28        1446     18    430    998  -1554
+  2026-03-12_23-53        1440     18    366   1056  -6
+```
+
+The history directory is gitignored.
 
 ---
 
