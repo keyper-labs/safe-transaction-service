@@ -90,6 +90,11 @@ impl TxProcessorService {
             .as_ref()
             .map(|s| s.internal_tx_id)
             .unwrap_or(0);
+        // Track whether we have established Safe state (either from DB or from
+        // processing a setup event in this batch).  This replaces the old
+        // `has_prior_status` flag which broke when a batch was interrupted after
+        // setup was marked processed but before SafeLastStatus was upserted.
+        let mut has_state = has_prior_status;
         let safe_hex = hex_addr(safe_address);
 
         info!(
@@ -100,16 +105,16 @@ impl TxProcessorService {
         );
 
         for decoded in &pending {
-            // If we have no SafeLastStatus and the current event is NOT "setup",
+            // If we have no Safe state and the current event is NOT "setup",
             // skip state update but still mark as processed (matches Python behavior).
             // Python: if not safe_last_status → processed_successfully = False, but
             // the decoded tx IS always marked processed.
-            if !has_prior_status && processed == 0 && decoded.function_name != "setup" {
+            if !has_state && decoded.function_name != "setup" {
                 warn!(
                     safe = %safe_hex,
                     function = %decoded.function_name,
                     itx_id = decoded.internal_tx_id,
-                    "no SafeLastStatus and no setup processed yet, marking as processed without state update"
+                    "no Safe state and no setup processed yet, marking as processed without state update"
                 );
 
                 // Module transactions don't need Safe state — insert them even
@@ -270,6 +275,31 @@ impl TxProcessorService {
                             );
                         }
                         last_state_change_itx_id = decoded.internal_tx_id;
+
+                        // After processing setup, immediately persist SafeLastStatus
+                        // so that if the batch is interrupted (OOM, restart), the
+                        // next batch will see has_prior_status=true and won't skip
+                        // all remaining events.
+                        if decoded.function_name == "setup" {
+                            let setup_status = safe_last_status_from_state(
+                                &state, decoded.internal_tx_id,
+                            );
+                            if let Err(e) = status_repo.upsert(&setup_status).await {
+                                warn!(
+                                    safe = %safe_hex,
+                                    itx_id = decoded.internal_tx_id,
+                                    error = %e,
+                                    "failed to upsert SafeLastStatus after setup"
+                                );
+                            } else {
+                                has_state = true;
+                                info!(
+                                    safe = %safe_hex,
+                                    itx_id = decoded.internal_tx_id,
+                                    "persisted SafeLastStatus after setup (crash-safe checkpoint)"
+                                );
+                            }
+                        }
                     }
 
                     // For execTransaction, also create SafeRelevantTransaction
