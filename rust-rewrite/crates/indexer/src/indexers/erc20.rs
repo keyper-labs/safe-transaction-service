@@ -224,7 +224,7 @@ impl Erc20EventsIndexer {
                 if let Some(ts) = block_ts_cache.get(block_num).await {
                     block_timestamps.insert(block_num, ts);
                 } else {
-                    let ts = self.get_block_timestamp(block_num).await;
+                    let ts = self.get_block_timestamp(block_num).await?;
                     block_timestamps.insert(block_num, ts);
                     block_ts_cache.insert(block_num, ts).await;
                 }
@@ -300,10 +300,17 @@ impl Erc20EventsIndexer {
             let from_bytes = address_from_topic(&log.topics[1]);
             let to_bytes = address_from_topic(&log.topics[2]);
 
-            let timestamp = block_timestamps
-                .get(&block_num)
-                .copied()
-                .unwrap_or_else(chrono::Utc::now);
+            let timestamp = match block_timestamps.get(&block_num).copied() {
+                Some(ts) => ts,
+                None => {
+                    warn!(
+                        block = block_num,
+                        tx = %log.transaction_hash,
+                        "Erc20: block timestamp missing from map, skipping transfer"
+                    );
+                    continue;
+                }
+            };
 
             let is_erc721 = log.topics.len() >= 4;
 
@@ -512,7 +519,14 @@ impl Erc20EventsIndexer {
             INSERT INTO history_ethereumblock
                 (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
             VALUES ($1, $2, $3, $4, $5, $6, false)
-            ON CONFLICT (number) DO NOTHING
+            ON CONFLICT (number) DO UPDATE
+                SET timestamp   = EXCLUDED.timestamp,
+                    block_hash  = EXCLUDED.block_hash,
+                    parent_hash = EXCLUDED.parent_hash,
+                    gas_limit   = EXCLUDED.gas_limit,
+                    gas_used    = EXCLUDED.gas_used
+                WHERE history_ethereumblock.gas_limit = 0
+                   OR history_ethereumblock.timestamp > EXCLUDED.timestamp
             "#,
         )
         .bind(block_num as i32)
@@ -599,7 +613,12 @@ impl Erc20EventsIndexer {
     }
 
     /// Fetch the block timestamp from the DB (it was already inserted).
-    async fn get_block_timestamp(&self, block_num: u64) -> chrono::DateTime<chrono::Utc> {
+    /// Falls back to RPC `eth_getBlockByNumber` with retries if not in DB.
+    /// Returns `Err` if block timestamp cannot be resolved — never uses `Utc::now()`.
+    async fn get_block_timestamp(
+        &self,
+        block_num: u64,
+    ) -> Result<chrono::DateTime<chrono::Utc>, IndexerError> {
         let ts: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
             "SELECT timestamp FROM history_ethereumblock WHERE number = $1",
         )
@@ -608,7 +627,44 @@ impl Erc20EventsIndexer {
         .await
         .ok()
         .flatten();
-        ts.unwrap_or_else(chrono::Utc::now)
+        if let Some(t) = ts {
+            return Ok(t);
+        }
+        // Not in DB — fetch from RPC with retries.
+        let mut last_err = String::new();
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    200 * 2u64.pow(attempt - 1),
+                ))
+                .await;
+            }
+            match self.client.get_block_by_number(block_num).await {
+                Ok(blk) => {
+                    let ts_secs = u64::from_str_radix(
+                        blk.timestamp.trim_start_matches("0x"),
+                        16,
+                    )
+                    .unwrap_or(0) as i64;
+                    return Ok(
+                        chrono::DateTime::from_timestamp(ts_secs, 0)
+                            .unwrap_or(chrono::DateTime::UNIX_EPOCH),
+                    );
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    warn!(
+                        block = block_num,
+                        attempt = attempt + 1,
+                        error = %last_err,
+                        "Erc20: get_block_timestamp RPC failed, retrying"
+                    );
+                }
+            }
+        }
+        Err(IndexerError::Rpc(format!(
+            "get_block_timestamp: all 3 attempts failed for block {block_num}: {last_err}"
+        )))
     }
 }
 

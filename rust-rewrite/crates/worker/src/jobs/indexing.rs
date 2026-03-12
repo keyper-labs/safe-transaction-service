@@ -241,9 +241,20 @@ pub async fn index_safe_events(
                     let ts = if let Some(cached) = state.block_timestamp_cache.get(bn).await {
                         cached
                     } else {
-                        let fetched = indexer.fetch_block_timestamp(bn).await;
-                        state.block_timestamp_cache.insert(bn, fetched).await;
-                        fetched
+                        match indexer.fetch_block_timestamp(bn).await {
+                            Ok(fetched) => {
+                                state.block_timestamp_cache.insert(bn, fetched).await;
+                                fetched
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    block = bn,
+                                    error = %e,
+                                    "index_safe_events: could not fetch block timestamp after retries, aborting batch"
+                                );
+                                return Err(e.to_string().into());
+                            }
+                        }
                     };
                     block_timestamps.insert(bn, ts);
                 }
@@ -252,7 +263,7 @@ pub async fn index_safe_events(
             let mut processed = 0usize;
             for log in &logs {
                 let bn = parse_hex_u64(&log.block_number).unwrap_or(0);
-                let ts = block_timestamps.get(&bn).copied().unwrap_or_else(chrono::Utc::now);
+                let ts = block_timestamps.get(&bn).copied().expect("block timestamp must be pre-fetched");
                 indexer
                     .process_log(log, ts, &mut *tx)
                     .await

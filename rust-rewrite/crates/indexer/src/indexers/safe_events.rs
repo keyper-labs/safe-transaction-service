@@ -87,16 +87,44 @@ impl SafeEventsIndexer {
     }
 
     /// Fetch the real block timestamp via RPC `eth_getBlockByNumber`.
-    /// Falls back to `Utc::now()` if the RPC call fails.
-    pub async fn fetch_block_timestamp(&self, block_number: u64) -> DateTime<Utc> {
-        match self.client.get_block_by_number(block_number).await {
-            Ok(block) => {
-                let ts_hex = block.timestamp.strip_prefix("0x").unwrap_or(&block.timestamp);
-                let ts_secs = u64::from_str_radix(ts_hex, 16).unwrap_or(0);
-                DateTime::from_timestamp(ts_secs as i64, 0).unwrap_or_else(|| Utc::now())
+    /// Retries up to 2 times with exponential backoff before returning an error.
+    /// **Never** falls back to `Utc::now()` — callers must handle the error.
+    pub async fn fetch_block_timestamp(
+        &self,
+        block_number: u64,
+    ) -> Result<DateTime<Utc>, crate::errors::IndexerError> {
+        let mut last_err = String::new();
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(200 * 2u64.pow(attempt - 1)))
+                    .await;
             }
-            Err(_) => Utc::now(),
+            match self.client.get_block_by_number(block_number).await {
+                Ok(block) => {
+                    let ts_hex = block
+                        .timestamp
+                        .strip_prefix("0x")
+                        .unwrap_or(&block.timestamp);
+                    let ts_secs = u64::from_str_radix(ts_hex, 16).unwrap_or(0);
+                    return Ok(DateTime::from_timestamp(ts_secs as i64, 0).unwrap_or_else(|| {
+                        // timestamp=0 → Unix epoch (1970-01-01), not now
+                        DateTime::UNIX_EPOCH
+                    }));
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    tracing::warn!(
+                        block = block_number,
+                        attempt = attempt + 1,
+                        error = %last_err,
+                        "fetch_block_timestamp: RPC failed, retrying"
+                    );
+                }
+            }
         }
+        Err(crate::errors::IndexerError::Rpc(format!(
+            "fetch_block_timestamp: all 3 attempts failed for block {block_number}: {last_err}"
+        )))
     }
 
     /// Process a single event log: upsert `EthereumTx`, `InternalTx`, and
@@ -155,10 +183,15 @@ impl SafeEventsIndexer {
             ph[..4].copy_from_slice(&bn_bytes);
             ph
         };
+        // Site A: minimal stub block — only fix corrupted timestamps, never
+        // overwrite block_hash/parent_hash/gas which may already have real data
+        // from the ERC20 or proxy factory indexers (Sites B/C).
         sqlx::query(
             "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
              VALUES ($1, 0, 0, $2, $3, $4, false)
-             ON CONFLICT (number) DO NOTHING",
+             ON CONFLICT (number) DO UPDATE
+                SET timestamp = EXCLUDED.timestamp
+                WHERE history_ethereumblock.timestamp > EXCLUDED.timestamp",
         )
         .bind(block_number)
         .bind(block_timestamp)

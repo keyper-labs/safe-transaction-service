@@ -134,7 +134,14 @@ impl ProxyFactoryIndexer {
                                 (number, gas_limit, gas_used, timestamp,
                                  block_hash, parent_hash, confirmed)
                             VALUES ($1, $2, $3, $4, $5, $6, false)
-                            ON CONFLICT (number) DO NOTHING
+                            ON CONFLICT (number) DO UPDATE
+                                SET timestamp   = EXCLUDED.timestamp,
+                                    block_hash  = EXCLUDED.block_hash,
+                                    parent_hash = EXCLUDED.parent_hash,
+                                    gas_limit   = EXCLUDED.gas_limit,
+                                    gas_used    = EXCLUDED.gas_used
+                                WHERE history_ethereumblock.gas_limit = 0
+                                   OR history_ethereumblock.timestamp > EXCLUDED.timestamp
                             "#,
                         )
                         .bind(block_num as i32)
@@ -338,8 +345,16 @@ impl ProxyFactoryIndexer {
 
             // Use real block timestamp instead of NOW() (DB-6 fix)
             let block_num = crate::provider::parse_hex_u64(&log.block_number).unwrap_or(0);
-            let created_ts = block_timestamps.get(&block_num).copied()
-                .unwrap_or_else(chrono::Utc::now);
+            let created_ts = match block_timestamps.get(&block_num).copied() {
+                Some(ts) => ts,
+                None => {
+                    tracing::warn!(
+                        block = block_num,
+                        "ProxyFactory: block timestamp missing, skipping proxy"
+                    );
+                    continue;
+                }
+            };
 
             let result = sqlx::query(
                 r#"

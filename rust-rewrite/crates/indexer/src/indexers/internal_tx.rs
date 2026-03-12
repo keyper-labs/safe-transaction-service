@@ -214,7 +214,7 @@ impl InternalTxIndexer {
             }
 
             // Get block timestamp
-            let timestamp = self.get_block_timestamp(block_number).await;
+            let timestamp = self.get_block_timestamp(block_number).await?;
 
             // Filter out errored traces (traces with error field and no result)
             // but keep them for insertion (Python stores errored traces too)
@@ -469,7 +469,14 @@ impl InternalTxIndexer {
             INSERT INTO history_ethereumblock
                 (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
             VALUES ($1, $2, $3, $4, $5, $6, false)
-            ON CONFLICT (number) DO NOTHING
+            ON CONFLICT (number) DO UPDATE
+                SET timestamp   = EXCLUDED.timestamp,
+                    block_hash  = EXCLUDED.block_hash,
+                    parent_hash = EXCLUDED.parent_hash,
+                    gas_limit   = EXCLUDED.gas_limit,
+                    gas_used    = EXCLUDED.gas_used
+                WHERE history_ethereumblock.gas_limit = 0
+                   OR history_ethereumblock.timestamp > EXCLUDED.timestamp
             "#,
         )
         .bind(block_num as i32)
@@ -554,7 +561,10 @@ impl InternalTxIndexer {
         Ok(())
     }
 
-    async fn get_block_timestamp(&self, block_num: u64) -> chrono::DateTime<chrono::Utc> {
+    async fn get_block_timestamp(
+        &self,
+        block_num: u64,
+    ) -> Result<chrono::DateTime<chrono::Utc>, crate::errors::IndexerError> {
         let ts: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
             "SELECT timestamp FROM history_ethereumblock WHERE number = $1",
         )
@@ -563,7 +573,44 @@ impl InternalTxIndexer {
         .await
         .ok()
         .flatten();
-        ts.unwrap_or_else(chrono::Utc::now)
+        if let Some(t) = ts {
+            return Ok(t);
+        }
+        // Not in DB — fetch from RPC with retries.
+        let mut last_err = String::new();
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    200 * 2u64.pow(attempt - 1),
+                ))
+                .await;
+            }
+            match self.client.get_block_by_number(block_num).await {
+                Ok(blk) => {
+                    let ts_secs = u64::from_str_radix(
+                        blk.timestamp.trim_start_matches("0x"),
+                        16,
+                    )
+                    .unwrap_or(0) as i64;
+                    return Ok(
+                        chrono::DateTime::from_timestamp(ts_secs, 0)
+                            .unwrap_or(chrono::DateTime::UNIX_EPOCH),
+                    );
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    tracing::warn!(
+                        block = block_num,
+                        attempt = attempt + 1,
+                        error = %last_err,
+                        "InternalTx: get_block_timestamp RPC failed, retrying"
+                    );
+                }
+            }
+        }
+        Err(crate::errors::IndexerError::Rpc(format!(
+            "get_block_timestamp: all 3 attempts failed for block {block_num}: {last_err}"
+        )))
     }
 }
 
