@@ -44,6 +44,7 @@ pub struct TransferResponse {
     pub token_id: Option<String>,
     pub token_address: Option<String>,
     pub transfer_id: String,
+    pub token_info: Option<TokenInfoResponse>,
 }
 
 fn transfer_id(
@@ -64,6 +65,13 @@ fn transfer_id(
 pub fn transfer_row_to_response(
     row: &common::repositories::transfer::TransferRow,
 ) -> TransferResponse {
+    transfer_row_to_response_with_token(row, None)
+}
+
+pub fn transfer_row_to_response_with_token(
+    row: &common::repositories::transfer::TransferRow,
+    token_info: Option<TokenInfoResponse>,
+) -> TransferResponse {
     let tx_hash_hex: String = row.ethereum_tx_id.iter().map(|b| format!("{b:02x}")).collect();
     let tid = transfer_id(
         &row.transfer_type,
@@ -82,7 +90,50 @@ pub fn transfer_row_to_response(
         token_id: row.token_id.as_ref().map(|v| v.to_plain_string()),
         token_address: row.token_address.as_ref().map(|b| to_checksum_hex(b)),
         transfer_id: tid,
+        token_info,
     }
+}
+
+/// Batch-load token info for a set of transfer rows.
+/// Returns a map from token address bytes to TokenInfoResponse.
+pub async fn batch_load_token_info(
+    pool: &sqlx::PgPool,
+    rows: &[common::repositories::transfer::TransferRow],
+    logo_base_uri: Option<&str>,
+) -> std::collections::HashMap<Vec<u8>, TokenInfoResponse> {
+    use std::collections::{HashMap, HashSet};
+    let token_repo = common::repositories::token::TokenRepo { pool };
+
+    // Collect unique token addresses
+    let addrs: HashSet<&Vec<u8>> = rows
+        .iter()
+        .filter_map(|r| r.token_address.as_ref())
+        .collect();
+
+    let mut map = HashMap::new();
+    for addr in addrs {
+        if let Ok(Some(token)) = token_repo.find_by_address(addr).await {
+            let logo_uri = token.get_full_logo_uri(logo_base_uri);
+            let token_type = if token.decimals.is_some() {
+                "ERC20".to_string()
+            } else {
+                "ERC721".to_string()
+            };
+            map.insert(
+                addr.clone(),
+                TokenInfoResponse {
+                    token_type,
+                    address: to_checksum_hex(addr),
+                    name: token.name,
+                    symbol: token.symbol,
+                    decimals: token.decimals,
+                    logo_uri,
+                    trusted: token.trusted,
+                },
+            );
+        }
+    }
+    map
 }
 
 // ── Transfer query filters ───────────────────────────────────────────────────
@@ -313,20 +364,29 @@ pub async fn list_transfers(
 
     let repo = TransferRepo { pool: &state.db };
 
+    let per_type_limit = state.config.tx_service_all_txs_endpoint_limit_transfers;
     let (count, rows) = if filters.has_filters() {
         let query_filter = filters.to_query_filter();
-        match repo.list_for_safe_filtered(&addr_bytes, &query_filter, limit, offset).await {
+        match repo.list_for_safe_filtered(&addr_bytes, &query_filter, limit, offset, per_type_limit).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
     } else {
-        match repo.list_for_safe(&addr_bytes, limit, offset).await {
+        match repo.list_for_safe(&addr_bytes, limit, offset, per_type_limit).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
     };
 
-    let results: Vec<TransferResponse> = rows.iter().map(transfer_row_to_response).collect();
+    let logo_base_uri = Some(state.config.tokens_logo_base_uri.as_str());
+    let token_map = batch_load_token_info(&state.db, &rows, logo_base_uri).await;
+    let results: Vec<TransferResponse> = rows
+        .iter()
+        .map(|row| {
+            let ti = row.token_address.as_ref().and_then(|a| token_map.get(a).cloned());
+            transfer_row_to_response_with_token(row, ti)
+        })
+        .collect();
     let base_url = format!("/api/v1/safes/{address}/transfers/");
     let page = Page::new(count, results, limit, offset, &base_url);
 
@@ -394,21 +454,30 @@ pub async fn list_incoming_transfers(
     let offset = filters.offset.unwrap_or(0).max(0);
 
     let repo = TransferRepo { pool: &state.db };
+    let per_type_limit = state.config.tx_service_all_txs_endpoint_limit_transfers;
 
     let (count, rows) = if filters.has_filters() {
         let query_filter = filters.to_query_filter();
-        match repo.incoming_for_safe_filtered(&addr_bytes, &query_filter, limit, offset).await {
+        match repo.incoming_for_safe_filtered(&addr_bytes, &query_filter, limit, offset, per_type_limit).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
     } else {
-        match repo.incoming_for_safe(&addr_bytes, limit, offset).await {
+        match repo.incoming_for_safe(&addr_bytes, limit, offset, per_type_limit).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
     };
 
-    let results: Vec<TransferResponse> = rows.iter().map(transfer_row_to_response).collect();
+    let logo_base_uri = Some(state.config.tokens_logo_base_uri.as_str());
+    let token_map = batch_load_token_info(&state.db, &rows, logo_base_uri).await;
+    let results: Vec<TransferResponse> = rows
+        .iter()
+        .map(|row| {
+            let ti = row.token_address.as_ref().and_then(|a| token_map.get(a).cloned());
+            transfer_row_to_response_with_token(row, ti)
+        })
+        .collect();
     let base_url = format!("/api/v1/safes/{address}/incoming-transfers/");
     let page = Page::new(count, results, limit, offset, &base_url);
     (StatusCode::OK, Json(page)).into_response()
@@ -754,14 +823,19 @@ pub async fn all_transactions(
         .await
         .unwrap_or_default();
 
+    // Batch-load token info for all transfers
+    let logo_base_uri = Some(state.config.tokens_logo_base_uri.as_str());
+    let token_map = batch_load_token_info(&state.db, &all_transfers, logo_base_uri).await;
+
     // Group transfers by ethereum_tx_id
     let mut transfers_by_tx: std::collections::HashMap<Vec<u8>, Vec<TransferResponse>> =
         std::collections::HashMap::new();
     for row in &all_transfers {
+        let ti = row.token_address.as_ref().and_then(|a| token_map.get(a).cloned());
         transfers_by_tx
             .entry(row.ethereum_tx_id.clone())
             .or_default()
-            .push(transfer_row_to_response(row));
+            .push(transfer_row_to_response_with_token(row, ti));
     }
 
     // Batch-load confirmations for all multisig txs on this page
@@ -857,15 +931,19 @@ pub async fn all_transactions(
 
 // ── Single transfer by ID ────────────────────────────────────────────────────
 
-/// Token info embedded in a single-transfer response.
+/// Token info embedded in transfer responses.
 #[derive(Serialize, Clone, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenInfoResponse {
+    #[serde(rename = "type")]
+    #[schema(rename = "type")]
+    pub token_type: String,
     pub address: String,
     pub name: String,
     pub symbol: String,
     pub decimals: Option<i32>,
     pub logo_uri: Option<String>,
+    pub trusted: bool,
 }
 
 /// Response for a single transfer lookup, enriched with optional tokenInfo.
@@ -1087,12 +1165,19 @@ async fn load_token_info(
     match token_repo.find_by_address(token_address).await {
         Ok(Some(token)) => {
             let logo_uri = token.get_full_logo_uri(logo_base_uri);
+            let token_type = if token.decimals.is_some() {
+                "ERC20".to_string()
+            } else {
+                "ERC721".to_string()
+            };
             Some(TokenInfoResponse {
+                token_type,
                 address: to_checksum_hex(token_address),
                 name: token.name,
                 symbol: token.symbol,
                 decimals: token.decimals,
                 logo_uri,
+                trusted: token.trusted,
             })
         }
         _ => None,
@@ -1213,6 +1298,7 @@ mod tests {
             token_id: None,
             token_address: None,
             transfer_id: "iabc123".to_string(),
+            token_info: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"executionDate\""));

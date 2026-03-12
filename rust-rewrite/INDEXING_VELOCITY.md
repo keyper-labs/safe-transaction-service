@@ -534,3 +534,199 @@ Proposed: get_logs_chunked(from=0, to=50000, addresses=5000)
 **Files to modify**:
 - `crates/indexer/src/provider.rs` — `get_logs_chunked()`: add inner loop splitting `from..to` into 10k sub-ranges
 - `crates/common/src/config.rs` — add `ETH_LOGS_MAX_BLOCK_RANGE` env var (default 10000) for the sub-chunk size
+
+### Robust Shard Topology Management (Scaling Workers Up/Down)
+
+Scaling workers requires manual DB/Redis surgery today. There are **four interrelated bugs** that must be fixed together to make `TOTAL_SHARDS` changes a simple env update + rolling restart.
+
+---
+
+#### BUG-S1: Manual Cursor Migration Required on Topology Change
+
+**Problem**: When changing `TOTAL_SHARDS` (e.g., 2 → 4), the `history_indexingstatus` DB cursors must be manually migrated via SQL. Each shard's cursor represents how far it scanned within its *old* block range. After repartitioning, the new shard boundaries don't match the old ones:
+
+- **Skipped blocks**: New shard 1 inherits old shard 1's cursor (e.g., 41M) which is past its new range end (~32.5M), so it thinks blocks 16M-32.5M are done when they were never scanned.
+- **Orphaned cursors**: Old shard rows (e.g., shard_id=0 with cursor 21.7M from a 2-shard setup) persist and confuse `find_most_behind_shard` (see BUG-S3).
+
+**Current workaround**: Stop all workers → manually compute migration SQL (requires understanding shard boundary math: `shard_size = chain_head / total_shards`, what old shards covered what new ranges) → apply SQL → update HPA → restart. Error-prone and time-consuming.
+
+**Root cause**: The system stores raw `block_number` cursors without recording which topology produced them. When `TOTAL_SHARDS` changes, the cursors become meaningless without context.
+
+---
+
+#### BUG-S2: Stale Work-Stealing Helper Cursors Across Target Changes
+
+**Problem**: Helper cursors in Redis are stored per-worker (`indexer:helper:safe_events:shard_0`), not per (worker, target) pair. When a worker finishes helping shard 3 (cursor ~32.5M) and switches to help shard 1 (boundary ~32.5M), the stale cursor exceeds shard 1's boundary → `work_stealing_range` returns None → worker sits idle.
+
+**Production impact**: Worker-0 did ONE work-stealing scan then stopped helping SafeEvents for 30+ minutes.
+
+**Partial fix applied (v0.3.1)**: Added bounds check in `work_stealing_range()` — if `helper_cursor > behind_shard_end`, reset to 0. This handles the case where the target shard changes.
+
+**Proper fix**: Store helper cursors per (helper_shard, target_shard):
+```
+indexer:helper:safe_events:shard_0:target_1
+indexer:helper:safe_events:shard_0:target_3
+```
+
+---
+
+#### BUG-S3: `find_most_behind_shard` Ignores Shard Boundaries
+
+**Problem**: The query `SELECT shard_id, block_number ORDER BY block_number ASC LIMIT 1` picks the shard with the lowest raw cursor. After a topology change, a "done" shard (cursor past its boundary) can have a lower cursor than a truly behind shard:
+
+```
+Shard 0: cursor=21.7M, boundary=16.26M → DONE (21.7M > 16.26M)
+Shard 1: cursor=26.2M, boundary=32.5M  → 6.3M BEHIND
+```
+
+`find_most_behind_shard` returns shard 0 (21.7M < 26.2M). Worker tries to help shard 0, `work_stealing_range` returns None (shard 0 is done), falls through to normal mode. Shard 1 gets no help.
+
+**Production impact**: Worker-2 and worker-3 failed to help the SafeEvents bottleneck (shard 1) for an extended period. Required manual DB update to cap shard 0's cursor to 65M.
+
+**Root cause**: `find_most_behind_shard` is purely cursor-based with no awareness of shard boundaries. A shard that has scanned past its boundary (from a previous wider topology) looks "behind" when it's actually done.
+
+**Fix — two options** (implement both for defense in depth):
+
+**(A) Boundary-aware query**: Pass `total_shards` and `chain_head` to compute boundaries in the query:
+```sql
+-- Find the shard with the most remaining work, not the lowest cursor
+SELECT shard_id, block_number
+FROM history_indexingstatus
+WHERE indexing_type = $1 AND shard_id != $2
+  AND block_number < (($3 / $4) * (shard_id + 1))  -- cursor < shard_end
+ORDER BY (($3 / $4) * (shard_id + 1)) - block_number DESC  -- most remaining blocks first
+LIMIT 1
+```
+
+**(B) Retry loop in work-stealing**: When `work_stealing_range` returns None, try the next most-behind shard instead of falling through to normal mode:
+```rust
+// In the work-stealing block (indexing.rs:175-197):
+let behind_shards = repo.find_behind_shards_ordered(1, shard_id).await?;
+for (behind_shard_id, behind_block) in behind_shards {
+    if let Some((sf, st)) = config.work_stealing_range(...) {
+        break 'range (sf, st, true);
+    }
+    // This shard is actually done, try next
+}
+```
+
+---
+
+#### BUG-S4: Dynamic Shard Boundaries Cause Boundary-Chasing
+
+**Problem**: Shard boundaries are computed at runtime from `chain_head / total_shards`. As the chain grows, boundaries shift forward. A worker near its shard boundary perpetually chases a moving target — scanning 1-5 blocks per cycle in "normal" mode instead of flipping to work-stealing.
+
+```
+Chain head: 65,049,100 → shard 2 end = 48,786,674
+Worker-2 cursor: 48,786,827 → past boundary → should be done!
+
+Chain head: 65,049,200 → shard 2 end = 48,786,699 (grew by 25)
+Worker-2 cursor: 48,786,828 → almost past... boundary moved forward
+
+Chain head: 65,049,300 → shard 2 end = 48,786,724 (grew again)
+Worker-2: still chasing...
+```
+
+The shard boundary grows at `(total_shards - 1) / total_shards` blocks per chain block (0.75 for 4 shards). So the boundary moves almost as fast as the worker scans, keeping it perpetually "almost done" but never triggering work-stealing.
+
+**Fix**: Use **fixed shard boundaries** computed once at startup (or on topology change), stored alongside the cursor:
+```sql
+ALTER TABLE history_indexingstatus ADD COLUMN shard_start BIGINT, ADD COLUMN shard_end BIGINT;
+```
+
+Workers compute boundaries on startup, persist them, and use the stored values for all subsequent range calculations. Boundaries only change on topology change, not on every cycle.
+
+---
+
+#### Unified Fix: Proposed Architecture
+
+**1. Add topology metadata to `history_indexingstatus`**:
+```sql
+ALTER TABLE history_indexingstatus
+  ADD COLUMN total_shards INTEGER NOT NULL DEFAULT 1,
+  ADD COLUMN shard_start BIGINT NOT NULL DEFAULT 0,
+  ADD COLUMN shard_end BIGINT NOT NULL DEFAULT 0;
+```
+
+**2. Worker startup auto-migration**:
+```
+On startup:
+  1. Read TOTAL_SHARDS from env, compute own shard range
+  2. Read existing row for own shard_id
+  3. If row.total_shards != TOTAL_SHARDS → topology changed:
+     a. Read ALL shard rows to understand what was scanned
+     b. Compute correct cursor for new range (max cursor from old shards that covers this range)
+     c. Upsert row with new total_shards, shard_start, shard_end, block_number
+     d. Clean up Redis: delete helper cursors and adaptive limits for stale shard keys
+     e. Delete orphaned shard rows (shard_id >= new TOTAL_SHARDS)
+     f. Log: "topology changed 2→4, shard 1 cursor migrated: 41200000 → 21752860"
+  4. If row doesn't exist → new shard: same as 3b-3c
+  5. Proceed with indexing using fixed shard_start/shard_end
+```
+
+**3. Fixed boundaries in `next_range_sharded`**: Use stored `shard_end` instead of computing from chain_head. Only the last shard tracks chain head growth.
+
+**4. Boundary-aware `find_most_behind_shard`**: Use stored `shard_end - block_number` to find the shard with the most remaining work.
+
+**5. Per-target helper cursors**: Key format `indexer:helper:{indexer}:shard_{helper}:target_{target}`.
+
+**6. Single-shard mode via ConfigMap** (`TOTAL_SHARDS=1`, replicas=1):
+
+Operators must be able to scale down to 1 shard by changing only ConfigMap/env values — no manual SQL, no code deploy. This is important for:
+- Cost reduction during low-traffic periods
+- Debugging (single-worker simplifies log analysis)
+- Disaster recovery (fall back to simplest config)
+- Initial deployment before scaling out
+
+**Scale-down challenges** (4 shards → 1 shard):
+```
+Before (4 shards):
+  Shard 0: cursor=16.2M (range [0, 16.25M] — done)
+  Shard 1: cursor=32.5M (range [16.25M, 32.5M] — done)
+  Shard 2: cursor=48.7M (range [32.5M, 48.75M] — done)
+  Shard 3: cursor=65.0M (range [48.75M, 65M] — done)
+
+After (1 shard):
+  Shard 0: cursor=? (range [0, 65M])
+  → Must be MIN of all old shard cursors that were NOT past their boundary
+  → If all were done: cursor = MAX of all old cursors (= chain head)
+  → If any gap exists: cursor = start of the gap (rescan needed)
+```
+
+The auto-migration logic (step 2 above) handles this: on startup, single worker reads all 4 old shard rows, determines the lowest unscanned block across the full chain, sets that as cursor, and deletes orphaned shard rows (1, 2, 3). Work-stealing and helper cursors are irrelevant with 1 shard.
+
+**Scale-up challenges** (1 shard → 4 shards):
+```
+Before (1 shard):
+  Shard 0: cursor=45M (range [0, 65M] — partially done)
+
+After (4 shards):
+  Shard 0: cursor=16.25M (range [0, 16.25M] — done, cursor was past this)
+  Shard 1: cursor=32.5M  (range [16.25M, 32.5M] — done, cursor was past this)
+  Shard 2: cursor=45M    (range [32.5M, 48.75M] — resume from here)
+  Shard 3: cursor=0      (range [48.75M, 65M] — start fresh)
+```
+
+Each new worker computes which portion of the old single-shard cursor covers its range and sets its cursor accordingly.
+
+**ConfigMap-only workflow** (target UX):
+```bash
+# Scale down: edit ConfigMap + scale StatefulSet
+kubectl edit configmap rust-tx-api-config -n sonic-rust  # TOTAL_SHARDS=1
+kubectl scale statefulset worker -n sonic-rust --replicas=1
+kubectl patch hpa hpa-worker -n sonic-rust -p '{"spec":{"minReplicas":1,"maxReplicas":1}}'
+# Worker-0 starts, detects topology change, auto-migrates cursors, logs migration
+
+# Scale up: edit ConfigMap + scale StatefulSet
+kubectl edit configmap rust-tx-api-config -n sonic-rust  # TOTAL_SHARDS=4
+kubectl scale statefulset worker -n sonic-rust --replicas=4
+kubectl patch hpa hpa-worker -n sonic-rust -p '{"spec":{"minReplicas":4,"maxReplicas":4}}'
+# Each worker starts, detects topology change, auto-migrates its own cursor
+```
+
+**Files to modify**:
+- Migration SQL — add columns to `history_indexingstatus`
+- `crates/worker/src/worker.rs` — startup auto-migration logic (handles both scale-up and scale-down)
+- `crates/common/src/repositories/indexing_status.rs` — `migrate_shard_cursors()`, updated `find_most_behind_shard()`
+- `crates/indexer/src/block_range.rs` — use fixed boundaries, per-target helper cursors
+- `crates/worker/src/jobs/indexing.rs` — pass boundaries from stored values, retry loop for work-stealing

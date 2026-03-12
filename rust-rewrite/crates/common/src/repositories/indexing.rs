@@ -49,6 +49,8 @@ impl<'a> IndexingRepo<'a> {
 
         // ERC20/721 indexing progress: MIN across all shards (furthest-behind shard).
         // indexing_type 0 = ERC20/721 transfer events.
+        // NOTE: when changing shard topology (e.g. 4→1), stale shard rows must
+        // be deleted from history_indexingstatus to avoid MIN picking up old cursors.
         let (erc20_block,): (Option<i64>,) = sqlx::query_as(
             "SELECT MIN(block_number::bigint) FROM history_indexingstatus \
              WHERE indexing_type = 0",

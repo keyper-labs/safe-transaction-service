@@ -759,13 +759,16 @@ pub async fn all_transactions_v2(
         .await
         .unwrap_or_default();
 
+    let logo_base_uri = Some(state.config.tokens_logo_base_uri.as_str());
+    let token_map = crate::routes::transactions::batch_load_token_info(&state.db, &all_transfers, logo_base_uri).await;
     let mut transfers_by_tx: std::collections::HashMap<Vec<u8>, Vec<TransferResponse>> =
         std::collections::HashMap::new();
     for row in &all_transfers {
+        let ti = row.token_address.as_ref().and_then(|a| token_map.get(a).cloned());
         transfers_by_tx
             .entry(row.ethereum_tx_id.clone())
             .or_default()
-            .push(crate::routes::transactions::transfer_row_to_response(row));
+            .push(crate::routes::transactions::transfer_row_to_response_with_token(row, ti));
     }
 
     let conf_repo = MultisigConfirmationRepo { pool: &state.db };

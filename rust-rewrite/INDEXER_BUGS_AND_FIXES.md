@@ -723,5 +723,612 @@ Also added graceful handling for entirely-rate-limited sub-batches (when the res
 | 16 | approve() ABI collision | Medium | ERC721 overwriting ERC20 in selector HashMap | `tx_decoder.rs` |
 | 17 | ModuleTransaction not created | High | execTransactionFromModule treated as no-op | `safe_events.rs`, `tx_processor.rs` |
 | — | Stale local workers | Critical | Host processes competing with Docker | Operational (not a code fix) |
+| 18 | Module tx value overflow | Critical | `serde_json::json!()` panics on u128 > u64::MAX | `safe_events.rs` |
+| 19 | Transfer count inflated | Medium | No per-type LIMIT in UNION ALL (Django caps each to 1000) | `transfer.rs`, `transactions.rs`, `config.rs` |
+| 20 | SafeContract SELECT * mismatch | Critical | `SELECT *` returns more columns than model struct | `safe_contract.rs` |
+| 21 | SafeStatus duplication (module tx) | High | `execTransactionFromModule` returns fake ApproveHash instead of None | `tx_processor.rs` |
+| 22 | Missing `module_guard` column | Medium | Column not in Rust migration | `migrations/*.sql`, model structs |
+| 23 | EthereumTx missing receipt fields | Medium | Never calls `eth_getTransactionReceipt` | `safe_events.rs`, `erc20.rs` |
+| 24 | SafeLastStatus master_copy divergence | Medium | Processing order / version detection | `tx_processor.rs` |
+| 25 | SafeLastStatus enabled_modules divergence | Low | Processing order, likely caused by Bug 21 | `tx_processor.rs` |
 | — | Slow proxy sync | Low | Small batch + long interval | `worker.rs`, `indexing.rs` |
 | — | ERC20 batch too large | High | Uniform 50k batch; 111k logs/batch on Sonic | `indexing.rs` |
+
+---
+
+## Bug 18: Module Transaction Value Overflow Panic
+
+**Severity:** Critical
+**Affected file:** `crates/indexer/src/indexers/safe_events.rs`
+**Fixed in:** commit `54c90769`
+
+### Symptom
+
+Worker-1 panic at `safe_events.rs:742:10` with `"number out of range"` during re-indexing near block 33.4M on Sonic Mainnet. The entire safe_events indexer for shard 1 stopped.
+
+### Root Cause
+
+`decode_safe_module_tx_args()` serialized the `value` field (a `u128`) directly into `serde_json::json!()`:
+
+```rust
+serde_json::json!({
+    "module": module,
+    "to": to,
+    "value": value,     // ← panics if value > u64::MAX
+    "data": tx_data,
+    "operation": operation,
+})
+```
+
+`serde_json::json!()` converts numeric literals via `serde_json::Number`, which only supports values up to `u64::MAX`. A SafeModuleTransaction with `value > u64::MAX` (~18.4 × 10¹⁸) caused the panic.
+
+The multisig tx decoder already had a safe `u256_to_json()` helper that falls back to string representation for values > u64, but the module tx decoder didn't use it.
+
+### Fix
+
+Serialize value as a string:
+
+```rust
+serde_json::json!({
+    "module": module,
+    "to": to,
+    "value": value.to_string(),    // ← safe for any u128
+    "data": tx_data,
+    "operation": operation,
+})
+```
+
+Downstream `json_to_u256()` in `tx_processor.rs` already handles both Number and String JSON values, so this is a backwards-compatible fix.
+
+---
+
+## Bug 19: Transfer Count Mismatch — Missing Per-Type LIMIT
+
+**Severity:** Medium (data correctness, not data loss)
+**Affected files:** `crates/common/src/repositories/transfer.rs`, `crates/api/src/routes/transactions.rs`, `crates/common/src/config.rs`
+
+### Symptom
+
+Parity checks showed Rust returning 5,270 transfers vs Django's 1,118 for the same Safe address. For Safes with many ERC20 transfers (e.g., 429K), Rust returned all of them while Django returned at most 2,000.
+
+### Root Cause
+
+Django applies `[:TX_SERVICE_ALL_TXS_ENDPOINT_LIMIT_TRANSFERS]` (default 1,000) **inside each UNION ALL member** before combining:
+
+```python
+erc20_queryset = ERC20Transfer.objects.to_or_from(address)[:1000]
+erc721_queryset = ERC721Transfer.objects.to_or_from(address)[:1000]
+ether_queryset = InternalTx.objects.ether_txs_for_address(address)[:1000]
+return InternalTx.objects.union_ether_and_token_txs(erc20, erc721, ether)
+```
+
+This caps the total transfer count to `3 × limit` (3,000 by default). The Rust UNION ALL had no such cap, returning all rows.
+
+### Fix
+
+Added `ORDER BY timestamp DESC LIMIT {per_type_limit}` inside each UNION ALL member (both base and filtered queries). New config var `TX_SERVICE_ALL_TXS_ENDPOINT_LIMIT_TRANSFERS` (default 1,000) controls the cap.
+
+```sql
+-- Each UNION member now has an inner limit:
+(SELECT ... FROM history_erc20transfer WHERE ... ORDER BY timestamp DESC LIMIT 1000)
+UNION ALL
+(SELECT ... FROM history_erc721transfer WHERE ... ORDER BY timestamp DESC LIMIT 1000)
+UNION ALL
+(SELECT ... FROM history_internaltx WHERE ... ORDER BY timestamp DESC LIMIT 1000)
+```
+
+---
+
+## Bug 20: SafeContract SELECT * Column Mismatch — 404 on safe_info and balances
+
+**Severity:** Critical
+**Affected file:** `crates/common/src/repositories/safe_contract.rs`
+
+### Symptom
+
+`/api/v1/safes/{addr}/` and `/api/v1/safes/{addr}/balances/` returned 404 for every Safe, even though the Safe existed in `history_safecontract`. Other endpoints like `/multisig-transactions/` worked fine.
+
+### Root Cause
+
+`SafeContractRepo::find_by_address()` used `SELECT * FROM history_safecontract`, but the `SafeContract` model struct only had 5 fields (`address`, `ethereum_tx_id`, `created`, `modified`, `banned`). The actual table has 9 columns — it also has `master_copy`, `factory_address`, `setup_data`, `salt_nonce` (added when SafeContract was extended to store deployment metadata).
+
+sqlx's `FromRow` derive fails when `SELECT *` returns more columns than the struct has fields, causing the query to error. The route handler mapped the error to 404.
+
+### Fix
+
+Changed `SELECT *` to explicitly select only the 5 columns the model needs:
+
+```sql
+-- Before:
+SELECT * FROM history_safecontract WHERE address = $1
+
+-- After:
+SELECT address, ethereum_tx_id, created, modified, banned
+FROM history_safecontract WHERE address = $1
+```
+
+---
+
+## DB Parity Check — Sonic Mainnet (2026-03-12)
+
+Direct PostgreSQL comparison of the Django production DB (`postgres_sonic_migration` on 104.199.5.23) vs the Rust DB (`sonic_rust` on 34.38.61.238). All 21 tables checked. On-chain RPC verification performed for disputed rows.
+
+### Indexing Status at Time of Check
+
+| Indexer | Django Block | Rust Block | Gap |
+|---------|-------------|-----------|-----|
+| safe_events (type 0) | 65,130,183 | 65,129,987 | -196 |
+| erc20 (type 1) | N/A (single status) | 65,093,005 | ~37K behind |
+
+---
+
+### Bug 21: SafeStatus Duplication + SafeLastStatus Corruption from Module Txs (**FIXED**)
+
+**Severity:** Critical (was actively producing ~11,500 spurious rows/hour)
+**Affected file:** `crates/indexer/src/tx_processor.rs` (two locations)
+**Date fixed:** 2026-03-12
+**Image SHA:** `sha256:68863324d150ce7054b34107fe63353a07810125140f3fa74da4b74c6316f94a`
+
+#### Symptom
+
+Two related data corruption issues discovered via DB parity check and confirmed with on-chain RPC and Loki cluster logs:
+
+**A. Spurious SafeStatus rows (24,575 excess rows):**
+
+`history_safestatus` has 78,449 rows in Rust vs 69,278 in Django. Breakdown by function:
+
+| function_name | Rust SafeStatus rows | Django SafeStatus rows | Verdict |
+|---------------|---------------------|----------------------|---------|
+| `execTransaction` | 39,506 | ✓ (normal) | OK |
+| `execTransactionFromModule` | **24,006** | **0** | BUG |
+| `approveHash` | **569** | **0** | BUG |
+| `setup` | 6,478 | ✓ | OK |
+| `enableModule` | 4,896 | ✓ | OK |
+| Other state changes | 2,994 | ✓ | OK |
+
+136 Safes affected. Worst offender: Safe `0x0b2a31d95b1a4c8b1e772599ffcb8875fb4e2d33` has **19,657 rows** but only **412 distinct nonces** (19,245 excess from `execTransactionFromModule`). Django has 1,084 rows (806 distinct nonces). On-chain nonce is 805.
+
+**B. SafeLastStatus.internal_tx_id corruption (85 Safes):**
+
+85 out of 6,477 SafeLastStatus rows have `internal_tx_id` pointing to a module tx or approveHash instead of the actual last state-changing transaction. The state values (nonce, threshold, owners) are correct, but the `internal_tx_id` reference is wrong.
+
+#### On-Chain Verification
+
+TX `0x8636a0d99a5b460013d00a21447a9c99e100109dc4958a8f738a2f48c1b56de7` (block 1,976,178):
+- Contains `SafeModuleTransaction` events for Safe `0x0b2a31...`
+- Safe nonce at block 1,976,178: **37**
+- Safe nonce at block 1,976,177: **37**
+- **Nonce unchanged** — confirming module txs do not modify Safe state
+
+Safe `0x023c5829e59525a4744ab55f975cfc2747c8106f` timeline in Rust DB:
+```
+setup                      → itx_id=62216, nonce=0  ← state change
+execTransaction x10        → itx_id=62217-62227     ← state change
+removeOwner                → itx_id=62228, nonce=10 ← state change
+addOwnerWithThreshold      → itx_id=62229, nonce=10 ← LAST real state change
+execTransactionFromModule  → itx_id=606995, nonce=10 ← NO state change (spurious)
+execTransactionFromModule  → itx_id=607001, nonce=10 ← NO state change (spurious)
+execTransactionFromModule  → itx_id=607003, nonce=10 ← NO state change (spurious)
+```
+SafeLastStatus.internal_tx_id = 607003 (WRONG — should be 62229)
+
+#### Loki Log Evidence
+
+Worker pod `worker-2` on 2026-03-12T13:27:29Z, 10 consecutive entries:
+```
+state transition OK safe=0x0b2a31d9... function=execTransactionFromModule itx_id=716491 nonce=411
+state transition OK safe=0x0b2a31d9... function=execTransactionFromModule itx_id=716492 nonce=411
+state transition OK safe=0x0b2a31d9... function=execTransactionFromModule itx_id=716493 nonce=411
+...  (10 entries, all nonce=411, all creating a SafeStatus row)
+```
+
+Rate: **~11,500 spurious SafeStatus rows per hour** (Loki `count_over_time` over rolling 1h windows).
+
+SafeLastStatus corruption confirmed:
+```
+2026-03-09 22:28:20 UPSERTING SafeLastStatus safe=0x023c5829... last_itx_id=62233  ← correct
+2026-03-12 13:09:11 UPSERTING SafeLastStatus safe=0x023c5829... last_itx_id=607003 ← WRONG (module tx)
+```
+
+#### Root Cause (Two Bugs)
+
+**Bug A — Decoder returns fake state change (line 1103):**
+
+`decode_to_safe_function()` maps module txs to `SafeFunction::ApproveHash { ZERO, ZERO }`. The `SafeProcessor::apply()` state machine explicitly handles ApproveHash as a no-op (line 165: `SafeFunction::ApproveHash { .. } => { // No state change }`), so `apply()` returns `Ok(new_state)` with identical state. But the caller at line 222 unconditionally calls `insert_safe_status()` after any successful `apply()`.
+
+Django's `__process_decoded_transaction()` (lines 602-672 of `tx_processor.py`) handles `execTransactionFromModule` in a completely separate code path that creates ModuleTransaction + SafeRelevantTransaction but **never calls `store_new_safe_status()`**.
+
+**Bug B — SafeLastStatus uses `pending.last()` (line 323-325):**
+
+```rust
+let last_itx_id = pending
+    .last()
+    .map(|d| d.internal_tx_id)
+    .unwrap_or_default();
+```
+
+This sets `SafeLastStatus.internal_tx_id` to the last item in the `pending` batch, regardless of whether it was a state-changing function. When module txs follow real state changes in the same batch, the SafeLastStatus.internal_tx_id gets overwritten with the module tx's ID.
+
+#### Fix
+
+**Part 1 — Skip SafeStatus for non-state-changing functions (line 1103 + line 205-235):**
+
+Option A (cleanest): Return `None` from decoder, handle module tx + approveHash before the `match SafeProcessor::apply()` block:
+
+```rust
+// In decode_to_safe_function():
+"execTransactionFromModule" | "execTransactionFromModuleReturnData" => None,
+"approveHash" => None,  // Move approveHash handling to the MultisigConfirmation path
+```
+
+Then before the `match SafeProcessor::apply()` block:
+```rust
+// Handle module txs without state change
+if is_module_tx {
+    insert_module_tx(&self.pool, decoded, safe_address).await.ok();
+    insert_relevant_tx(&self.pool, decoded.internal_tx_id, safe_address).await.ok();
+    itd_repo.mark_processed(decoded.internal_tx_id).await?;
+    processed += 1;
+    continue;
+}
+```
+
+Option B (minimal change): Keep decoder as-is, add a guard before `insert_safe_status()`:
+
+```rust
+// After SafeProcessor::apply() Ok branch, line 221:
+if !is_module_tx && decoded.function_name != "approveHash" {
+    insert_safe_status(&self.pool, decoded.internal_tx_id, &state).await.ok();
+}
+```
+
+**Part 2 — Fix SafeLastStatus internal_tx_id (line 323-325):**
+
+Track the last state-changing `internal_tx_id` separately:
+
+```rust
+let mut last_state_change_itx_id = current_status.as_ref().map(|s| s.internal_tx_id).unwrap_or(0);
+
+// In the processing loop, after insert_safe_status succeeds:
+last_state_change_itx_id = decoded.internal_tx_id;
+
+// After the loop:
+if processed > 0 {
+    let new_status = safe_last_status_from_state(&state, last_state_change_itx_id);
+    status_repo.upsert(&new_status).await?;
+}
+```
+
+#### Cleanup SQL
+
+After deploying the fix, run on the production Rust DB:
+
+```sql
+-- Step 1: Delete all spurious SafeStatus rows (24,575 rows)
+DELETE FROM history_safestatus
+WHERE internal_tx_id IN (
+    SELECT ss.internal_tx_id
+    FROM history_safestatus ss
+    JOIN history_internaltxdecoded d ON d.internal_tx_id = ss.internal_tx_id
+    WHERE d.function_name IN (
+        'execTransactionFromModule',
+        'execTransactionFromModuleReturnData',
+        'approveHash'
+    )
+);
+
+-- Step 2: Fix SafeLastStatus.internal_tx_id for corrupted Safes (85 rows)
+-- Set it to the highest internal_tx_id from a REAL state-changing SafeStatus
+UPDATE history_safelaststatus sls
+SET internal_tx_id = (
+    SELECT MAX(ss.internal_tx_id)
+    FROM history_safestatus ss
+    JOIN history_internaltxdecoded d ON d.internal_tx_id = ss.internal_tx_id
+    WHERE ss.address = sls.address
+      AND d.function_name NOT IN (
+          'execTransactionFromModule',
+          'execTransactionFromModuleReturnData',
+          'approveHash'
+      )
+)
+WHERE sls.internal_tx_id IN (
+    SELECT d.internal_tx_id
+    FROM history_internaltxdecoded d
+    WHERE d.internal_tx_id = sls.internal_tx_id
+      AND d.function_name IN (
+          'execTransactionFromModule',
+          'execTransactionFromModuleReturnData',
+          'approveHash'
+      )
+);
+```
+
+#### Implemented Fix
+
+**Part 1 — Module txs handled before state machine (cleanest approach):**
+
+`decode_to_safe_function()` now returns `None` for `execTransactionFromModule`/`execTransactionFromModuleReturnData`, and the main processing loop handles module txs in a dedicated early path before `SafeProcessor::apply()`:
+
+```rust
+// Module txs handled before decode — no state change
+let is_module_tx = decoded.function_name == "execTransactionFromModule"
+    || decoded.function_name == "execTransactionFromModuleReturnData";
+if is_module_tx {
+    insert_module_tx(&self.pool, decoded, safe_address).await.ok();
+    insert_relevant_tx(&self.pool, decoded.internal_tx_id, safe_address).await.ok();
+    itd_repo.mark_processed(decoded.internal_tx_id).await?;
+    processed += 1;
+    continue;  // Skip state machine entirely
+}
+```
+
+**Part 2 — approveHash skips SafeStatus insertion:**
+
+```rust
+let is_approve_hash = decoded.function_name == "approveHash";
+if !is_approve_hash {
+    insert_safe_status(...).await;
+    last_state_change_itx_id = decoded.internal_tx_id;
+}
+```
+
+**Part 3 — SafeLastStatus tracks last state-changing internal_tx_id:**
+
+```rust
+let mut last_state_change_itx_id: i64 = current_status
+    .as_ref().map(|s| s.internal_tx_id).unwrap_or(0);
+// Only updated when insert_safe_status succeeds (not for module/approveHash)
+// Used in SafeLastStatus upsert instead of pending.last()
+```
+
+#### Data Cleanup
+
+- Deleted 24,576 spurious SafeStatus rows
+- Fixed 85 SafeLastStatus.internal_tx_id pointers
+- Rebuilt 2 SafeLastStatus rows that were lost during cleanup
+
+#### Impact Assessment
+
+| Metric | Value |
+|--------|-------|
+| Spurious SafeStatus rows | 24,575 |
+| Safes with spurious status | 136 / 6,477 (2.1%) |
+| SafeLastStatus corrupted | 85 / 6,477 (1.3%) |
+| Rate of new spurious rows | ~11,500/hour |
+| State values (nonce/threshold/owners) corrupted? | **No** — values are correct, only the internal_tx_id reference is wrong |
+| API endpoints affected | `/safes/{addr}/` shows wrong `internal_tx_id` in response; no functional impact on Safe operations |
+
+---
+
+### Bug 22: Missing `module_guard` Column in SafeStatus / SafeLastStatus
+
+**Severity:** Medium
+**Affected files:** `rust-rewrite/migrations/20240101_history_schema.sql`, model structs
+
+#### Symptom
+
+Schema check shows `SCHEMA_MISSING: history_safelaststatus.module_guard` and `SCHEMA_MISSING: history_safestatus.module_guard`. Django has this column; Rust does not.
+
+#### Fix
+
+Add `module_guard BYTEA` column to both `history_safestatus` and `history_safelaststatus` tables. Update the corresponding Rust model structs.
+
+---
+
+### Bug 23: EthereumTx Missing Receipt Fields (gas_used, status, logs)
+
+**Severity:** Medium
+**Affected file:** `crates/indexer/src/indexers/safe_events.rs`, `crates/indexer/src/indexers/erc20.rs`
+
+#### Symptom
+
+Data check shows 50/50 sampled `history_ethereumtx` rows differ on `gas_used`, `status`, and `logs`. Django populates these from `eth_getTransactionReceipt`; Rust leaves them `NULL`.
+
+#### Root Cause
+
+Rust inserts EthereumTx rows from `eth_getTransactionByHash` (or directly from event log metadata), which provides `gas`, `gasPrice`, `nonce`, etc. — but NOT `gas_used`, `status`, or `logs`, which come from the **transaction receipt**. The Rust indexer never calls `eth_getTransactionReceipt`.
+
+#### Fix
+
+After inserting EthereumTx rows, batch-fetch receipts via `eth_getTransactionReceipt` and UPDATE the `gas_used`, `status`, and `logs` columns. Alternatively, add a background job that backfills missing receipt data.
+
+---
+
+### Bug 24: SafeLastStatus master_copy Divergence
+
+**Severity:** Medium
+**Affected file:** `crates/indexer/src/tx_processor.rs`
+
+#### Symptom
+
+34/50 sampled `history_safelaststatus` rows have different `master_copy` values. Two patterns observed:
+
+1. **Django = `0x0000...0000`, Rust = actual address** (e.g., `0x29fcb43b46531bca003ddc8fcb67ffe91900c762`). On-chain `eth_getStorageAt(safe, 0x0)` confirms Rust is correct — the Safe does have a real master copy. Django stores zero because it never resolved the master copy for these Safes.
+
+2. **Django = address A, Rust = address B** (e.g., Django `0x7579011ab74c46090561ea277ba79d510c6c00ff` vs Rust `0x41675c099f32341bf84bfc5382af534df5c7461a`). Both are valid Safe master copies; the difference likely comes from processing order or version detection logic.
+
+#### Assessment
+
+Pattern 1 is **Rust being more accurate** — no fix needed. Pattern 2 needs investigation into whether the Safes were upgraded and which DB reflects the latest state.
+
+---
+
+### Bug 25: SafeLastStatus enabled_modules Divergence
+
+**Severity:** Low
+**Affected file:** `crates/indexer/src/tx_processor.rs`
+
+#### Symptom
+
+6/50 sampled `history_safelaststatus` rows differ on `enabled_modules`:
+- Django: `[]`, Rust: `[0x7579ee8307284f293b1927136486880611f20002]` (5 rows)
+- Opposite direction in SafeStatus (Django has module, Rust has `[]`)
+
+#### Assessment
+
+The module `0x7579ee83...` is the ERC-7579 adapter. Discrepancy likely caused by processing order differences — `enableModule` events processed at different points in each indexer's lifecycle. Related to Bug 21 (SafeStatus duplication may cause stale state to overwrite correct state).
+
+---
+
+### Acceptable Differences (Not Bugs)
+
+#### 1. Rust Has More ERC20/ERC721 Transfers (+499K / +1,118)
+
+| Block Range | Rust ERC20 | Django ERC20 | Delta |
+|-------------|-----------|-------------|-------|
+| 0–10M | 418,974 | 10,450 | +408,524 |
+| 10M–30M | 2,658,803 | 2,537,649 | +121,154 |
+| 30M–65M | 1,604,723 | 1,634,962 | -30,239 |
+
+On-chain verification confirms the early-block transfers are real. Example: tx `0x691a6e96...` at block 190,974 is a genuine ERC20 Transfer to Safe `0xe2a7be6b...` (verified as a Safe proxy pointing to master copy `0x3e5c6364...`). Rust scans ERC20 from the master copy's `initial_block_number` (block 93); Django starts scanning later.
+
+**210 Safes** have early-block transfers in Rust vs **44** in Django. All transfers involve known Safe addresses (0 orphaned transfers). **Rust is more thorough — not a bug.**
+
+#### 2. Rust Has More EthereumBlock/EthereumTx Rows (+257K / +269K)
+
+These are the parent block/tx rows for the extra ERC20/ERC721 transfers above. Concentrated in blocks 0–10M (Rust: 263K blocks vs Django: 60K blocks). Same root cause — Rust scans earlier.
+
+#### 3. Rust Has More Tokens (+2,591)
+
+Rust auto-discovers tokens from transfer events via `DiscoverTokensFromTransfersJob`. Django only discovers tokens through explicit API calls or configured token lists. Not a bug — Rust has better token coverage.
+
+#### 4. IndexingStatus +1
+
+Rust tracks `safe_events` (type 0) and `erc20` (type 1) separately. Django uses a single status row. Expected.
+
+#### 5. Timestamp Differences (created, modified)
+
+`created` and `modified` on `history_safecontract`, `history_multisigtransaction`, `history_multisigconfirmation`, `history_ethereumtx` differ because they reflect **indexing time**, not on-chain time. Expected to diverge between independent indexers.
+
+#### 6. Auto-increment ID Differences
+
+`id` columns on `history_erc20transfer`, `history_erc721transfer`, `history_internaltx`, `history_multisigconfirmation`, `history_saferelevanttransaction` differ because rows were inserted in different order. Not a data integrity issue.
+
+#### 7. Schema Type Variations in tokens_token
+
+Django uses `varchar` / `smallint`; Rust uses `text` / `integer`. Functionally equivalent — no behavioral difference.
+
+#### 8. history_chain Missing Row
+
+Rust has 0 rows; Django has 1. The `history_chain` table is a Django-only metadata table not populated by the Rust indexer. Harmless.
+
+---
+
+### Indexing Lag Tables (Expected — Will Catch Up)
+
+| Table | Django | Rust | Delta | Notes |
+|-------|--------|------|-------|-------|
+| `history_safecontract` | 6,582 | 6,479 | -103 | New Safes deployed in gap |
+| `history_safelaststatus` | 6,582 | 6,477 | -105 | Follows safecontract |
+| `history_multisigtransaction` | 54,004 | 39,899 | -14,105 | Depends on internaltx processing |
+| `history_multisigconfirmation` | 103,778 | 71,497 | -32,281 | Follows multisigtx |
+| `history_internaltx` | 910,113 | 563,827 | -346,286 | L1 tracing indexer coverage |
+| `history_moduletransaction` | 167,048 | 135,939 | -31,109 | Follows internaltx |
+| `history_saferelevanttransaction` | 4,716,360 | 2,749,002 | -1,967,358 | Aggregate of all tx types |
+| `history_internaltxdecoded` | 237,428 | 205,632 | -31,796 | Follows internaltx |
+
+---
+
+## Bug 26: Out-of-Order Nonce Processing — SafeLastStatus Rewind (**FIXED**)
+
+**Severity:** Critical
+**Affected files:** `crates/indexer/src/tx_processor.rs`, `crates/common/src/repositories/safe_last_status.rs`
+**Date fixed:** 2026-03-12
+**Image SHA:** `sha256:64056cddf087d8306cf6a0a9b289a0f78131a05d590771486ae4cf50c1cd198b`
+
+### Symptom
+
+153 Safes had nonce gaps in their `history_safestatus` and `history_multisigtransaction` tables. For example, Safe `0xAdB5A151...` was stuck at SafeLastStatus nonce 1461 despite having SafeStatus entries up to nonce 2051 — a gap of 590 nonces. This caused:
+- 8,955 total missing nonce entries across all affected Safes
+- MultisigTransaction rows never created for gap nonces
+- Incorrect `nonce` reported in `/safes/{addr}/` (showed old nonce)
+
+### Root Cause
+
+Sharded parallel indexing (Phase 10) can index higher block numbers before lower block numbers. When shard 0 indexed blocks 33M+ first (nonces 1461-1466), the tx_processor correctly processed them. Later, when shard 0 indexed blocks 32.7M (nonce 1460, which had a higher `internal_tx_id` due to later insertion), the processor:
+
+1. Loaded SafeLastStatus (nonce=1467 from prior processing)
+2. Processed nonce 1460's `execTransaction`: sets `new_state.nonce = 1460 + 1 = 1461`
+3. Upserted SafeLastStatus with nonce=1461, **overwriting** the correct nonce=1467
+
+The `SafeLastStatusRepo::upsert()` used `ON CONFLICT DO UPDATE` unconditionally, allowing the nonce to rewind backwards.
+
+### Fix (two parts)
+
+**1. tx_processor.rs — Out-of-order guard:**
+Before applying `SafeProcessor::apply`, check if the event's nonce is already behind the current state nonce. If so, create the MultisigTransaction and SafeStatus rows but do NOT rewind the state:
+
+```rust
+if is_exec {
+    if let Some(event_nonce) = decoded.arguments.get("nonce").and_then(|v| v.as_u64()) {
+        if event_nonce < state.nonce {
+            // Create MultisigTx + SafeStatus without rewinding state
+            insert_multisig_tx(...).await;
+            insert_safe_status(...).await;
+            itd_repo.mark_processed(decoded.internal_tx_id).await?;
+            continue;  // Skip state mutation
+        }
+    }
+}
+```
+
+**2. safe_last_status.rs — Conditional upsert:**
+Added `WHERE EXCLUDED.nonce >= history_safelaststatus.nonce` to prevent the upsert from ever rewinding the nonce:
+
+```sql
+ON CONFLICT (address) DO UPDATE SET ...
+WHERE EXCLUDED.nonce >= history_safelaststatus.nonce
+```
+
+### Data Repair
+
+SQL repair executed in production:
+- Reset `processed = false` for 9,050 decoded events in the gap ranges
+- Deleted 6,460 SafeStatus rows with wrong state from the rewind
+- Worker automatically reprocessed all 8,964 events in ~2 minutes
+- Result: 0 nonce gaps remaining across all 6,477 Safes
+
+---
+
+## Bug 27: Missing tokenInfo Enrichment on Transfer Endpoints (**FIXED**)
+
+**Severity:** Medium
+**Affected file:** `crates/api/src/routes/transactions.rs`
+**Date fixed:** 2026-03-12
+**Image SHA:** `sha256:e6c0ca4985bb0c3f73d13c4d46688af7392145a06dfb9ec27d17fe2f04accdb0`
+
+### Symptom
+
+The `/safes/{addr}/transfers/`, `/safes/{addr}/incoming-transfers/`, and `/safes/{addr}/all-transactions/` endpoints returned `tokenInfo: null` for all ERC20/ERC721 transfers, while Django enriched each transfer with token metadata (type, name, symbol, decimals, logoUri, trusted).
+
+### Root Cause
+
+`TransferResponse` struct had no `token_info` field, and `transfer_row_to_response()` did not look up token metadata from the `tokens_token` table. The single-transfer endpoint (`/transfers/{id}/`) already had token enrichment via `load_token_info()`, but the list endpoints did not.
+
+### Fix
+
+1. Added `token_info: Option<TokenInfoResponse>` to `TransferResponse`
+2. Added `type` and `trusted` fields to `TokenInfoResponse` (matching Django's response format)
+3. Created `batch_load_token_info()` — collects unique token addresses from transfer rows, batch-fetches from `tokens_token`, returns a HashMap for O(1) lookup
+4. Wired into `list_transfers`, `list_incoming_transfers`, `all_transactions`, and v2 `all_transactions`
+5. Uses `token.trusted` from DB instead of hardcoded `false`
+
+### Impact
+
+909 parity issues resolved. Remaining tokenInfo diffs are name/symbol differences between Django and Rust token databases (different token list sources).
+
+---
+
+### Summary of Action Items
+
+| Priority | Issue | Bug # | Status |
+|----------|-------|-------|--------|
+| **P0** | Out-of-order nonce rewind | 26 | **FIXED** |
+| **P0** | Missing tokenInfo enrichment | 27 | **FIXED** |
+| **P0** | SafeStatus duplication (module tx creates state rows) | 21 | **FIXED** |
+| **P1** | EthereumTx missing receipt fields | 23 | Add receipt fetch step |
+| **P1** | Missing `module_guard` column | 22 | Migration + model update |
+| **P2** | SafeLastStatus master_copy pattern 2 | 24 | Investigation |
+| **P2** | enabled_modules divergence | 25 | Likely resolves with Bug 21 fix |
+| **—** | Indexing lag | — | Will resolve as indexer catches up |
+| **—** | Extra ERC20/blocks/tokens | — | Rust is more thorough, acceptable |

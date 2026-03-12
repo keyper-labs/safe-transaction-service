@@ -7,12 +7,13 @@
 
 NAMESPACE   := sonic-rust
 IMAGE       := registry.digitalocean.com/palmera/safe-tx-service-rust
-TAG         := 0.1.3
+TAG         := latest
 
-.PHONY: help create-ns deploy-all infra app migrate status logs-api logs-worker restart-api restart-worker build push teardown
+.PHONY: help create-ns deploy-all infra app migrate status logs-api logs-worker restart-api restart-worker build push ship teardown
 
 help:
 	@echo "Usage:"
+	@echo "  make ship            — Build, push, and deploy using image SHA (the main command)"
 	@echo "  make deploy-all      — Full deploy (namespace + redis + api + worker)"
 	@echo "  make create-ns       — Create the sonic-rust namespace"
 	@echo "  make infra           — Deploy Redis"
@@ -23,17 +24,38 @@ help:
 	@echo "  make logs-worker     — Tail worker logs"
 	@echo "  make restart-api     — Rollout restart api"
 	@echo "  make restart-worker  — Rollout restart worker"
-	@echo "  make build           — Docker build"
+	@echo "  make build           — Docker build (linux/amd64)"
 	@echo "  make push            — Docker push"
 	@echo "  make teardown        — Delete the entire namespace (DESTRUCTIVE)"
 
 # ── Build ────────────────────────────────────────────────────────────────────
 
 build:
-	cd .. && docker build -t $(IMAGE):$(TAG) -f Dockerfile .
+	cd .. && docker build --platform linux/amd64 -t $(IMAGE):$(TAG) -f Dockerfile .
 
 push:
 	docker push $(IMAGE):$(TAG)
+
+# ── Ship (build + push + deploy by SHA) ──────────────────────────────────────
+# Builds the image, pushes it, extracts the registry SHA256 digest, and
+# updates the k8s workloads to that exact digest.  No version tags needed.
+#
+#   make ship              # build :latest, push, deploy by sha
+#   make ship TAG=v0.4.0   # build :v0.4.0, push, deploy by sha
+#
+ship: build push
+	$(eval DIGEST := $(shell docker inspect --format='{{index .RepoDigests 0}}' $(IMAGE):$(TAG) 2>/dev/null || docker image inspect $(IMAGE):$(TAG) --format='{{index .RepoDigests 0}}'))
+	@if [ -z "$(DIGEST)" ]; then \
+		echo "ERROR: Could not resolve digest. Trying push inspect..."; \
+		$(eval DIGEST := $(shell docker push $(IMAGE):$(TAG) 2>/dev/null | grep -oP 'digest: \Ksha256:[a-f0-9]+' | head -1)); \
+	fi
+	@echo "Deploying image: $(DIGEST)"
+	kubectl set image statefulset/worker worker=$(DIGEST) -n $(NAMESPACE)
+	kubectl set image deployment/api api=$(DIGEST) -n $(NAMESPACE)
+	@echo "Waiting for rollout..."
+	kubectl rollout status deployment/api -n $(NAMESPACE) --timeout=180s
+	kubectl rollout status statefulset/worker -n $(NAMESPACE) --timeout=300s
+	@echo "Ship complete: $(DIGEST)"
 
 # ── Namespace ────────────────────────────────────────────────────────────────
 

@@ -28,7 +28,7 @@ impl<'a> SafeContractRepo<'a> {
     ) -> Result<Option<SafeContract>, AppError> {
         let contract = sqlx::query_as::<_, SafeContract>(
             r#"
-            SELECT *
+            SELECT address, ethereum_tx_id, created, modified, banned
             FROM history_safecontract
             WHERE address = $1
             "#,

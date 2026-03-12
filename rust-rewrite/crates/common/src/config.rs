@@ -116,6 +116,13 @@ pub struct AppConfig {
     /// Django: `CACHE_ALL_TXS_VIEW` (default 600 = 10 min).
     pub cache_all_txs_view_timeout: u64,
 
+    // ── Transfer limits ──────────────────────────────────────────────
+    /// Per-type transfer cap inside the UNION ALL query.
+    /// Django: `TX_SERVICE_ALL_TXS_ENDPOINT_LIMIT_TRANSFERS` (default 1_000).
+    /// Each of ERC20, ERC721, and Ether transfers is limited to this many rows
+    /// before being UNIONed, so the max total is 3x this value.
+    pub tx_service_all_txs_endpoint_limit_transfers: i64,
+
     // ── Sharding ────────────────────────────────────────────────────────
     /// Shard ID for this worker instance (0-based).
     /// Env: `WORKER_SHARD_ID` (default: 0).
@@ -277,6 +284,10 @@ impl AppConfig {
         let cache_view_default_timeout = parse_env_u64("CACHE_VIEW_DEFAULT_TIMEOUT", 0);
         let cache_all_txs_view_timeout = parse_env_u64("CACHE_ALL_TXS_VIEW", 600);
 
+        // ── Transfer limits ───────────────────────────────────────────
+        let tx_service_all_txs_endpoint_limit_transfers =
+            parse_env_u64("TX_SERVICE_ALL_TXS_ENDPOINT_LIMIT_TRANSFERS", 1_000) as i64;
+
         // ── Sharding ──────────────────────────────────────────────────────
         let worker_shard_id = parse_env_u64("WORKER_SHARD_ID", 0);
         let total_shards = parse_env_u64("TOTAL_SHARDS", 1);
@@ -328,6 +339,7 @@ impl AppConfig {
             cache_page_default_timeout,
             cache_view_default_timeout,
             cache_all_txs_view_timeout,
+            tx_service_all_txs_endpoint_limit_transfers,
             worker_shard_id,
             total_shards,
             shard_initial_batch,
@@ -380,6 +392,7 @@ impl AppConfig {
             cache_page_default_timeout: 15,
             cache_view_default_timeout: 0,
             cache_all_txs_view_timeout: 600,
+            tx_service_all_txs_endpoint_limit_transfers: 1_000,
             worker_shard_id: 0,
             total_shards: 1,
             shard_initial_batch: 2000,

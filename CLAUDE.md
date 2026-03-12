@@ -59,6 +59,9 @@ python manage.py setup_safe_contracts --force-update-contracts
 docker-compose --profile develop up
 ```
 
+### Docker Registry
+All Docker images are pushed to `registry.digitalocean.com/palmera/`. For example, the Rust rewrite uses `registry.digitalocean.com/palmera/safe-tx-service-rust`.
+
 ## Architecture
 
 ### Django Apps (`safe_transaction_service/`)
