@@ -1319,10 +1319,92 @@ The `/safes/{addr}/transfers/`, `/safes/{addr}/incoming-transfers/`, and `/safes
 
 ---
 
+## Bug 28: Interrupted Batch Loses SafeLastStatus — Setup Processed but State Never Persisted (**FIXED**)
+
+**Severity:** Critical
+**Affected file:** `crates/indexer/src/tx_processor.rs`
+**Date fixed:** 2026-03-12
+**Commit:** `504cf0ad`
+
+### Symptom
+
+Safe `0x0b2a31d95b1a4c8b1e772599ffcb8875fb4e2d33` (131k module txs + 805 execTransactions) had all 132k decoded events marked `processed=true`, 1,004 SafeStatus rows created, but **no SafeLastStatus row**. New events from the indexer hit the "no SafeLastStatus and no setup processed yet" guard and were skipped indefinitely.
+
+5 Safes total were affected, with 571 events stuck beyond their current nonce.
+
+### Root Cause
+
+`process_for_safe()` processes all pending decoded events in a single batch. SafeLastStatus is only upserted at the **end** of the batch (line 335). If the worker is interrupted mid-batch (OOM, restart, timeout), individual events are already marked `processed=true` (line 250), but SafeLastStatus is never created.
+
+On the next run:
+1. `pending_for_safe()` fetches only `processed=false` events — setup is **not** included (already marked true)
+2. `status_repo.find_by_address()` returns `None` (SafeLastStatus was never created)
+3. `has_prior_status = false`, `processed = 0`
+4. Guard at line 107: `!has_prior_status && processed == 0 && fn != "setup"` → **fires for every event**
+5. All remaining events are marked processed without state update
+6. SafeLastStatus is never created — Safe is permanently stuck
+
+The guard's `processed == 0` check was meant to only block the *first* event, but since non-setup events in the guard path don't increment `processed`, the guard fires indefinitely.
+
+### Fix (two parts)
+
+**Part 1 — Immediate SafeLastStatus checkpoint after setup:**
+
+After processing the `setup` event and inserting its SafeStatus, immediately upsert SafeLastStatus. This ensures that if the batch is interrupted at any point after setup, the next batch will find `has_prior_status=true`.
+
+```rust
+// After insert_safe_status for setup:
+if decoded.function_name == "setup" {
+    let setup_status = safe_last_status_from_state(&state, decoded.internal_tx_id);
+    status_repo.upsert(&setup_status).await?;
+    has_state = true;
+    info!(safe, itx_id, "persisted SafeLastStatus after setup (crash-safe checkpoint)");
+}
+```
+
+**Part 2 — Replace `has_prior_status` with mutable `has_state` flag:**
+
+The old guard used `!has_prior_status && processed == 0`, where `has_prior_status` was immutable (set once at batch start). The new guard uses `!has_state`, a mutable flag that starts as `has_prior_status` but gets set to `true` after setup succeeds. This eliminates the fragile `processed == 0` check.
+
+```rust
+// Before:
+if !has_prior_status && processed == 0 && decoded.function_name != "setup" { ... }
+
+// After:
+let mut has_state = has_prior_status;
+// ... (set to true after setup upserts SafeLastStatus)
+if !has_state && decoded.function_name != "setup" { ... }
+```
+
+### Data Repair
+
+Manual repair for the 5 affected Safes:
+1. Deleted SafeStatus + SafeLastStatus for all 5 Safes
+2. Reset all 133k decoded events to `processed=false`
+3. Worker reprocessed in ~45 minutes
+4. Safe `0x0b2a31d9` batch was interrupted mid-processing (1,004 out of 1,084 SafeStatus created)
+5. Manual SafeLastStatus insert from existing SafeStatus data + reset of remaining 197 events
+6. Worker completed reprocessing in seconds
+
+### Verification
+
+All 5 Safes match Django exactly after repair:
+
+| Safe | Rust nonce | Django nonce | Rust SafeStatus | Django SafeStatus |
+|------|-----------|-------------|----------------|-----------------|
+| `0x0b2a31d9...` | 805 | 805 | 1,084 | 1,084 |
+| `0x97c7808a...` | 140 | 140 | 153 | 153 |
+| `0x5db7ad07...` | 27 | 27 | 31 | 31 |
+| `0x3ec1b96c...` | 12 | 12 | 12 | 12 |
+| `0x9b0810d8...` | 10 | 10 | 10 | 10 |
+
+---
+
 ### Summary of Action Items
 
 | Priority | Issue | Bug # | Status |
 |----------|-------|-------|--------|
+| **P0** | Interrupted batch loses SafeLastStatus | 28 | **FIXED** |
 | **P0** | Out-of-order nonce rewind | 26 | **FIXED** |
 | **P0** | Missing tokenInfo enrichment | 27 | **FIXED** |
 | **P0** | SafeStatus duplication (module tx creates state rows) | 21 | **FIXED** |
