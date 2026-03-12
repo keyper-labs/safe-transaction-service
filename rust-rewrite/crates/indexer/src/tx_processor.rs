@@ -84,6 +84,12 @@ impl TxProcessorService {
         };
 
         let mut processed = 0usize;
+        // Track the last internal_tx_id that actually changed Safe state.
+        // Module txs and approveHash should NOT overwrite this.
+        let mut last_state_change_itx_id: i64 = current_status
+            .as_ref()
+            .map(|s| s.internal_tx_id)
+            .unwrap_or(0);
         let safe_hex = hex_addr(safe_address);
 
         info!(
@@ -124,6 +130,34 @@ impl TxProcessorService {
                 continue;
             }
 
+            // ── Module transactions: no state change, just insert rows ──
+            // execTransactionFromModule does NOT modify Safe state (nonce, owners,
+            // threshold, etc.).  Django handles these in a completely separate code
+            // path that never calls store_new_safe_status().  We skip the state
+            // machine entirely and just create ModuleTransaction +
+            // SafeRelevantTransaction rows.
+            let is_module_tx = decoded.function_name == "execTransactionFromModule"
+                || decoded.function_name == "execTransactionFromModuleReturnData";
+            if is_module_tx {
+                debug!(
+                    safe = %safe_hex,
+                    function = %decoded.function_name,
+                    itx_id = decoded.internal_tx_id,
+                    "module tx — inserting without state change"
+                );
+                if let Err(e) = insert_module_tx(&self.pool, decoded, safe_address).await {
+                    warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e,
+                        "failed to insert ModuleTransaction");
+                }
+                if let Err(e) = insert_relevant_tx(&self.pool, decoded.internal_tx_id, safe_address).await {
+                    warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e,
+                        "failed to insert SafeRelevantTransaction for module tx");
+                }
+                itd_repo.mark_processed(decoded.internal_tx_id).await?;
+                processed += 1;
+                continue;
+            }
+
             let func = match decode_to_safe_function(decoded) {
                 Some(f) => {
                     trace!(
@@ -149,8 +183,56 @@ impl TxProcessorService {
             };
 
             let is_exec = decoded.function_name == "execTransaction";
-            let is_module_tx = decoded.function_name == "execTransactionFromModule"
-                || decoded.function_name == "execTransactionFromModuleReturnData";
+
+            // ── Guard against out-of-order processing (sharded indexing) ──
+            // If this is an execTransaction and its nonce is already behind the
+            // current state, it means a later batch already advanced the state
+            // past this event.  We still create the MultisigTransaction row but
+            // do NOT rewind the state.
+            if is_exec {
+                if let Some(event_nonce) = decoded.arguments.get("nonce").and_then(|v| v.as_u64()) {
+                    if event_nonce < state.nonce {
+                        info!(
+                            safe = %safe_hex,
+                            event_nonce,
+                            state_nonce = state.nonce,
+                            itx_id = decoded.internal_tx_id,
+                            "out-of-order event: nonce already processed, creating MultisigTx without state change"
+                        );
+
+                        // Create MultisigTransaction + confirmations for this event
+                        // even though the state already advanced past it.
+                        let chain_id_u64: u64 = self.chain_id.parse().unwrap_or(1);
+                        if let Err(e) = insert_multisig_tx(
+                            &self.pool, decoded, &state, chain_id_u64,
+                        ).await {
+                            warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e,
+                                "failed to insert MultisigTransaction (out-of-order)");
+                        }
+                        if let Err(e) = insert_relevant_tx(
+                            &self.pool, decoded.internal_tx_id, safe_address,
+                        ).await {
+                            warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e,
+                                "failed to insert SafeRelevantTransaction (out-of-order)");
+                        }
+
+                        // Build the correct SafeStatus for this nonce using the
+                        // event's nonce rather than rewinding the live state.
+                        let mut snapshot = state.clone();
+                        snapshot.nonce = event_nonce + 1;
+                        if let Err(e) = insert_safe_status(
+                            &self.pool, decoded.internal_tx_id, &snapshot,
+                        ).await {
+                            warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e,
+                                "failed to insert SafeStatus (out-of-order)");
+                        }
+
+                        itd_repo.mark_processed(decoded.internal_tx_id).await?;
+                        processed += 1;
+                        continue;
+                    }
+                }
+            }
 
             match SafeProcessor::apply(&state, func) {
                 Ok(new_state) => {
@@ -168,20 +250,26 @@ impl TxProcessorService {
                     itd_repo.mark_processed(decoded.internal_tx_id).await?;
                     processed += 1;
 
-                    // Insert SafeStatus snapshot for this state change (mirrors Django signal).
-                    if let Err(e) = insert_safe_status(
-                        &self.pool,
-                        decoded.internal_tx_id,
-                        &state,
-                    )
-                    .await
-                    {
-                        warn!(
-                            safe = %safe_hex,
-                            itx_id = decoded.internal_tx_id,
-                            error = %e,
-                            "failed to insert SafeStatus row"
-                        );
+                    // Insert SafeStatus snapshot for state-changing functions only.
+                    // approveHash does NOT change Safe state (nonce/owners/threshold)
+                    // — Django never calls store_new_safe_status for approveHash.
+                    let is_approve_hash = decoded.function_name == "approveHash";
+                    if !is_approve_hash {
+                        if let Err(e) = insert_safe_status(
+                            &self.pool,
+                            decoded.internal_tx_id,
+                            &state,
+                        )
+                        .await
+                        {
+                            warn!(
+                                safe = %safe_hex,
+                                itx_id = decoded.internal_tx_id,
+                                error = %e,
+                                "failed to insert SafeStatus row"
+                            );
+                        }
+                        last_state_change_itx_id = decoded.internal_tx_id;
                     }
 
                     // For execTransaction, also create SafeRelevantTransaction
@@ -220,40 +308,6 @@ impl TxProcessorService {
                             );
                         }
                     }
-
-                    // For execTransactionFromModule, create ModuleTransaction +
-                    // SafeRelevantTransaction rows (mirrors Django's tx_processor).
-                    if is_module_tx {
-                        if let Err(e) = insert_module_tx(
-                            &self.pool,
-                            decoded,
-                            safe_address,
-                        )
-                        .await
-                        {
-                            warn!(
-                                safe = %safe_hex,
-                                itx_id = decoded.internal_tx_id,
-                                error = %e,
-                                "failed to insert ModuleTransaction"
-                            );
-                        }
-
-                        if let Err(e) = insert_relevant_tx(
-                            &self.pool,
-                            decoded.internal_tx_id,
-                            safe_address,
-                        )
-                        .await
-                        {
-                            warn!(
-                                safe = %safe_hex,
-                                itx_id = decoded.internal_tx_id,
-                                error = %e,
-                                "failed to insert SafeRelevantTransaction for module tx"
-                            );
-                        }
-                    }
                 }
                 Err(e) => {
                     warn!(
@@ -270,16 +324,11 @@ impl TxProcessorService {
 
         // Persist updated state only when something changed.
         if processed > 0 {
-            let last_itx_id = pending
-                .last()
-                .map(|d| d.internal_tx_id)
-                .unwrap_or_default();
-
             let is_new = current_status.is_none();
-            let new_status = safe_last_status_from_state(&state, last_itx_id);
+            let new_status = safe_last_status_from_state(&state, last_state_change_itx_id);
             info!(
                 safe = %safe_hex,
-                last_itx_id,
+                last_itx_id = last_state_change_itx_id,
                 is_new,
                 "UPSERTING SafeLastStatus"
             );
@@ -1048,14 +1097,10 @@ fn decode_to_safe_function(
             let nonce = parse_u64("nonce");
             Some(SafeFunction::ExecTransaction { nonce })
         }
-        // L2 module tx events — no state change, just mark as processed.
-        // Returning ApproveHash with zero values as a no-op (no state change).
-        "execTransactionFromModule" | "execTransactionFromModuleReturnData" => {
-            Some(SafeFunction::ApproveHash {
-                hash: alloy_primitives::B256::ZERO,
-                owner: Address::ZERO,
-            })
-        }
+        // L2 module tx events — no state change.  Return None so the caller
+        // handles them in the dedicated module-tx path (insert ModuleTransaction
+        // + SafeRelevantTransaction) without creating a spurious SafeStatus row.
+        "execTransactionFromModule" | "execTransactionFromModuleReturnData" => None,
         "approveHash" => {
             let hash_hex = args["hashToApprove"].as_str()?;
             let s = hash_hex.strip_prefix("0x").unwrap_or(hash_hex);

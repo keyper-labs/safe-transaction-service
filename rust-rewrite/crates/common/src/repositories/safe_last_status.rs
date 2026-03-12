@@ -34,6 +34,7 @@ impl<'a> SafeLastStatusRepo<'a> {
                 fallback_handler = EXCLUDED.fallback_handler,
                 guard            = EXCLUDED.guard,
                 enabled_modules  = EXCLUDED.enabled_modules
+            WHERE EXCLUDED.nonce >= history_safelaststatus.nonce
             "#,
         )
         .bind(&status.address)
