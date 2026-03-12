@@ -304,6 +304,7 @@ dependencies = [
  "hex",
  "indexer",
  "k256",
+ "md-5",
  "metrics",
  "metrics-exporter-prometheus",
  "serde",

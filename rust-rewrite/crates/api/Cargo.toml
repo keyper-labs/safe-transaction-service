@@ -32,6 +32,7 @@ metrics          = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 utoipa            = { workspace = true }
 utoipa-swagger-ui = { workspace = true }
+md-5              = "0.10"
 
 [dev-dependencies]
 tower       = { workspace = true }

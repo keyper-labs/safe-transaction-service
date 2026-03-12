@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -23,6 +23,7 @@ use common::repositories::{
     multisig_confirmation::MultisigConfirmationRepo,
     multisig_transaction::{MultisigTransactionRepo, MultisigTxQueryFilter, validate_ordering},
 };
+use common::view_cache::{build_query_key, MULTISIG_TX_CACHE_TAG};
 
 // ── V2 Response types ───────────────────────────────────────────────────────
 
@@ -317,6 +318,7 @@ fn parse_hash(s: &str) -> Option<Vec<u8>> {
 pub async fn list_multisig_txs_v2(
     State(state): State<AppState>,
     Path(address): Path<String>,
+    RawQuery(raw_query): RawQuery,
     Query(filters): Query<MultisigTxFilters>,
 ) -> impl IntoResponse {
     let addr_bytes = match parse_address(&address) {
@@ -330,6 +332,17 @@ pub async fn list_multisig_txs_v2(
             .into_response()
         }
     };
+
+    // Check view cache (use same tag as v1 — v2 is just a formatting difference,
+    // but we prefix the key with "v2:" to avoid collisions).
+    let query_key = format!("v2:{}", build_query_key(raw_query.as_deref()));
+    if let Some(ref vc) = state.view_cache {
+        if let Some(cached) = vc.get(MULTISIG_TX_CACHE_TAG, &address, &query_key).await {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cached) {
+                return (StatusCode::OK, Json(val)).into_response();
+            }
+        }
+    }
 
     let limit = filters.limit.unwrap_or(100).min(200).max(1);
     let offset = filters.offset.unwrap_or(0).max(0);
@@ -391,6 +404,16 @@ pub async fn list_multisig_txs_v2(
 
     let base_url = format!("/api/v2/safes/{}/multisig-transactions/", address);
     let page = MultisigTxPageV2::new(count, count_unique_nonce, results, limit, offset, &base_url);
+
+    // Store in view cache
+    if let Some(ref vc) = state.view_cache {
+        if let Ok(json_str) = serde_json::to_string(&page) {
+            if let Err(e) = vc.set(MULTISIG_TX_CACHE_TAG, &address, &query_key, &json_str).await {
+                tracing::warn!("Failed to set view cache for v2 multisig txs: {e}");
+            }
+        }
+    }
+
     (StatusCode::OK, Json(page)).into_response()
 }
 

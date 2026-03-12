@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -23,6 +23,7 @@ use common::repositories::{
     safe_relevant_transaction::SafeRelevantTransactionRepo,
     transfer::{TransferQueryFilter, TransferRepo},
 };
+use common::view_cache::{build_query_key, MODULE_TX_CACHE_TAG, TRANSFERS_CACHE_TAG};
 
 // ── Transfer response ────────────────────────────────────────────────────────
 
@@ -282,6 +283,7 @@ impl ModuleTxFilters {
 pub async fn list_transfers(
     State(state): State<AppState>,
     Path(address): Path<String>,
+    RawQuery(raw_query): RawQuery,
     Query(filters): Query<TransferFilters>,
 ) -> impl IntoResponse {
     let addr_bytes = match parse_address(&address) {
@@ -295,6 +297,16 @@ pub async fn list_transfers(
             .into_response()
         }
     };
+
+    // Check view cache
+    let query_key = build_query_key(raw_query.as_deref());
+    if let Some(ref vc) = state.view_cache {
+        if let Some(cached) = vc.get(TRANSFERS_CACHE_TAG, &address, &query_key).await {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cached) {
+                return (StatusCode::OK, Json(val)).into_response();
+            }
+        }
+    }
 
     let limit = filters.limit.unwrap_or(100).min(200).max(1);
     let offset = filters.offset.unwrap_or(0).max(0);
@@ -317,6 +329,16 @@ pub async fn list_transfers(
     let results: Vec<TransferResponse> = rows.iter().map(transfer_row_to_response).collect();
     let base_url = format!("/api/v1/safes/{address}/transfers/");
     let page = Page::new(count, results, limit, offset, &base_url);
+
+    // Store in view cache
+    if let Some(ref vc) = state.view_cache {
+        if let Ok(json_str) = serde_json::to_string(&page) {
+            if let Err(e) = vc.set(TRANSFERS_CACHE_TAG, &address, &query_key, &json_str).await {
+                tracing::warn!("Failed to set view cache for transfers: {e}");
+            }
+        }
+    }
+
     (StatusCode::OK, Json(page)).into_response()
 }
 
@@ -509,6 +531,7 @@ fn build_module_tx_response(
 pub async fn list_module_txs(
     State(state): State<AppState>,
     Path(address): Path<String>,
+    RawQuery(raw_query): RawQuery,
     Query(filters): Query<ModuleTxFilters>,
 ) -> impl IntoResponse {
     let addr_bytes = match parse_address(&address) {
@@ -522,6 +545,16 @@ pub async fn list_module_txs(
             .into_response()
         }
     };
+
+    // Check view cache
+    let query_key = build_query_key(raw_query.as_deref());
+    if let Some(ref vc) = state.view_cache {
+        if let Some(cached) = vc.get(MODULE_TX_CACHE_TAG, &address, &query_key).await {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cached) {
+                return (StatusCode::OK, Json(val)).into_response();
+            }
+        }
+    }
 
     let limit = filters.limit.unwrap_or(100).min(200).max(1);
     let offset = filters.offset.unwrap_or(0).max(0);
@@ -555,6 +588,16 @@ pub async fn list_module_txs(
 
     let base_url = format!("/api/v1/safes/{address}/module-transactions/");
     let page = Page::new(count, results, limit, offset, &base_url);
+
+    // Store in view cache
+    if let Some(ref vc) = state.view_cache {
+        if let Ok(json_str) = serde_json::to_string(&page) {
+            if let Err(e) = vc.set(MODULE_TX_CACHE_TAG, &address, &query_key, &json_str).await {
+                tracing::warn!("Failed to set view cache for module txs: {e}");
+            }
+        }
+    }
+
     (StatusCode::OK, Json(page)).into_response()
 }
 

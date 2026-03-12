@@ -76,7 +76,7 @@ pub async fn seed_db(pool: &PgPool) {
 /// Build a Router wired to the given pool, ready for `oneshot`.
 pub async fn test_app(pool: PgPool) -> Router {
     let config = AppConfig::test_default();
-    let state = api::state::AppState::new(pool, config, EventPublisher::disabled(), get_test_metrics_handle());
+    let state = api::state::AppState::new(pool, config, EventPublisher::disabled(), None, get_test_metrics_handle());
     api::routes::router().with_state(state)
 }
 

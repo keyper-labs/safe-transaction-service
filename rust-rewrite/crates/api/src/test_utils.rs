@@ -39,5 +39,5 @@ pub fn test_state() -> AppState {
         .connect_lazy(&config.database_url)
         .unwrap();
 
-    AppState::new(pool, config, EventPublisher::disabled(), get_test_metrics_handle())
+    AppState::new(pool, config, EventPublisher::disabled(), None, get_test_metrics_handle())
 }

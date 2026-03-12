@@ -1,3 +1,4 @@
+pub mod caching;
 pub mod metrics;
 
 use std::time::Duration;
@@ -34,8 +35,9 @@ pub fn cors_layer() -> CorsLayer {
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             header::ACCEPT,
+            header::IF_NONE_MATCH,
         ])
-        .expose_headers([header::CONTENT_TYPE])
+        .expose_headers([header::CONTENT_TYPE, header::ETAG])
         .max_age(Duration::from_secs(3600))
 }
 

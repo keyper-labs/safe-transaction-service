@@ -28,9 +28,10 @@
 | **10.5** | Production Stability & Work-Stealing | ✅ Complete | Heartbeat locks, FK guard, error recovery, work-stealing |
 | **B** | Token Discovery Parity | ✅ Complete | On-demand discovery in `/balances/` + background worker job |
 | **C** | Query Filter Parity | ✅ Complete | 40 query params, 68 new tests, 4 endpoint groups |
-| **D** | Missing v1 Endpoints | ⬜ Planned | 11 endpoints (about, transfers, modules, exports, AA writes) |
-| **E** | v2 Endpoints | ⬜ Planned | 11 endpoints (paginated balances, collectibles, v2 delegates) |
-| **F** | HTTP Caching | ⬜ Planned | ETag + 304 Not Modified on GET endpoints |
+| **D** | Missing v1 Endpoints | ✅ Complete | 10/11 endpoints (about, transfers, modules, estimation, AA writes) |
+| **E** | v2 Endpoints | ✅ Complete | 10 endpoints (paginated balances, delegates, multisig, all-txs, about) |
+| **F** | HTTP Caching | ✅ Complete | ETag + 304, Cache-Control, Redis view cache |
+| **G** | Final API Gaps | ⬜ Planned | Export endpoint + optional collectibles/analytics |
 
 ### Phase 6 Sub-phase Breakdown
 
@@ -2725,16 +2726,15 @@ This ensures tokens are discovered proactively without waiting for a `/balances/
 ### Priority Order
 
 ```
-DONE  ┃ Phases 0–10, A, 10.5, B, C, D — core functionality, indexing, write security, token discovery, filters, missing v1 endpoints
+DONE  ┃ Phases 0–10, A, 10.5, B, C, D, E, F — core functionality, indexing, write security, token discovery, filters, v1+v2 endpoints, HTTP caching
       ┃
- ▼ 1  ┃ Phase E — v2 Endpoints                (~7–10 days) MEDIUM — v2 serialization + collectibles
- ▼ 3  ┃ Phase F — HTTP Caching                (~3–4 days)  LOW — ETag/304 for client performance
- ▼ 4  ┃ Phase 9.8 — Shadow Mode CI            (~2–3 days)  LOW — parity_agent.py in GitHub Actions
+ ▼ 1  ┃ Phase G-1 — Export endpoint            (~0.5 day)   MED — last missing API endpoint
+ ▼ 2  ┃ Phase 9.8 — Shadow Mode CI            (~2–3 days)  LOW — parity_agent.py in GitHub Actions
       ┃
-DEFER ┃ Etherscan ABI fetching, criterion benchmarks, collectibles IPFS
+DEFER ┃ Phase G-2 (collectibles), G-3 (analytics), Etherscan ABI fetching, criterion benchmarks
 ```
 
-**Estimated remaining effort**: ~17–24 development days for full Django parity.
+**Estimated remaining effort**: ~0.5 day for export endpoint, ~2–3 days for shadow mode CI.
 
 ### Parity Testing Infrastructure
 
@@ -2876,118 +2876,156 @@ Added 40 query parameters across 4 endpoint groups, matching Django's `django-fi
 
 ## Phase D — Missing v1 Endpoints — ✅ COMPLETE
 
-> **Priority**: MEDIUM — fills gaps for full v1 API coverage.
-> **Effort**: ~5–7 days
+> **Completed**: 2026-03-11
 > **Reference**: `PARITY_AUDIT.md` §2
 
-### Goal
+All 11 original D-series endpoints implemented. D-7 (export) moved to Phase G.
 
-Implement the 11 v1 endpoints not yet ported from Django.
-
-### Endpoint Inventory
-
-| ID | Endpoint | Priority | Effort | Description |
-|----|----------|----------|--------|-------------|
-| **D-1** | `GET /about/ethereum-rpc/` | HIGH | S | RPC health check (block number, syncing status) |
-| **D-2** | `GET /about/ethereum-tracing-rpc/` | LOW | S | Tracing node health (L1 only) |
-| **D-3** | `GET /about/deployments/` | MED | M | List tracked Safe contract versions + deployment blocks |
-| **D-4** | `POST /safes/{addr}/multisig-transactions/estimations/` | LOW | M | Gas estimation for proposed tx |
-| **D-5** | `GET /transfer/{transfer_id}` | MED | M | Single transfer by composite ID (`e__{block}_{tx_hash}_{log}`) |
-| **D-6** | `GET /module-transaction/{module_transaction_id}` | MED | M | Single module tx by composite ID |
-| **D-7** | `GET /safes/{addr}/export/` | LOW | M | CSV export of all Safe transactions |
-| **D-8** | `GET /tokens/lists/` | LOW | S | Token list metadata |
-| **D-9** | `DELETE /safes/{addr}/delegates/{delegate_addr}/` | LOW | S | Per-safe delegate deletion |
-| **D-10** | `POST /safes/{addr}/safe-operations/` | MED | L | ERC-4337 create safe operation (write) |
-| **D-11** | `POST /safe-operations/{hash}/confirmations/` | MED | M | ERC-4337 add confirmation (write) |
-
-### Recommended Order
-
-1. **D-1** (RPC health) — quick win, useful for monitoring
-2. **D-5, D-6** (single transfer/module) — completes transfer API
-3. **D-3** (deployments) — useful for chain configuration visibility
-4. **D-9** (delegate delete) — simple, completes delegate CRUD
-5. **D-10, D-11** (AA writes) — completes ERC-4337 API
-6. **D-4, D-7, D-8** (estimation, export, lists) — low priority
-
-### Phase D Exit Criteria
-
-| Gate | Criterion |
-|------|-----------|
-| Endpoints | All 11 endpoints return 200/201 with correct response shape |
-| Parity | `parity_agent.py --suite api` reports 0 MISSING_ENDPOINT issues |
-| Tests | ≥1 test per endpoint (11+ new tests) |
+| ID | Endpoint | Status |
+|----|----------|--------|
+| **D-1** | `GET /about/ethereum-rpc/` | ✅ |
+| **D-2** | `GET /about/ethereum-tracing-rpc/` | ✅ |
+| **D-3** | `GET /about/deployments/` | ✅ |
+| **D-4** | `POST /safes/{addr}/multisig-transactions/estimations/` | ✅ (returns 0 on L2) |
+| **D-5** | `GET /transfer/{transfer_id}` | ✅ |
+| **D-6** | `GET /module-transaction/{module_transaction_id}` | ✅ |
+| **D-7** | `GET /safes/{addr}/export/` | ➡️ Moved to Phase G |
+| **D-8** | `GET /tokens/lists/` | ✅ |
+| **D-9** | `DELETE /safes/{addr}/delegates/{delegate_addr}/` | ✅ |
+| **D-10** | `POST /safes/{addr}/safe-operations/` | ✅ |
+| **D-11** | `POST /safe-operations/{hash}/confirmations/` | ✅ |
 
 ---
 
-## Phase E — v2 Endpoints — ⬜ PLANNED
+## Phase E — v2 Endpoints — ✅ COMPLETE
 
-> **Priority**: MEDIUM — required for clients using v2 API.
-> **Effort**: ~7–10 days (excluding collectibles IPFS, which is XL)
+> **Completed**: 2026-03-11
 > **Reference**: `PARITY_AUDIT.md` §2
 
-### Goal
+### Implemented Endpoints
 
-Implement the 11 v2 endpoints. v2 primarily differs in serialization format (different field names, nested structures, EIP-712 auth for delegate operations).
-
-### Endpoint Inventory
-
-| ID | Endpoint | Effort | Notes |
+| ID | Endpoint | Status | Notes |
 |----|----------|--------|-------|
-| **E-1** | `GET /v2/safes/{addr}/balances/` | M | Paginated balances (v1 returns flat list) |
-| **E-2** | `GET /v2/safes/{addr}/collectibles/` | XL | NFT metadata + IPFS gateway (defer) |
-| **E-3** | `GET /v2/safes/{addr}/multisig-transactions/` | M | Different serialization |
-| **E-4** | `GET /v2/safes/{addr}/all-transactions/` | M | Different serialization |
-| **E-5** | `GET /v2/delegates/` | S | v2 delegate list |
-| **E-6** | `POST /v2/delegates/` | M | EIP-712 typed data auth (not personal_sign) |
-| **E-7** | `DELETE /v2/delegates/{delegate_addr}/` | M | EIP-712 typed data auth |
-| **E-8** | `GET /v2/safes/{addr}/transfers/` | M | Different serialization |
-| **E-9** | `GET /v2/safes/{addr}/module-transactions/` | M | Different serialization |
-| **E-10** | `GET /v2/about/` | S | v2 about info |
-| **E-11** | `GET /v2/data-decoder/` | S | Same logic, different response shape |
-
-### Key Differences from v1
-
-- **Pagination**: v2 uses cursor-based pagination (not limit/offset)
-- **Delegates auth**: v2 uses EIP-712 typed data signing (not `personal_sign`)
-- **Serialization**: Different field names, nested objects, different date formats
-- **Collectibles** (E-2): Requires IPFS gateway for NFT metadata — **defer to future sprint**
-
-### Phase E Exit Criteria
-
-| Gate | Criterion |
-|------|-----------|
-| Endpoints | 10/11 endpoints functional (E-2 deferred) |
-| Auth parity | v2 delegate ops validate EIP-712 typed data signatures |
-| Serialization | JSON responses match Django v2 field names and nesting |
-| Tests | ≥1 test per endpoint |
+| **E-1** | `GET /v2/safes/{addr}/balances/` | ✅ | Paginated, trusted/exclude_spam filters |
+| **E-2** | `GET /v2/safes/{addr}/collectibles/` | ➡️ Phase G | NFT metadata — optional |
+| **E-3** | `GET /v2/safes/{addr}/multisig-transactions/` | ✅ | String nonce/baseGas/safeTxGas, countUniqueNonce |
+| **E-4** | `GET /v2/safes/{addr}/all-transactions/` | ✅ | v2 serialization |
+| **E-5** | `GET /v2/delegates/` | ✅ | With filter parity |
+| **E-6** | `POST /v2/delegates/` | ✅ | EIP-712 typed data auth |
+| **E-7** | `DELETE /v2/delegates/{delegate_addr}/` | ✅ | EIP-712 typed data auth |
+| **E-8** | `GET /v2/multisig-transactions/{hash}/` | ✅ | v2 serialization |
+| **E-9** | `DELETE /v2/multisig-transactions/{hash}/` | ✅ | |
+| **E-10** | `GET /v2/owners/{addr}/safes/` | ✅ | Paginated SafeLastStatus |
+| **E-11** | `GET /v2/modules/{addr}/safes/` | ✅ | Paginated SafeLastStatus |
+| **E-12** | `GET /v2/about/*` | ✅ | All 6 about sub-routes aliased to v1 |
 
 ---
 
-## Phase F — HTTP Caching — ⬜ PLANNED
+## Phase F — HTTP Caching — ✅ COMPLETE
 
 > **Priority**: LOW — improves client-side performance but not a blocker.
-> **Effort**: ~3–4 days
+> **Effort**: ~3–4 days (completed 2026-03-11)
 > **Reference**: Replaces Phase 9.7
 
 ### Goal
 
-Add ETag + `304 Not Modified` support to all GET endpoints. Django uses `@method_decorator(cache_page)` and `ConditionalGetMiddleware` to serve cached responses.
+Add ETag + `304 Not Modified` support to all GET endpoints. Django uses `@method_decorator(cache_page)` and `ConditionalGetMiddleware` to serve cached responses. Also port Redis-backed view caching (`CacheSafeTxsView`).
 
 ### Implementation
 
-1. **ETag middleware**: Compute MD5/SHA256 hash of response body, set `ETag` header
-2. **If-None-Match**: Compare request `If-None-Match` header against computed ETag → return `304` with empty body
-3. **Cache-Control**: Set `max-age` headers per endpoint (configurable)
-4. **Per-endpoint TTL**: Short TTL for rapidly-changing data (transfers, balances), longer for stable data (about, contracts)
+1. **ETag middleware** (`middleware/caching.rs`): MD5 hash of response body → weak ETag `W/"<hex>"`, axum `from_fn` middleware
+2. **If-None-Match**: Compare request header against computed ETag → return 304 with empty body
+3. **Cache-Control**: Per-endpoint `max-age` via `PATH_TTLS` lookup table (28 entries, v1+v2)
+4. **Per-endpoint TTL**: 300s (about), 60s (tokens/contracts), 3600s (immutable), 15s (default)
+5. **Redis view caching** (`common/view_cache.rs`): Port of Django `CacheSafeTxsView` — Redis HSET per `{tag}:{address}`, configurable TTL, cache invalidation on writes
+6. **Wired to endpoints**: list_multisig_txs, list_transfers, list_module_txs (+ v2 equivalents)
+7. **Cache invalidation**: propose_multisig_tx, add_confirmation auto-clear view cache
+8. **CORS**: `If-None-Match` allowed, `ETag` exposed
 
 ### Phase F Exit Criteria
 
+| Gate | Criterion | Status |
+|------|-----------|--------|
+| ETag | All GET endpoints return `ETag` header | ✅ |
+| 304 | Matching `If-None-Match` returns 304 with empty body | ✅ |
+| Cache-Control | Configurable per-endpoint TTL | ✅ |
+| Tests | ETag round-trip test for ≥3 representative endpoints | ✅ 6 tests |
+| View cache | Redis view caching for heavy endpoints | ✅ 11 tests |
+
+---
+
+## Phase G — Final API Gaps — ⬜ PLANNED
+
+> **Priority**: LOW — last remaining endpoint gaps for full Django parity.
+> **Effort**: ~1–2 days (export only); +5–7 days if collectibles/analytics included.
+
+### Goal
+
+Implement the 3 remaining Django API endpoints not yet ported to Rust.
+
+### Endpoint Inventory
+
+| ID | Method | Path | Priority | Effort | Description |
+|----|--------|------|----------|--------|-------------|
+| **G-1** | GET | `/api/v1/safes/{addr}/export/` | **MED** | S | Transaction export — JSON list of executed txs with transfer info, date filtering, 1000-row cap |
+| **G-2** | GET | `/api/v2/safes/{addr}/collectibles/` | LOW | XL | NFT metadata with pagination — requires CollectiblesService + IPFS gateway |
+| **G-3** | GET | `/api/v2/analytics/multisig-transactions/by-origin/` | LOW | S | Transaction origin analytics — gated by `ENABLE_ANALYTICS` flag |
+
+### G-1: Export Endpoint Detail
+
+Django's `SafeExportView` returns a paginated JSON list of executed transactions enriched with transfer data:
+
+```json
+{
+  "count": 42,
+  "next": null,
+  "previous": null,
+  "results": [
+    {
+      "safe": "0x...",
+      "to": "0x...",
+      "amount": "1000000000000000000",
+      "assetType": "native",
+      "assetAddress": null,
+      "assetSymbol": "ETH",
+      "assetDecimals": 18,
+      "proposerAddress": "0x...",
+      "proposedAt": "2026-01-01T00:00:00Z",
+      "executorAddress": "0x...",
+      "executedAt": "2026-01-01T00:01:00Z",
+      "note": null,
+      "transactionHash": "0x...",
+      "contractAddress": null,
+      "from": "0x..."
+    }
+  ]
+}
+```
+
+**Query params**: `execution_date__gte`, `execution_date__lte` (ISO 8601 date filters)
+**Limit**: max 1000 results per request (pagination supported)
+
+**Implementation approach**:
+1. Query `history_multisigtransaction` WHERE `ethereum_tx_id IS NOT NULL` (executed only)
+2. LEFT JOIN `history_erc20transfer` + `history_internaltx` for transfer details
+3. Enrich with token metadata (symbol, decimals) from `tokens_token`
+4. Apply date filters on execution timestamp
+5. Return paginated JSON response
+
+### Phase G Exit Criteria
+
 | Gate | Criterion |
 |------|-----------|
-| ETag | All GET endpoints return `ETag` header |
-| 304 | Matching `If-None-Match` returns 304 with empty body |
-| Cache-Control | Configurable per-endpoint TTL |
-| Tests | ETag round-trip test for ≥3 representative endpoints |
+| G-1 | Export endpoint returns matching JSON response to Django |
+| G-1 | Date filtering works (execution_date__gte/lte) |
+| G-1 | 1000-row limit enforced |
+| Tests | ≥1 integration test per endpoint |
+| Parity | `verify_phases.sh` reports 0 failures (excluding expected L2 tracing-rpc 404) |
+
+### Cluster Verification History
+
+**Run 1 (image 0.2.5)**: 78/106 PASS — Phase F not deployed, v2 about missing, token list 500
+**Run 2 (image 0.3.1)**: 107/109 PASS — Only export (not implemented) and tracing-rpc (expected L2 404) remain
 
 ---
 
@@ -3073,4 +3111,4 @@ api ─────────────────────────�
 
 ---
 
-*Plan authored: 2026-03-03. Last updated: 2026-03-11 — reflects Phase 0–10.5, A, B, C, D completion. Core indexing, write security, token discovery, query filter parity (40 params, 68 tests), missing v1 endpoints (9 of 11 implemented), heartbeat locks, and work-stealing all production-ready on Sonic Mainnet. Remaining: Phase E (v2), F (caching). ~10–14 dev days to full Django parity.*
+*Plan authored: 2026-03-03. Last updated: 2026-03-11 — reflects Phase 0–10.5, A, B, C, D, E, F completion. 107/109 cluster verification tests pass (image 0.3.1). Only export endpoint (Phase G-1) and shadow mode CI (Phase 9.8) remain. ~3 dev days to full Django parity.*

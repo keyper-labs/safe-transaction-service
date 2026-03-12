@@ -23,6 +23,16 @@ use crate::state::AppState;
 
 pub fn v2_router() -> Router<AppState> {
     Router::new()
+        // V2 about endpoints (alias to v1 handlers — same response format)
+        .route("/about/", get(about::about))
+        .route("/about/indexing/", get(about::indexing_status))
+        .route("/about/singletons/", get(about::singletons))
+        .route("/about/ethereum-rpc/", get(about::ethereum_rpc))
+        .route(
+            "/about/ethereum-tracing-rpc/",
+            get(about::ethereum_tracing_rpc),
+        )
+        .route("/about/deployments/", get(about::deployments))
         .route(
             "/owners/{address}/safes/",
             get(v2::safes_by_owner_v2),
@@ -102,6 +112,10 @@ pub fn v1_router() -> Router<AppState> {
             delete(owners::delete_safe_delegate),
         )
         .route(
+            "/safes/{address}/export/",
+            get(safes::safe_export),
+        )
+        .route(
             "/safes/{address}/",
             get(safes::safe_info),
         )
@@ -110,6 +124,10 @@ pub fn v1_router() -> Router<AppState> {
             get(safes::safe_creation),
         )
         // Multisig transactions
+        .route(
+            "/safes/{address}/multisig-transactions/estimations/",
+            post(multisig_txs::estimate_multisig_tx),
+        )
         .route(
             "/safes/{address}/multisig-transactions/",
             get(multisig_txs::list_multisig_txs).post(multisig_txs::propose_multisig_tx),
@@ -230,6 +248,9 @@ pub fn router() -> Router<AppState> {
         .merge(metrics_route)
         .layer(axum_mw::from_fn(
             crate::middleware::metrics::track_metrics,
+        ))
+        .layer(axum_mw::from_fn(
+            crate::middleware::caching::cache_middleware,
         ))
         .layer(crate::middleware::cors_layer())
         .layer(crate::middleware::request_logging_layer())

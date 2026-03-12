@@ -1,16 +1,18 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
 };
-use serde::Serialize;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 use std::collections::HashMap;
 
 use crate::{
     address::{parse_address, to_checksum_hex},
     errors::{code_error, ApiError},
+    pagination::Page,
     state::AppState,
 };
 use common::repositories::{
@@ -499,6 +501,372 @@ pub async fn safe_balances(
     }
 
     (StatusCode::OK, Json(results)).into_response()
+}
+
+// ── Export endpoint ─────────────────────────────────────────────────────────
+
+const EXPORT_MAX_LIMIT: i64 = 1000;
+const EXPORT_DEFAULT_LIMIT: i64 = 50;
+
+#[derive(Deserialize, Default)]
+#[allow(non_snake_case)]
+pub struct ExportParams {
+    pub execution_date__gte: Option<String>,
+    pub execution_date__lte: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportTransactionResponse {
+    pub safe: String,
+    #[serde(rename = "from")]
+    pub from_addr: String,
+    pub to: String,
+    pub amount: String,
+    pub asset_type: String,
+    pub asset_address: Option<String>,
+    pub asset_symbol: Option<String>,
+    pub asset_decimals: Option<i32>,
+    pub proposer_address: Option<String>,
+    pub proposed_at: Option<String>,
+    pub executor_address: Option<String>,
+    pub executed_at: Option<String>,
+    pub note: Option<String>,
+    pub transaction_hash: String,
+    pub contract_address: Option<String>,
+    pub nonce: Option<String>,
+}
+
+/// Raw DB row for the export UNION query.
+#[derive(sqlx::FromRow)]
+struct ExportRow {
+    from_addr: Vec<u8>,
+    to_addr: Vec<u8>,
+    amount: String,
+    asset_type: String,
+    asset_address: Option<Vec<u8>>,
+    asset_symbol: Option<String>,
+    asset_decimals: Option<i32>,
+    proposer_address: Option<Vec<u8>>,
+    proposed_at: Option<DateTime<Utc>>,
+    executor_address: Option<Vec<u8>>,
+    executed_at: Option<DateTime<Utc>>,
+    note: Option<String>,
+    transaction_hash: Vec<u8>,
+    contract_address: Option<Vec<u8>>,
+    nonce: Option<i64>,
+}
+
+fn fmt_dt_opt(dt: &Option<DateTime<Utc>>) -> Option<String> {
+    dt.as_ref()
+        .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+fn parse_export_datetime(s: &str) -> Option<DateTime<Utc>> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
+        return Some(ndt.and_utc());
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(ndt.and_utc());
+    }
+    if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return nd
+            .and_hms_opt(0, 0, 0)
+            .map(|ndt| ndt.and_utc());
+    }
+    None
+}
+
+/// `GET /api/v1/safes/{address}/export/`
+///
+/// Returns paginated transaction export with transfer details, matching
+/// Django's `SafeExportView`. Three-way UNION: ERC20, ERC721, and native
+/// (internal tx) transfers enriched with multisig/module tx metadata.
+#[utoipa::path(
+    get,
+    path = "/api/v1/safes/{address}/export/",
+    tag = "safes",
+    responses(
+        (status = 200, description = "Transaction export"),
+        (status = 404, description = "Safe not found"),
+        (status = 422, description = "Invalid address"),
+    )
+)]
+pub async fn safe_export(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+    Query(params): Query<ExportParams>,
+) -> impl IntoResponse {
+    let safe_addr = match parse_address(&address) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+
+    // Verify Safe exists
+    let repo = SafeContractRepo { pool: &state.db };
+    match repo.find_by_address(&safe_addr).await {
+        Ok(None) => {
+            return ApiError::not_found("Safe not found").into_response();
+        }
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+        Ok(Some(_)) => {}
+    }
+
+    // Parse date filters
+    let date_gte: Option<DateTime<Utc>> = params
+        .execution_date__gte
+        .as_deref()
+        .and_then(|s| parse_export_datetime(s));
+    let date_lte: Option<DateTime<Utc>> = params
+        .execution_date__lte
+        .as_deref()
+        .and_then(|s| parse_export_datetime(s));
+
+    let limit = params
+        .limit
+        .unwrap_or(EXPORT_DEFAULT_LIMIT)
+        .min(EXPORT_MAX_LIMIT)
+        .max(1);
+    let offset = params.offset.unwrap_or(0).max(0);
+
+    // Three-way UNION: ERC20, ERC721, native transfers
+    // Each subquery LEFT JOINs multisig_tx for proposer/nonce/note and
+    // ethereum_tx for executor. ROW_NUMBER() deduplicates when multiple
+    // tx types reference the same event.
+    let sql = r#"
+WITH export AS (
+    -- ERC20 transfers
+    SELECT
+        COALESCE(erc20._from, modtx.module) AS from_addr,
+        COALESCE(erc20."to", modtx."to")    AS to_addr,
+        erc20.value::text                     AS amount,
+        'erc20'                               AS asset_type,
+        erc20.address                         AS asset_address,
+        tk.symbol                             AS asset_symbol,
+        tk.decimals                           AS asset_decimals,
+        mt.proposer                           AS proposer_address,
+        mt.created                            AS proposed_at,
+        COALESCE(et._from, modtx.module)      AS executor_address,
+        erc20."timestamp"                     AS executed_at,
+        mt.origin->>'note'                    AS note,
+        erc20.ethereum_tx_id                  AS transaction_hash,
+        mt."to"                               AS contract_address,
+        CASE WHEN mt.safe = $1 THEN mt.nonce::bigint ELSE NULL END AS nonce,
+        ROW_NUMBER() OVER (
+            PARTITION BY erc20.ethereum_tx_id, erc20.log_index
+            ORDER BY
+                CASE WHEN modtx.internal_tx_id IS NOT NULL THEN 1
+                     WHEN mt.safe_tx_hash IS NOT NULL THEN 2
+                     ELSE 3 END,
+                mt.created
+        ) AS rn
+    FROM history_erc20transfer erc20
+    JOIN history_saferelevanttransaction srt
+        ON srt.safe = $1 AND srt.ethereum_tx_id = erc20.ethereum_tx_id
+    JOIN history_ethereumtx et ON et.tx_hash = erc20.ethereum_tx_id
+    LEFT JOIN history_multisigtransaction mt
+        ON mt.ethereum_tx_id = erc20.ethereum_tx_id
+    LEFT JOIN history_moduletransaction modtx
+        ON modtx.internal_tx_id IN (
+            SELECT id FROM history_internaltx
+            WHERE ethereum_tx_id = erc20.ethereum_tx_id LIMIT 1
+        )
+    LEFT JOIN tokens_token tk ON tk.address = erc20.address
+    WHERE (erc20._from = $1 OR erc20."to" = $1)
+      AND ($2::timestamptz IS NULL OR erc20."timestamp" >= $2)
+      AND ($3::timestamptz IS NULL OR erc20."timestamp" <= $3)
+
+    UNION ALL
+
+    -- ERC721 transfers
+    SELECT
+        COALESCE(erc721._from, modtx.module) AS from_addr,
+        COALESCE(erc721."to", modtx."to")    AS to_addr,
+        '1'                                   AS amount,
+        'erc721'                              AS asset_type,
+        erc721.address                        AS asset_address,
+        tk.symbol                             AS asset_symbol,
+        tk.decimals                           AS asset_decimals,
+        mt.proposer                           AS proposer_address,
+        mt.created                            AS proposed_at,
+        COALESCE(et._from, modtx.module)      AS executor_address,
+        erc721."timestamp"                    AS executed_at,
+        mt.origin->>'note'                    AS note,
+        erc721.ethereum_tx_id                 AS transaction_hash,
+        mt."to"                               AS contract_address,
+        CASE WHEN mt.safe = $1 THEN mt.nonce::bigint ELSE NULL END AS nonce,
+        ROW_NUMBER() OVER (
+            PARTITION BY erc721.ethereum_tx_id, erc721.log_index
+            ORDER BY
+                CASE WHEN modtx.internal_tx_id IS NOT NULL THEN 1
+                     WHEN mt.safe_tx_hash IS NOT NULL THEN 2
+                     ELSE 3 END,
+                mt.created
+        ) AS rn
+    FROM history_erc721transfer erc721
+    JOIN history_saferelevanttransaction srt
+        ON srt.safe = $1 AND srt.ethereum_tx_id = erc721.ethereum_tx_id
+    JOIN history_ethereumtx et ON et.tx_hash = erc721.ethereum_tx_id
+    LEFT JOIN history_multisigtransaction mt
+        ON mt.ethereum_tx_id = erc721.ethereum_tx_id
+    LEFT JOIN history_moduletransaction modtx
+        ON modtx.internal_tx_id IN (
+            SELECT id FROM history_internaltx
+            WHERE ethereum_tx_id = erc721.ethereum_tx_id LIMIT 1
+        )
+    LEFT JOIN tokens_token tk ON tk.address = erc721.address
+    WHERE (erc721._from = $1 OR erc721."to" = $1)
+      AND ($2::timestamptz IS NULL OR erc721."timestamp" >= $2)
+      AND ($3::timestamptz IS NULL OR erc721."timestamp" <= $3)
+
+    UNION ALL
+
+    -- Native (ETH) transfers via internal transactions
+    SELECT
+        itx._from                             AS from_addr,
+        itx."to"                              AS to_addr,
+        itx.value::text                       AS amount,
+        'native'                              AS asset_type,
+        NULL                                  AS asset_address,
+        'ETH'                                 AS asset_symbol,
+        18                                    AS asset_decimals,
+        mt.proposer                           AS proposer_address,
+        mt.created                            AS proposed_at,
+        COALESCE(et._from, modtx.module)      AS executor_address,
+        itx."timestamp"                       AS executed_at,
+        mt.origin->>'note'                    AS note,
+        itx.ethereum_tx_id                    AS transaction_hash,
+        mt."to"                               AS contract_address,
+        CASE WHEN mt.safe = $1 THEN mt.nonce::bigint ELSE NULL END AS nonce,
+        ROW_NUMBER() OVER (
+            PARTITION BY itx.ethereum_tx_id, itx.trace_address
+            ORDER BY
+                CASE WHEN modtx.internal_tx_id IS NOT NULL THEN 1
+                     WHEN mt.safe_tx_hash IS NOT NULL THEN 2
+                     ELSE 3 END,
+                mt.created
+        ) AS rn
+    FROM history_internaltx itx
+    JOIN history_saferelevanttransaction srt
+        ON srt.safe = $1 AND srt.ethereum_tx_id = itx.ethereum_tx_id
+    JOIN history_ethereumtx et ON et.tx_hash = itx.ethereum_tx_id
+    LEFT JOIN history_multisigtransaction mt
+        ON mt.ethereum_tx_id = itx.ethereum_tx_id
+    LEFT JOIN history_moduletransaction modtx
+        ON modtx.internal_tx_id = itx.id
+    WHERE (itx._from = $1 OR itx."to" = $1)
+      AND itx.call_type = 0
+      AND itx.value > 0
+      AND ($2::timestamptz IS NULL OR itx."timestamp" >= $2)
+      AND ($3::timestamptz IS NULL OR itx."timestamp" <= $3)
+)
+SELECT from_addr, to_addr, amount, asset_type, asset_address,
+       asset_symbol, asset_decimals, proposer_address, proposed_at,
+       executor_address, executed_at, note, transaction_hash,
+       contract_address, nonce
+FROM export
+WHERE rn = 1
+ORDER BY executed_at DESC, transaction_hash
+    "#;
+
+    let count_sql = r#"
+WITH export AS (
+    SELECT erc20.ethereum_tx_id, erc20.log_index AS dedup_key, NULL::text AS trace_address,
+        ROW_NUMBER() OVER (PARTITION BY erc20.ethereum_tx_id, erc20.log_index ORDER BY 1) AS rn
+    FROM history_erc20transfer erc20
+    JOIN history_saferelevanttransaction srt ON srt.safe = $1 AND srt.ethereum_tx_id = erc20.ethereum_tx_id
+    WHERE (erc20._from = $1 OR erc20."to" = $1)
+      AND ($2::timestamptz IS NULL OR erc20."timestamp" >= $2)
+      AND ($3::timestamptz IS NULL OR erc20."timestamp" <= $3)
+
+    UNION ALL
+
+    SELECT erc721.ethereum_tx_id, erc721.log_index, NULL,
+        ROW_NUMBER() OVER (PARTITION BY erc721.ethereum_tx_id, erc721.log_index ORDER BY 1) AS rn
+    FROM history_erc721transfer erc721
+    JOIN history_saferelevanttransaction srt ON srt.safe = $1 AND srt.ethereum_tx_id = erc721.ethereum_tx_id
+    WHERE (erc721._from = $1 OR erc721."to" = $1)
+      AND ($2::timestamptz IS NULL OR erc721."timestamp" >= $2)
+      AND ($3::timestamptz IS NULL OR erc721."timestamp" <= $3)
+
+    UNION ALL
+
+    SELECT itx.ethereum_tx_id, NULL, itx.trace_address,
+        ROW_NUMBER() OVER (PARTITION BY itx.ethereum_tx_id, itx.trace_address ORDER BY 1) AS rn
+    FROM history_internaltx itx
+    JOIN history_saferelevanttransaction srt ON srt.safe = $1 AND srt.ethereum_tx_id = itx.ethereum_tx_id
+    WHERE (itx._from = $1 OR itx."to" = $1)
+      AND itx.call_type = 0 AND itx.value > 0
+      AND ($2::timestamptz IS NULL OR itx."timestamp" >= $2)
+      AND ($3::timestamptz IS NULL OR itx."timestamp" <= $3)
+)
+SELECT COUNT(*) as count FROM export WHERE rn = 1
+    "#;
+
+    // Run count + data queries in parallel
+    let count_fut = sqlx::query_scalar::<_, i64>(count_sql)
+        .bind(&safe_addr)
+        .bind(date_gte)
+        .bind(date_lte)
+        .fetch_one(&*state.db);
+
+    let data_sql = format!("{sql}\nLIMIT $4 OFFSET $5");
+    let rows_fut = sqlx::query_as::<_, ExportRow>(&data_sql)
+        .bind(&safe_addr)
+        .bind(date_gte)
+        .bind(date_lte)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&*state.db);
+
+    let (count_res, rows_res) = tokio::join!(count_fut, rows_fut);
+
+    let count = match count_res {
+        Ok(c) => c,
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    let rows = match rows_res {
+        Ok(r) => r,
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
+    };
+
+    let safe_hex = to_checksum_hex(&safe_addr);
+    let results: Vec<ExportTransactionResponse> = rows
+        .iter()
+        .map(|r| {
+            let tx_hash_hex: String =
+                r.transaction_hash.iter().map(|b| format!("{b:02x}")).collect();
+            ExportTransactionResponse {
+                safe: safe_hex.clone(),
+                from_addr: to_checksum_hex(&r.from_addr),
+                to: to_checksum_hex(&r.to_addr),
+                amount: r.amount.clone(),
+                asset_type: r.asset_type.clone(),
+                asset_address: r.asset_address.as_ref().map(|a| to_checksum_hex(a)),
+                asset_symbol: r.asset_symbol.clone(),
+                asset_decimals: r.asset_decimals,
+                proposer_address: r.proposer_address.as_ref().map(|a| to_checksum_hex(a)),
+                proposed_at: fmt_dt_opt(&r.proposed_at),
+                executor_address: r.executor_address.as_ref().map(|a| to_checksum_hex(a)),
+                executed_at: fmt_dt_opt(&r.executed_at),
+                note: r.note.clone(),
+                transaction_hash: format!("0x{tx_hash_hex}"),
+                contract_address: r.contract_address.as_ref().map(|a| to_checksum_hex(a)),
+                nonce: r.nonce.map(|n| n.to_string()),
+            }
+        })
+        .collect();
+
+    let base_url = format!("/api/v1/safes/{safe_hex}/export/");
+    let page = Page::new(count, results, limit, offset, &base_url);
+
+    (StatusCode::OK, Json(page)).into_response()
 }
 
 #[cfg(test)]

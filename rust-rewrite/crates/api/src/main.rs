@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 
 use common::events::EventPublisher;
 use common::logging::init_logging;
+use common::view_cache::ViewCache;
 use common::AppConfig;
 use tokio::net::TcpListener;
 use tracing::info;
@@ -60,9 +61,29 @@ async fn main() -> anyhow::Result<()> {
         .await?
     };
 
+    // Initialize view cache if timeout > 0
+    let view_cache = if config.cache_view_default_timeout > 0 {
+        match common::redis_client::create_redis(&config).await {
+            Ok(redis_conn) => {
+                info!(
+                    "View cache enabled (timeout={}s)",
+                    config.cache_view_default_timeout
+                );
+                Some(ViewCache::new(redis_conn, config.cache_view_default_timeout))
+            }
+            Err(e) => {
+                tracing::warn!("Failed to connect to Redis for view cache: {e}. Caching disabled.");
+                None
+            }
+        }
+    } else {
+        info!("View cache disabled (CACHE_VIEW_DEFAULT_TIMEOUT=0)");
+        None
+    };
+
     let metrics_handle = middleware::metrics::setup_prometheus();
 
-    let app_state = state::AppState::new(db, config, event_publisher, metrics_handle);
+    let app_state = state::AppState::new(db, config, event_publisher, view_cache, metrics_handle);
 
     let app = routes::router().with_state(app_state);
 

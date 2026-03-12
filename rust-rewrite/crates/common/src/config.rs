@@ -103,6 +103,19 @@ pub struct AppConfig {
     /// Django: `DISABLE_CREATION_MULTISIG_TRANSACTIONS_WITH_DELEGATE_CALL_OPERATION` (default false).
     pub disable_delegate_call_operations: bool,
 
+    // ── HTTP caching ─────────────────────────────────────────────────
+    /// Default Cache-Control max-age for GET responses (seconds).
+    /// Set to 0 to disable HTTP caching. Env: `CACHE_PAGE_DEFAULT_TIMEOUT` (default 15).
+    pub cache_page_default_timeout: u64,
+
+    // ── View caching (Redis) ────────────────────────────────────────
+    /// Default timeout for Redis view caching (seconds). 0 = disabled.
+    /// Django: `CACHE_VIEW_DEFAULT_TIMEOUT` (default 0).
+    pub cache_view_default_timeout: u64,
+    /// Timeout for all-transactions view cache (seconds).
+    /// Django: `CACHE_ALL_TXS_VIEW` (default 600 = 10 min).
+    pub cache_all_txs_view_timeout: u64,
+
     // ── Sharding ────────────────────────────────────────────────────────
     /// Shard ID for this worker instance (0-based).
     /// Env: `WORKER_SHARD_ID` (default: 0).
@@ -257,6 +270,13 @@ impl AppConfig {
                 .map(|v| parse_bool(&v))
                 .unwrap_or(false);
 
+        // ── HTTP caching ──────────────────────────────────────────────
+        let cache_page_default_timeout = parse_env_u64("CACHE_PAGE_DEFAULT_TIMEOUT", 15);
+
+        // ── View caching (Redis) ─────────────────────────────────────
+        let cache_view_default_timeout = parse_env_u64("CACHE_VIEW_DEFAULT_TIMEOUT", 0);
+        let cache_all_txs_view_timeout = parse_env_u64("CACHE_ALL_TXS_VIEW", 600);
+
         // ── Sharding ──────────────────────────────────────────────────────
         let worker_shard_id = parse_env_u64("WORKER_SHARD_ID", 0);
         let total_shards = parse_env_u64("TOTAL_SHARDS", 1);
@@ -305,6 +325,9 @@ impl AppConfig {
             enable_analytics,
             banned_eoas,
             disable_delegate_call_operations,
+            cache_page_default_timeout,
+            cache_view_default_timeout,
+            cache_all_txs_view_timeout,
             worker_shard_id,
             total_shards,
             shard_initial_batch,
@@ -354,6 +377,9 @@ impl AppConfig {
             enable_analytics: false,
             banned_eoas: vec![],
             disable_delegate_call_operations: false,
+            cache_page_default_timeout: 15,
+            cache_view_default_timeout: 0,
+            cache_all_txs_view_timeout: 600,
             worker_shard_id: 0,
             total_shards: 1,
             shard_initial_batch: 2000,

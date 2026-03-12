@@ -284,6 +284,11 @@ impl BlockRangeConfig {
         // The helper takes the upper half, the behind shard keeps the lower half.
         let midpoint = (behind_shard_block + behind_shard_end) / 2;
 
+        // If helper_cursor is outside this target shard's range, ignore it —
+        // it's stale from helping a different shard (helper cursors are stored
+        // per-worker, not per-target-shard).
+        let helper_cursor = if helper_cursor > behind_shard_end { 0 } else { helper_cursor };
+
         // If helper_cursor is already past midpoint, continue from cursor.
         // Otherwise, (re)start from midpoint — this handles first call and the
         // case where the behind shard caught up past a stale helper cursor.
@@ -1112,5 +1117,29 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.work_stealing_range(0, 4999, 10000, 0, 2).is_none());
+    }
+
+    #[test]
+    fn test_work_stealing_stale_cursor_from_different_target() {
+        // Bug fix: helper cursor was set while helping shard 3 (~32.5M),
+        // then target switches to shard 1 (end ~32.5M). The stale cursor
+        // exceeds the new target's shard_end, so it should be reset.
+        //
+        // 4 shards over 65M blocks. Shard 1 range: [16250000, 32499999].
+        // behind_shard=1 at block 22M, helper_cursor=32550000 (stale from shard 3).
+        let cfg = BlockRangeConfig {
+            block_process_limit: 50000,
+            confirmations: 0,
+            ..Default::default()
+        };
+        // Without the fix, from = 32550001 > shard_end 32499999 → None (bug).
+        // With the fix, stale cursor is reset, midpoint = (22M + 32.5M)/2 = ~27.25M.
+        let result = cfg.work_stealing_range(32_550_000, 22_000_000, 65_000_000, 1, 4);
+        assert!(result.is_some());
+        let (from, to) = result.unwrap();
+        // midpoint = (22000000 + 32499999) / 2 = 27249999
+        // from = 27249999 + 1 = 27250000
+        assert_eq!(from, 27_250_000);
+        assert_eq!(to, 27_299_999); // 27250000 + 50000 - 1
     }
 }

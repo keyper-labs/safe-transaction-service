@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -21,6 +21,7 @@ use common::repositories::{
     multisig_transaction::{MultisigTransactionRepo, MultisigTxQueryFilter, validate_ordering},
     safe_last_status::SafeLastStatusRepo,
 };
+use common::view_cache::{build_query_key, invalidate_multisig_cache, MULTISIG_TX_CACHE_TAG};
 
 // ── Response types ───────────────────────────────────────────────────────────
 
@@ -396,6 +397,7 @@ pub fn build_multisig_response(
 pub async fn list_multisig_txs(
     State(state): State<AppState>,
     Path(address): Path<String>,
+    RawQuery(raw_query): RawQuery,
     Query(filters): Query<MultisigTxFilters>,
 ) -> impl IntoResponse {
     let addr_bytes = match parse_address(&address) {
@@ -409,6 +411,16 @@ pub async fn list_multisig_txs(
             .into_response()
         }
     };
+
+    // Check view cache
+    let query_key = build_query_key(raw_query.as_deref());
+    if let Some(ref vc) = state.view_cache {
+        if let Some(cached) = vc.get(MULTISIG_TX_CACHE_TAG, &address, &query_key).await {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cached) {
+                return (StatusCode::OK, Json(val)).into_response();
+            }
+        }
+    }
 
     let limit = filters.limit.unwrap_or(100).min(200).max(1);
     let offset = filters.offset.unwrap_or(0).max(0);
@@ -500,6 +512,16 @@ pub async fn list_multisig_txs(
 
     let base_url = format!("/api/v1/safes/{}/multisig-transactions/", address);
     let page = Page::new(count, results, limit, offset, &base_url);
+
+    // Store in view cache
+    if let Some(ref vc) = state.view_cache {
+        if let Ok(json_str) = serde_json::to_string(&page) {
+            if let Err(e) = vc.set(MULTISIG_TX_CACHE_TAG, &address, &query_key, &json_str).await {
+                tracing::warn!("Failed to set view cache for multisig txs: {e}");
+            }
+        }
+    }
+
     (StatusCode::OK, Json(page)).into_response()
 }
 
@@ -805,7 +827,13 @@ pub async fn propose_multisig_tx(
 
     let repo = MultisigTransactionRepo { pool: &state.db };
     match repo.insert(&tx).await {
-        Ok(_) => StatusCode::CREATED.into_response(),
+        Ok(_) => {
+            // Invalidate cached multisig tx views for this Safe address
+            if let Some(ref vc) = state.view_cache {
+                invalidate_multisig_cache(vc, &address).await;
+            }
+            StatusCode::CREATED.into_response()
+        }
         Err(e) => ApiError::internal(&e.to_string()).into_response(),
     }
 }
@@ -932,7 +960,14 @@ pub async fn add_confirmation(
         .insert(&owner_bytes, &hash_bytes, &sig_bytes, 2)
         .await
     {
-        Ok(_) => StatusCode::CREATED.into_response(),
+        Ok(_) => {
+            // Invalidate cached multisig tx views for this Safe address
+            if let Some(ref vc) = state.view_cache {
+                let safe_addr_hex = to_checksum_hex(&tx.safe);
+                invalidate_multisig_cache(vc, &safe_addr_hex).await;
+            }
+            StatusCode::CREATED.into_response()
+        }
         Err(e) => ApiError::internal(&e.to_string()).into_response(),
     }
 }
@@ -1066,6 +1101,69 @@ pub async fn delete_multisig_tx(
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => ApiError::internal(&e.to_string()).into_response(),
     }
+}
+
+// ── Estimation endpoint ─────────────────────────────────────────────────────
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EstimationRequest {
+    pub to: Option<String>,
+    pub value: Option<String>,
+    pub data: Option<String>,
+    pub operation: Option<i16>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EstimationResponse {
+    pub safe_tx_gas: String,
+}
+
+/// Estimate `safeTxGas` for a multisig transaction.
+///
+/// On L2 networks this always returns `"0"` (gas estimation is only meaningful
+/// for Safe contracts < 1.3.0 on L1).  This stub ensures API parity with
+/// Django's `SafeMultisigTransactionEstimateView`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/safes/{address}/multisig-transactions/estimations/",
+    tag = "multisig-transactions",
+    responses(
+        (status = 200, description = "Estimated safeTxGas", body = EstimationResponse),
+        (status = 422, description = "Invalid address"),
+    )
+)]
+pub async fn estimate_multisig_tx(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+    Json(_body): Json<EstimationRequest>,
+) -> impl IntoResponse {
+    let _safe_addr = match parse_address(&address) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+
+    // On L2 networks, safeTxGas estimation is always 0
+    if state.config.eth_l2_network {
+        return (
+            StatusCode::OK,
+            Json(EstimationResponse {
+                safe_tx_gas: "0".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    // L1 estimation would require calling the Safe contract's requiredTxGas()
+    // via eth_call. For now, return 0 as a safe default.
+    (
+        StatusCode::OK,
+        Json(EstimationResponse {
+            safe_tx_gas: "0".to_string(),
+        }),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
