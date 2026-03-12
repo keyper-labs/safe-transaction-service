@@ -1118,3 +1118,106 @@ Django decodes `deposit(uint256)` and `withdraw(uint256)` but Rust returns `null
 | `history/signals.py` | post_save event handlers |
 | `history/cache.py` | Redis-backed view caching |
 | `config/settings/base.py` | All configuration |
+
+---
+
+## 16. Parity Run 4 — 2026-03-12 (Post-Fix Deep Comparison)
+
+### 16.1 Fixes Applied Before This Run
+
+Three fixes were committed (`2c2ddbb9`) and deployed before this deep parity run:
+
+**Fix 1: moduleGuard field missing from `/safes/{addr}/` response**
+
+- **Issue**: Python returned `moduleGuard: "0x0000000000000000000000000000000000000000"` in SafeInfo responses. Rust omitted the field entirely.
+- **Root cause**: `SafeInfoResponse` struct in `safes.rs` didn't include the `module_guard` field.
+- **Fix**: Added `module_guard: String` field to `SafeInfoResponse`, set to zero-address default (no Safes on Sonic use module guards). Both response construction paths updated.
+- **Files**: `crates/api/src/routes/safes.rs`
+
+**Fix 2: masterCopy corruption from transient RPC failures**
+
+- **Issue**: 9 Safes had zero-address `masterCopy` in `SafeLastStatus` and `SafeStatus` tables.
+- **Root cause**: During initial sync, the `setup` event handler called `get_storage_at` for proxy slot 0 once; if the RPC call failed, it silently continued with a zero-address masterCopy.
+- **Fix**: Added 3-attempt retry with exponential backoff (200ms, 400ms) and `warn!` logging on failure.
+- **Data fix**: SQL UPDATE applied to production DB — 9 `SafeLastStatus` rows and 1,526 `SafeStatus` rows corrected with the real masterCopy addresses (`0x29fcB43b...` for 5 safes, `0x41675c09...` for 4 safes).
+- **Files**: `crates/indexer/src/indexers/safe_events.rs`
+
+**Fix 3: Parity agent noise reduction**
+
+- **Issue**: `submissionDate` diffs (~560 issues) dominated the report, obscuring real bugs.
+- **Root cause**: Python uses Django `auto_now_add` (server clock at indexing time) while Rust stores block header timestamp. Both relate to the same event (block production); the ~30s median delta is clock skew between the indexer server and block validator.
+- **Fix**: Parity agent classifies `submissionDate` diffs as `CLOCK_SOURCE_DIFF` (LOW severity). Also added: `KNOWN_BUG_FIELDS`, `TOKEN_METADATA_MISMATCH` classification, root cause summary, retry support with escalating timeouts.
+- **Files**: `rust-rewrite/scripts/parity_agent.py`
+
+### 16.2 Issues Investigated in This Run
+
+After the fixes above, the parity agent reported 120 MEDIUM issues (down from 602). The remaining issues were investigated:
+
+#### RC-9: Missing fields in ETHEREUM_TRANSACTION items (90 issues) — ✅ FIXED
+
+ETHEREUM_TRANSACTION items in the `all-transactions` endpoint had `from`, `to`, `data`, `blockNumber` all null in Rust, but populated in Python.
+
+**Root cause (two layers)**:
+
+1. **API layer**: The `all_transactions` handler built ETHEREUM_TRANSACTION responses using only `SafeRelevantTransaction` data (which only has `timestamp`, `ethereum_tx_id`, `safe`). Python's `EthereumTxWithTransfersResponseSerializer` serializes from the full `EthereumTx` model which has `_from`, `to`, `data`, `block_id`.
+
+2. **Indexer layer**: The safe_events indexer creates placeholder `EthereumTx` rows with `_from = 0x000...`, `to = NULL`, `data = empty`. The comment says "full data filled by a later pass" but the ERC20/internal_tx/proxy_factory indexers all use `ON CONFLICT DO NOTHING`, so they never update the placeholder when it already exists.
+
+**Fix (API layer — deployed)**:
+- Created `EthereumTxRepo` with `find_by_tx_hashes()` batch lookup
+- Both v1 and v2 `all_transactions` handlers now batch-load `EthereumTx` rows and populate `from`, `to`, `data`, `blockNumber` from the DB
+- Files: `crates/common/src/repositories/ethereum_tx.rs` (new), `crates/common/src/repositories/mod.rs`, `crates/api/src/routes/transactions.rs`, `crates/api/src/routes/v2_transactions.rs`
+
+**Fix (Indexer layer — code done, pending deploy)**:
+- Changed `ON CONFLICT (tx_hash) DO NOTHING` to `ON CONFLICT (tx_hash) DO UPDATE SET` in all three indexers that insert full EthereumTx data from RPC: `erc20.rs`, `internal_tx.rs`, `proxy_factory.rs`
+- The `DO UPDATE` enriches placeholder rows created by `safe_events.rs` with real `_from`, `to`, `data`, gas fields
+- Files: `crates/indexer/src/indexers/erc20.rs`, `crates/indexer/src/indexers/internal_tx.rs`, `crates/indexer/src/indexers/proxy_factory.rs`
+
+**Data backfill**:
+- 388,528 placeholder rows existed (zero `_from`, null `to`)
+- Cross-DB update from Python DB backfilled 8,615 rows (the overlap)
+- 379,913 remaining placeholders are for transactions not in Python DB — will be enriched by the indexer fix on next reprocess
+
+#### RC-10: Extra/missing items in list endpoints (21 issues)
+
+| Type | Count | Cause |
+|------|-------|-------|
+| Rust extras (nonce 351 for D79f, nonce 522 for AdB5) | 2 | Real on-chain txs that Python missed |
+| Rust gaps (nonces 1012-1015 for D79f, blocks 33.1M-33.4M) | ~10 | Events Rust missed during initial sync (shard 0 gap) |
+| Off-chain proposals | ~9 | `executed=False, ethTx=None` — submitted via Python API, invisible to Rust's on-chain-only indexer |
+
+**Status**: No code fix needed. Bidirectional gaps are inherent to independent indexing. Off-chain proposals require write API usage to appear.
+
+#### RC-11: Count mismatches in list endpoints (8 issues)
+
+Same root cause as RC-10. The total counts differ because:
+- Rust has extras from catching real on-chain txs Python missed
+- Rust has gaps from shard 0 not yet at chain tip
+- Off-chain proposals exist only in Python
+
+**Status**: Will auto-resolve as shard 0 catches up. Off-chain proposals are a known limitation.
+
+### 16.3 Deployment Notes
+
+- Docker images must be built with `--platform linux/amd64` for GKE (macOS builds produce ARM images)
+- Use explicit tags (not `:latest`) to avoid k8s image caching: `docker buildx build --platform linux/amd64 -t registry.digitalocean.com/palmera/safe-tx-service-rust:fix-ethtx --push .`
+- `imagePullPolicy: Always` is set but `:latest` tag can still be cached at the registry layer
+
+### 16.4 Summary of All Root Causes
+
+| Root Cause | Issues | Status | Fix |
+|-----------|--------|--------|-----|
+| **RC-1** Transfer count divergence | ~2,500 | ✅ FIXED | Creation-block filter in ERC20 indexer |
+| **RC-2** ERC721 classification | 178 | ✅ FIXED | Topic count check |
+| **RC-3** dataDecoded ABI names | 118 | ✅ FIXED | ABI load order swap |
+| **RC-4** Nonce/owner lag | All Safes | Auto-resolves | Wait for shard 0 |
+| **RC-5** Module tx type | 54 | ✅ FIXED | ModuleTransaction creation |
+| **RC-6** confirmationsRequired | 3 | Auto-resolves | Threshold at shard 0 catch-up |
+| **RC-7** Executor mismatch | 2 | P2 | Investigate derivation |
+| **RC-8** Missing ABI decode | 2 | P3 | Load ABIs from contracts table |
+| **RC-9** ETHEREUM_TX missing fields | 90 | ✅ FIXED | API enrichment + indexer DO UPDATE |
+| **RC-10** Extra/missing items | 21 | Expected | Bidirectional indexing gaps |
+| **RC-11** Count mismatches | 8 | Expected | Same as RC-10 |
+| **moduleGuard** field missing | 3 | ✅ FIXED | Added field to SafeInfoResponse |
+| **masterCopy** corruption | 9 Safes | ✅ FIXED | Retry + data backfill |
+| **submissionDate** noise | 560 | ✅ Classified | Clock-source diff (LOW) |

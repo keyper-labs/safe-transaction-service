@@ -771,6 +771,12 @@ pub async fn all_transactions_v2(
             .push(crate::routes::transactions::transfer_row_to_response_with_token(row, ti));
     }
 
+    // Batch-load EthereumTx rows for populating ETHEREUM_TRANSACTION fields
+    let eth_tx_repo = common::repositories::ethereum_tx::EthereumTxRepo { pool: &state.db };
+    let eth_txs = eth_tx_repo.find_by_tx_hashes(&tx_ids).await.unwrap_or_default();
+    let eth_tx_by_hash: std::collections::HashMap<Vec<u8>, common::models::ethereum_tx::EthereumTx> =
+        eth_txs.into_iter().map(|etx| (etx.tx_hash.clone(), etx)).collect();
+
     let conf_repo = MultisigConfirmationRepo { pool: &state.db };
 
     let mut results: Vec<AllTxItemV2> = Vec::new();
@@ -852,20 +858,21 @@ pub async fn all_transactions_v2(
             continue;
         }
 
-        // Fallback: plain Ethereum transaction
+        // Fallback: plain Ethereum transaction — enrich from history_ethereumtx
         let tx_hash_hex: String = item
             .ethereum_tx_id
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
+        let etx = eth_tx_by_hash.get(&item.ethereum_tx_id);
         results.push(AllTxItemV2::Ethereum(
             crate::routes::transactions::EthereumTxWithTransfersResponse {
                 execution_date: item.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                from_addr: None,
-                to: None,
-                data: None,
+                from_addr: etx.and_then(|e| e._from.as_ref().map(|a| to_checksum_hex(a))),
+                to: etx.and_then(|e| e.to.as_ref().map(|a| to_checksum_hex(a))),
+                data: etx.and_then(|e| e.data.as_ref().map(|d| format!("0x{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>()))),
                 tx_hash: Some(format!("0x{tx_hash_hex}")),
-                block_number: None,
+                block_number: etx.and_then(|e| e.block_id),
                 transfers: item_transfers,
                 tx_type: "ETHEREUM_TRANSACTION".to_string(),
             },

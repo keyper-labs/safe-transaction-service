@@ -281,6 +281,24 @@ impl TxProcessorService {
                         // next batch will see has_prior_status=true and won't skip
                         // all remaining events.
                         if decoded.function_name == "setup" {
+                            // Safety net: ensure SafeContract exists for this Safe.
+                            // Mirrors Django's TxProcessor which calls
+                            // SafeContract.objects.create() if it doesn't exist
+                            // (tx_processor.py:496). This catches any Safe that was
+                            // discovered via events but not yet registered.
+                            if let Err(e) = ensure_safe_contract(
+                                &self.pool,
+                                safe_address,
+                                decoded.internal_tx_id,
+                            ).await {
+                                warn!(
+                                    safe = %safe_hex,
+                                    itx_id = decoded.internal_tx_id,
+                                    error = %e,
+                                    "failed to ensure SafeContract on setup"
+                                );
+                            }
+
                             let setup_status = safe_last_status_from_state(
                                 &state, decoded.internal_tx_id,
                             );
@@ -509,6 +527,50 @@ pub fn is_version_breaking_signatures(old_version: &str, new_version: &str) -> b
 }
 
 // ─── SafeStatus / SafeRelevantTransaction persistence ────────────────────────
+
+/// Ensure a `history_safecontract` row exists for the given Safe address.
+///
+/// Mirrors Django's TxProcessor which calls `SafeContract.objects.create()` when
+/// processing a `setup` event for an unregistered Safe (tx_processor.py:496).
+/// Uses ON CONFLICT DO NOTHING so it's safe to call for already-registered Safes.
+async fn ensure_safe_contract(
+    pool: &sqlx::PgPool,
+    safe_address: &[u8],
+    internal_tx_id: i64,
+) -> Result<(), AppError> {
+    // Get the ethereum_tx_id (tx_hash bytes) from the InternalTx that this
+    // decoded event belongs to.
+    let tx_hash: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT ethereum_tx_id FROM history_internaltx WHERE id = $1",
+    )
+    .bind(internal_tx_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::Database)?
+    .flatten();
+
+    let tx_hash = tx_hash.unwrap_or_default();
+
+    let result = sqlx::query(
+        r#"INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned)
+           VALUES ($1, $2, NOW(), false)
+           ON CONFLICT (address) DO NOTHING"#,
+    )
+    .bind(safe_address)
+    .bind(&tx_hash)
+    .execute(pool)
+    .await
+    .map_err(AppError::Database)?;
+
+    if result.rows_affected() > 0 {
+        info!(
+            safe = hex_addr(safe_address),
+            "TxProcessor: created SafeContract on setup (safety net)"
+        );
+    }
+
+    Ok(())
+}
 
 /// Insert a `history_safestatus` row capturing the Safe state at this internal tx.
 ///

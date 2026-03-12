@@ -887,11 +887,13 @@ mod tests {
             modules: vec![],
             fallback_handler: "0x0000000000000000000000000000000000000000".to_string(),
             guard: "0x0000000000000000000000000000000000000000".to_string(),
+            module_guard: "0x0000000000000000000000000000000000000000".to_string(),
             version: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"masterCopy\""));
         assert!(json.contains("\"fallbackHandler\""));
+        assert!(json.contains("\"moduleGuard\""));
         assert!(json.contains("\"address\""));
     }
 

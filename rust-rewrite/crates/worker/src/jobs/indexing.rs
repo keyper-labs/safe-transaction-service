@@ -117,11 +117,31 @@ pub async fn index_safe_events(
         };
 
         // Use the in-memory cache for Safe addresses (incremental refresh).
-        let addresses: Vec<String> = state
+        let mut addresses: Vec<String> = state
             .safe_address_cache
             .get_hex_addresses(&state.pool)
             .await
             .map_err(|e| format!("failed to fetch Safe addresses: {e}"))?;
+
+        // Also include ProxyFactory addresses so we catch ProxyCreation events.
+        // This mirrors Django's SafeEventsIndexer which monitors both Safe
+        // addresses and factory addresses (via IGNORE_ADDRESSES_ON_LOG_FILTER=True,
+        // which effectively includes all addresses including factories).
+        let factory_addresses: Vec<String> = sqlx::query_scalar(
+            "SELECT encode(address, 'hex') FROM history_proxyfactory WHERE tx_block_number IS NOT NULL LIMIT 100",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|hex: String| format!("0x{hex}"))
+        .collect();
+
+        for fa in &factory_addresses {
+            if !addresses.contains(fa) {
+                addresses.push(fa.clone());
+            }
+        }
 
         if addresses.is_empty() {
             tracing::debug!("index_safe_events: no Safe contracts to index");

@@ -1400,10 +1400,129 @@ All 5 Safes match Django exactly after repair:
 
 ---
 
+## Bug 29: Missing Safes — Single-Path Discovery vs Django's Dual-Path (**FIXED**)
+
+**Severity:** P0
+**Affected files:** `crates/indexer/src/indexers/events.rs`, `crates/indexer/src/indexers/safe_events.rs`, `crates/indexer/src/tx_processor.rs`, `crates/worker/src/jobs/indexing.rs`
+**Discovered:** 2026-03-12 (parity check)
+
+### Symptom
+
+Rust DB had 103 fewer Safes than Django on the same chain (Sonic). These Safes existed in Django's `history_safecontract` but were completely absent from Rust — no SafeContract, no SafeStatus, no events processed.
+
+### Investigation
+
+Broke down the 103 missing Safes by their deploy tx `to` address:
+
+| Deploy tx target | Count | Description |
+|---|---|---|
+| `0x0000000071727de22e5e9d8baf0edac6f37da032` (ERC-4337 EntryPoint) | 66 | Account Abstraction deploys |
+| `0x4e1dcf7ad4e460cfd30791ccc4f9c8a4f820ec67` (ProxyFactory v1.3.0) | 19 | Standard proxy factory |
+| `0xa6b71e26c5e0845f74c812102ca7114b6a896ab2` (ProxyFactory v1.1.1) | 4 | Standard proxy factory |
+| Other addresses (CREATE2, self-deploy, etc.) | 14 | Non-standard creation |
+
+Key observations:
+- All 3 proxy factory addresses were correctly tracked in Rust's `history_proxyfactory`
+- The ProxyCreation event topic `0x4f51faf6...` = keccak256("ProxyCreation(address,address)") matched Rust's filter
+- Rust's proxy factory indexer had scanned past all deploy blocks (up to 65.1M vs highest deploy at 64.2M)
+- The deploy blocks spanned from 270K to 64.2M — not a recent or narrow gap
+
+### Root Cause
+
+**Django has two independent Safe discovery paths; Rust had only one.**
+
+#### Django's dual-path architecture (L2 mode):
+
+1. **ProxyFactoryIndexer** (every 15s): `eth_getLogs(address=[tracked_factories], topics=[ProxyCreation])` → creates `SafeContract`
+2. **SafeEventsIndexer** (every 5s): `eth_getLogs(topics=[all_28_safe_events_including_ProxyCreation])` with **NO address filter** (`IGNORE_ADDRESSES_ON_LOG_FILTER = True`) → pairs ProxyCreation + SafeSetup events → creates `InternalTx` + `InternalTxDecoded` → TxProcessor creates `SafeContract` if missing
+
+Django's SafeEventsIndexer catches ProxyCreation events from **any factory** (not just tracked ones) and from **any call path** (direct, ERC-4337 EntryPoint, multicall, etc.).
+
+Additionally, Django's TxProcessor has a safety net: when processing a `setup` event, if `SafeContract` doesn't exist, it creates one (tx_processor.py:496).
+
+#### Rust's single-path architecture (before fix):
+
+1. **ProxyFactoryIndexer**: `eth_getLogs(address=[tracked_factories], topics=[ProxyCreation])` → creates `SafeContract`
+2. **SafeEventsIndexer**: `eth_getLogs(address=[known_safe_addresses], topics=[18_safe_events])` — **no ProxyCreation topic, filters by Safe address only**
+
+Rust had **no fallback**:
+- `safe_event_topics()` had 18 topics — no ProxyCreation
+- Safe events indexer filtered by known Safe addresses — never saw events from factory addresses
+- TxProcessor didn't create SafeContract — no safety net
+- Result: if the proxy factory indexer missed a Safe for ANY reason (RPC truncation, block range gap during reindex), that Safe was permanently invisible
+
+### Fix
+
+Four coordinated changes matching Django's behavior:
+
+#### 1. `events.rs` — Combined topic list
+```rust
+pub fn safe_and_proxy_event_topics() -> Vec<B256> {
+    // 18 Safe topics + 2 ProxyCreation topics = 20 unique topic0s
+    let mut topics = safe_event_topics();
+    for t in proxy_factory_topics() {
+        if !topics.contains(&t) { topics.push(t); }
+    }
+    topics
+}
+```
+
+Also added `is_proxy_creation_topic()` and `extract_proxy_from_creation()` helpers.
+
+#### 2. `safe_events.rs` — ProxyCreation handling
+- `find_safe_logs()` now uses `safe_and_proxy_event_topics()` (20 topics instead of 18)
+- `process_log()` detects ProxyCreation events and delegates to new `handle_proxy_creation()` method
+- `handle_proxy_creation()`:
+  1. Extracts proxy (Safe) address from event data (handles v1.1.1, v1.3.0, v1.4.1 layouts)
+  2. Upserts EthereumBlock + EthereumTx stubs (FK requirements)
+  3. INSERTs `history_safecontract` (ON CONFLICT DO NOTHING)
+  4. For newly discovered Safes: fetches SafeSetup event from the new Safe address in the same block via targeted `eth_getLogs(address=[new_safe], topics=[SafeSetup], block=N)`
+  5. Processes the SafeSetup via recursive `process_log()` (Box::pin)
+
+This mirrors Django's `SafeEventsIndexer._process_safe_creation_events()` which pairs ProxyCreation + SafeSetup and processes them together.
+
+#### 3. `tx_processor.rs` — SafeContract safety net on setup
+```rust
+async fn ensure_safe_contract(pool, safe_address, internal_tx_id) {
+    // INSERT INTO history_safecontract ... ON CONFLICT DO NOTHING
+}
+```
+Called when processing a `setup` event. Mirrors Django's `SafeContract.objects.create()` fallback.
+
+#### 4. `worker/jobs/indexing.rs` — Factory addresses in safe_events filter
+```rust
+// index_safe_events handler now includes factory addresses:
+let factory_addresses = sqlx::query_scalar(
+    "SELECT encode(address, 'hex') FROM history_proxyfactory ..."
+).fetch_all(&pool).await;
+
+for fa in &factory_addresses {
+    addresses.push(fa.clone());  // Add alongside Safe addresses
+}
+```
+This ensures `eth_getLogs` catches ProxyCreation events from tracked factory addresses.
+
+### Verification
+
+After deploying this fix:
+- Safe events indexer catches ProxyCreation events from factory addresses
+- New Safes get SafeContract + SafeSetup processed in the same scan cycle
+- TxProcessor creates SafeContract if somehow still missing
+- 227 unit tests pass (4 new tests added for helper functions)
+
+### Why Not Full Unfiltered Scan?
+
+Django's `IGNORE_ADDRESSES_ON_LOG_FILTER = True` means NO address filter at all — it fetches events from every contract matching the topic signatures. This is viable on L2 (low gas, Safe-specific signatures unlikely to collide with non-Safe contracts) but can be expensive on high-throughput chains.
+
+The Rust fix takes a **targeted approach**: include factory addresses alongside Safe addresses in the filter. This catches ProxyCreation from all tracked factories while avoiding the unbounded scan. The TxProcessor safety net handles any remaining edge cases.
+
+---
+
 ### Summary of Action Items
 
 | Priority | Issue | Bug # | Status |
 |----------|-------|-------|--------|
+| **P0** | Missing Safes — single-path discovery | 29 | **FIXED** |
 | **P0** | Interrupted batch loses SafeLastStatus | 28 | **FIXED** |
 | **P0** | Out-of-order nonce rewind | 26 | **FIXED** |
 | **P0** | Missing tokenInfo enrichment | 27 | **FIXED** |

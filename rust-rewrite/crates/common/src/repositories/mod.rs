@@ -1,6 +1,7 @@
 pub mod account_abstraction;
 pub mod contract;
 pub mod delegate;
+pub mod ethereum_tx;
 pub mod indexing;
 pub mod indexing_status;
 pub mod internal_tx_decoded;

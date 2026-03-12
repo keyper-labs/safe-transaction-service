@@ -173,6 +173,77 @@ pub fn proxy_factory_topics() -> Vec<B256> {
     ]
 }
 
+/// Returns all Safe event topics PLUS ProxyCreation topics.
+///
+/// This is used by the Safe events indexer when it also monitors factory
+/// addresses for ProxyCreation events — matching Django's SafeEventsIndexer
+/// which includes ProxyCreation in its `events_to_listen`.
+pub fn safe_and_proxy_event_topics() -> Vec<B256> {
+    let mut topics = safe_event_topics();
+    for t in proxy_factory_topics() {
+        if !topics.contains(&t) {
+            topics.push(t);
+        }
+    }
+    topics
+}
+
+/// Returns `true` if the given topic0 matches a ProxyCreation event.
+pub fn is_proxy_creation_topic(topic0: &str) -> bool {
+    let Some(bytes) = hex_to_b256(topic0) else {
+        return false;
+    };
+    let b = B256::from(bytes);
+    b == ProxyCreationV111::SIGNATURE_HASH || b == ProxyCreationV130::SIGNATURE_HASH
+}
+
+/// Extract the new proxy (Safe) address from a ProxyCreation log.
+///
+/// Handles:
+///   v1.1.1: proxy in data[0..32]
+///   v1.3.0: proxy in data[0..32], singleton in data[32..64]
+///   v1.4.1: proxy in topics[1], singleton in data[0..32]
+///
+/// Returns `(proxy_address_20bytes, singleton_20bytes_or_none)`.
+pub fn extract_proxy_from_creation(log: &EthLog) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let topic0_hex = log.topics.first()?;
+    let topic0_bytes = hex_to_b256(topic0_hex)?;
+    let topic0 = B256::from(topic0_bytes);
+
+    let data_hex = log.data.strip_prefix("0x").unwrap_or(&log.data);
+
+    if topic0 == ProxyCreationV111::SIGNATURE_HASH {
+        // v1.1.1: proxy is the only data word (32 bytes = 64 hex chars)
+        if data_hex.len() >= 64 {
+            let proxy = hex_to_bytes(&format!("0x{}", &data_hex[24..64]))?;
+            Some((proxy, None))
+        } else {
+            None
+        }
+    } else if topic0 == ProxyCreationV130::SIGNATURE_HASH {
+        if data_hex.len() >= 128 {
+            // v1.3.0: proxy in data[0], singleton in data[1]
+            let proxy = hex_to_bytes(&format!("0x{}", &data_hex[24..64]))?;
+            let singleton = hex_to_bytes(&format!("0x{}", &data_hex[88..128]))?;
+            Some((proxy, Some(singleton)))
+        } else if data_hex.len() >= 64 && log.topics.len() >= 2 {
+            // v1.4.1: proxy indexed in topics[1], singleton in data
+            let t1 = log.topics[1].strip_prefix("0x").unwrap_or(&log.topics[1]);
+            if t1.len() == 64 {
+                let proxy = hex_to_bytes(&format!("0x{}", &t1[24..64]))?;
+                let singleton = hex_to_bytes(&format!("0x{}", &data_hex[24..64]))?;
+                Some((proxy, Some(singleton)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 // ─── Decoded event wrapper ───────────────────────────────────────────────────
 
 /// A decoded Ethereum log plus its human-readable event name and JSON args.
@@ -463,5 +534,104 @@ mod tests {
     #[test]
     fn hex_to_b256_invalid_length() {
         assert!(hex_to_b256("0xabcd").is_none());
+    }
+
+    #[test]
+    fn safe_and_proxy_event_topics_includes_all() {
+        let combined = safe_and_proxy_event_topics();
+        let safe_only = safe_event_topics();
+        let proxy_only = proxy_factory_topics();
+
+        // Must include all Safe topics
+        for t in &safe_only {
+            assert!(combined.contains(t), "missing Safe topic");
+        }
+        // Must include all ProxyCreation topics
+        for t in &proxy_only {
+            assert!(combined.contains(t), "missing ProxyCreation topic");
+        }
+        // 18 Safe + 2 ProxyCreation = 20 unique topics
+        assert_eq!(combined.len(), 20);
+    }
+
+    #[test]
+    fn is_proxy_creation_topic_works() {
+        let v111 = format!(
+            "0x{}",
+            ProxyCreationV111::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let v130 = format!(
+            "0x{}",
+            ProxyCreationV130::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert!(is_proxy_creation_topic(&v111));
+        assert!(is_proxy_creation_topic(&v130));
+        assert!(!is_proxy_creation_topic(
+            "0x0000000000000000000000000000000000000000000000000000000000000000"
+        ));
+    }
+
+    #[test]
+    fn extract_proxy_from_creation_v111() {
+        use crate::provider::EthLog;
+        let topic0 = format!(
+            "0x{}",
+            ProxyCreationV111::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let proxy = "aabbccddaabbccddaabbccddaabbccddaabbccdd";
+        let data = format!("0x000000000000000000000000{proxy}");
+        let log = EthLog {
+            address: "0xfactory".to_string(),
+            topics: vec![topic0],
+            data,
+            block_number: "0x1".to_string(),
+            transaction_hash: format!("0x{}", "0".repeat(64)),
+            block_hash: format!("0x{}", "0".repeat(64)),
+            log_index: "0x0".to_string(),
+            transaction_index: "0x0".to_string(),
+        };
+        let (proxy_bytes, singleton) = extract_proxy_from_creation(&log).unwrap();
+        assert_eq!(proxy_bytes.len(), 20);
+        assert_eq!(hex::encode(&proxy_bytes), proxy);
+        assert!(singleton.is_none());
+    }
+
+    #[test]
+    fn extract_proxy_from_creation_v130() {
+        use crate::provider::EthLog;
+        let topic0 = format!(
+            "0x{}",
+            ProxyCreationV130::SIGNATURE_HASH
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let proxy = "1111111111111111111111111111111111111111";
+        let singleton = "2222222222222222222222222222222222222222";
+        let data = format!(
+            "0x000000000000000000000000{proxy}000000000000000000000000{singleton}"
+        );
+        let log = EthLog {
+            address: "0xfactory".to_string(),
+            topics: vec![topic0],
+            data,
+            block_number: "0x1".to_string(),
+            transaction_hash: format!("0x{}", "0".repeat(64)),
+            block_hash: format!("0x{}", "0".repeat(64)),
+            log_index: "0x0".to_string(),
+            transaction_index: "0x0".to_string(),
+        };
+        let (proxy_bytes, singleton_bytes) = extract_proxy_from_creation(&log).unwrap();
+        assert_eq!(hex::encode(&proxy_bytes), proxy);
+        assert_eq!(hex::encode(singleton_bytes.unwrap()), singleton);
     }
 }

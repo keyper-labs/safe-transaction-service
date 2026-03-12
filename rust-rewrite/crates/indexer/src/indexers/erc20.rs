@@ -587,7 +587,19 @@ impl Erc20EventsIndexer {
                  transaction_index, created, modified)
             VALUES
                 ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-            ON CONFLICT (tx_hash) DO NOTHING
+            ON CONFLICT (tx_hash) DO UPDATE SET
+                _from = EXCLUDED._from,
+                "to" = EXCLUDED."to",
+                data = EXCLUDED.data,
+                gas = EXCLUDED.gas,
+                gas_price = EXCLUDED.gas_price,
+                max_fee_per_gas = EXCLUDED.max_fee_per_gas,
+                max_priority_fee_per_gas = EXCLUDED.max_priority_fee_per_gas,
+                nonce = EXCLUDED.nonce,
+                value = EXCLUDED.value,
+                type = EXCLUDED.type,
+                transaction_index = EXCLUDED.transaction_index,
+                modified = EXCLUDED.modified
             "#,
         )
         .bind(&tx_hash_bytes)

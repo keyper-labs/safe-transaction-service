@@ -10,10 +10,11 @@ use crate::{
     block_range::BlockRangeConfig,
     errors::IndexerError,
     indexers::events::{
-        hex_to_b256, hex_to_bytes, safe_event_topics, topic0_to_function_name,
+        extract_proxy_from_creation, hex_to_b256, hex_to_bytes, is_proxy_creation_topic,
+        safe_and_proxy_event_topics, topic0_to_function_name,
         SafeMultiSigTransaction, SafeSetup,
     },
-    provider::{block_to_hex, EthLog, RpcClient},
+    provider::{block_to_hex, EthLog, LogFilter, RpcClient},
 };
 
 /// Indexes Safe L2 events (`SafeSetup`, `ExecutionSuccess`, owner changes, …)
@@ -35,7 +36,9 @@ impl SafeEventsIndexer {
         from_block: u64,
         to_block: u64,
     ) -> Result<Vec<EthLog>, IndexerError> {
-        let topics = safe_event_topics();
+        // Use combined Safe + ProxyCreation topics (matches Django's SafeEventsIndexer
+        // which includes ProxyCreation in events_to_listen).
+        let topics = safe_and_proxy_event_topics();
 
         // Build [[topic0_a, topic0_b, ...]] — OR within the first topic position.
         let topic0_list: Vec<serde_json::Value> = topics
@@ -138,6 +141,15 @@ impl SafeEventsIndexer {
         conn: &mut sqlx::PgConnection,
     ) -> Result<(), IndexerError> {
         let topic0 = log.topics.first().map(String::as_str).unwrap_or("");
+
+        // ── Handle ProxyCreation events ──────────────────────────────────────
+        // ProxyCreation events come from factory addresses, not Safe addresses.
+        // When found, we create a SafeContract entry and then fetch + process
+        // the SafeSetup event from the newly created Safe in the same block.
+        // This mirrors Django's SafeEventsIndexer._process_safe_creation_events().
+        if is_proxy_creation_topic(topic0) {
+            return self.handle_proxy_creation(log, block_timestamp, conn).await;
+        }
 
         // Check if this is a SafeReceived event (incoming ether transfer).
         // SafeReceived does NOT produce an InternalTxDecoded row but DOES produce
@@ -448,6 +460,152 @@ impl SafeEventsIndexer {
                 .await
                 .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
             }
+        }
+
+        Ok(())
+    }
+
+    /// Handle a ProxyCreation event: create SafeContract and fetch SafeSetup.
+    ///
+    /// Mirrors Django's `SafeEventsIndexer._process_safe_creation_events()`:
+    /// 1. Extract proxy address from the ProxyCreation event
+    /// 2. Upsert SafeContract (ON CONFLICT DO NOTHING)
+    /// 3. Fetch SafeSetup event from the new Safe in the same block
+    /// 4. Process the SafeSetup event via `process_log()`
+    async fn handle_proxy_creation(
+        &self,
+        log: &EthLog,
+        block_timestamp: DateTime<Utc>,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<(), IndexerError> {
+        let Some((proxy_bytes, singleton_bytes)) = extract_proxy_from_creation(log) else {
+            debug!(tx = %log.transaction_hash, "could not extract proxy from ProxyCreation event");
+            return Ok(());
+        };
+
+        let proxy_hex = format!("0x{}", hex::encode(&proxy_bytes));
+        let tx_hash_bytes = hex_to_bytes(&log.transaction_hash).unwrap_or_default();
+        let factory_bytes = hex_to_bytes(&log.address).unwrap_or_default();
+        let block_number = crate::provider::parse_hex_u64(&log.block_number).unwrap_or(0);
+
+        // Upsert EthereumBlock stub (needed for FK).
+        let block_hash_bytes = hex_to_bytes(&log.block_hash).unwrap_or_default();
+        let parent_hash_placeholder = {
+            let mut ph = vec![0u8; 32];
+            let bn_bytes = (block_number as i32).to_be_bytes();
+            ph[..4].copy_from_slice(&bn_bytes);
+            ph
+        };
+        sqlx::query(
+            "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
+             VALUES ($1, 0, 0, $2, $3, $4, false)
+             ON CONFLICT (number) DO UPDATE
+                SET timestamp = EXCLUDED.timestamp
+                WHERE history_ethereumblock.timestamp > EXCLUDED.timestamp",
+        )
+        .bind(block_number as i32)
+        .bind(block_timestamp)
+        .bind(&block_hash_bytes)
+        .bind(&parent_hash_placeholder)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+
+        // Upsert EthereumTx stub (needed for FK).
+        let _ = sqlx::query(
+            r#"INSERT INTO history_ethereumtx (tx_hash, block_id, _from, gas, gas_price, data, nonce, value, created, modified)
+               VALUES ($1, $2, '\x0000000000000000000000000000000000000000', 0, 0, '\x', 0, 0, NOW(), NOW())
+               ON CONFLICT (tx_hash) DO NOTHING"#,
+        )
+        .bind(&tx_hash_bytes)
+        .bind(block_number as i32)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+
+        // Upsert SafeContract — the core discovery step.
+        let result = sqlx::query(
+            r#"INSERT INTO history_safecontract
+                   (address, ethereum_tx_id, created, banned, master_copy, factory_address)
+               VALUES ($1, $2, $3, false, $4, $5)
+               ON CONFLICT (address) DO NOTHING"#,
+        )
+        .bind(&proxy_bytes)
+        .bind(&tx_hash_bytes)
+        .bind(block_timestamp)
+        .bind(singleton_bytes.as_deref())
+        .bind(&factory_bytes)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+
+        if result.rows_affected() > 0 {
+            tracing::info!(
+                proxy = %proxy_hex,
+                factory = %log.address,
+                block = block_number,
+                tx = %log.transaction_hash,
+                "SafeEventsIndexer: new Safe discovered via ProxyCreation"
+            );
+
+            // Fetch SafeSetup event from the new Safe in the same block.
+            // This ensures the setup is processed even though the Safe wasn't
+            // in the address filter when the main scan ran.
+            let setup_topic = format!(
+                "0x{}",
+                SafeSetup::SIGNATURE_HASH
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            );
+            let block_hex = block_to_hex(block_number);
+            let filter = LogFilter {
+                from_block: block_hex.clone(),
+                to_block: block_hex,
+                address: vec![proxy_hex.clone()],
+                topics: vec![serde_json::Value::Array(vec![
+                    serde_json::Value::String(setup_topic),
+                ])],
+            };
+
+            match self.client.get_logs(&filter).await {
+                Ok(setup_logs) => {
+                    for setup_log in &setup_logs {
+                        tracing::info!(
+                            proxy = %proxy_hex,
+                            block = block_number,
+                            "processing SafeSetup for newly discovered Safe"
+                        );
+                        if let Err(e) = Box::pin(self.process_log(setup_log, block_timestamp, conn)).await {
+                            tracing::warn!(
+                                proxy = %proxy_hex,
+                                error = %e,
+                                "failed to process SafeSetup for new Safe"
+                            );
+                        }
+                    }
+                    if setup_logs.is_empty() {
+                        tracing::debug!(
+                            proxy = %proxy_hex,
+                            block = block_number,
+                            "no SafeSetup event found in same block (may come in a later block)"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        proxy = %proxy_hex,
+                        block = block_number,
+                        error = %e,
+                        "failed to fetch SafeSetup logs for new Safe"
+                    );
+                }
+            }
+        } else {
+            debug!(
+                proxy = %proxy_hex,
+                "ProxyCreation for already-known Safe, skipping"
+            );
         }
 
         Ok(())
@@ -1012,7 +1170,7 @@ mod tests {
 
     #[test]
     fn safe_event_topics_list_contains_safe_setup() {
-        let topics = safe_event_topics();
+        let topics = crate::indexers::events::safe_event_topics();
         assert!(
             topics.contains(&SafeSetup::SIGNATURE_HASH),
             "safe_event_topics must include SafeSetup"
@@ -1022,7 +1180,7 @@ mod tests {
     #[test]
     fn safe_event_topics_list_contains_safe_multisig_transaction() {
         use crate::indexers::events::SafeMultiSigTransaction;
-        let topics = safe_event_topics();
+        let topics = crate::indexers::events::safe_event_topics();
         assert!(
             topics.contains(&SafeMultiSigTransaction::SIGNATURE_HASH),
             "safe_event_topics must include SafeMultiSigTransaction"
@@ -1313,7 +1471,7 @@ mod tests {
     /// The Python indexer has 18 topics in events_to_listen. We verify the same count.
     #[test]
     fn safe_event_topics_has_expected_count() {
-        let topics = safe_event_topics();
+        let topics = crate::indexers::events::safe_event_topics();
         assert_eq!(
             topics.len(), 18,
             "safe_event_topics() must return exactly 18 event topic0s (matching Python events_to_listen)"
