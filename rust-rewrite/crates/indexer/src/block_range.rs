@@ -628,10 +628,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires Redis on localhost:6380
+    #[ignore] // Requires Redis on localhost:6381
     async fn test_adaptive_limit_redis_roundtrip() {
         let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".into());
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6381".into());
         let client = redis::Client::open(redis_url).unwrap();
 
         let key = "test_roundtrip";

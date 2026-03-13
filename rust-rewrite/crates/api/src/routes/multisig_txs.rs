@@ -702,11 +702,13 @@ pub async fn propose_multisig_tx(
     }
 
     // Sender must be an owner or an authorized delegate (matching Django's get_for_safe_and_delegate)
+    // Track whether sender is an owner so we can mark trusted=true (Django parity).
+    let sender_is_owner;
     {
         let status_repo = SafeLastStatusRepo { pool: &state.db };
         if let Ok(Some(owners)) = status_repo.owners_for_safe(&addr_bytes).await {
-            let is_owner = owners.iter().any(|o| o[..] == sender_bytes[..]);
-            if !is_owner {
+            sender_is_owner = owners.iter().any(|o| o[..] == sender_bytes[..]);
+            if !sender_is_owner {
                 // Check if sender is an authorized delegate for this Safe.
                 // Django logic: delegate must be linked to one of the Safe's owners,
                 // scoped to this Safe (or global), and not expired.
@@ -726,6 +728,8 @@ pub async fn propose_multisig_tx(
                     ).into_response();
                 }
             }
+        } else {
+            sender_is_owner = false;
         }
     }
 
@@ -786,7 +790,7 @@ pub async fn propose_multisig_tx(
         nonce: BigDecimal::from(body.nonce),
         failed: None,
         origin: body.origin.unwrap_or(serde_json::Value::Null),
-        trusted: false,
+        trusted: sender_is_owner,
         created: now,
         modified: now,
     };

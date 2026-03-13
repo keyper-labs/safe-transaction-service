@@ -1,0 +1,60 @@
+# Docker Compose for Rust integration tests
+#
+# Uses dedicated ports to avoid collisions with:
+#   - Django stack:       PostgreSQL 5432, Redis 6379
+#   - Rust main stack:    PostgreSQL 5433, Redis 6380
+#   - Envio:              PostgreSQL 5434
+#
+# Test ports:
+#   PostgreSQL: localhost:5435
+#   Redis:      localhost:6381
+#
+# Usage:
+#   docker compose -f docker-compose.test.yml up -d
+#   DATABASE_URL=postgres://postgres:postgres@localhost:5435/safe_tx_test \
+#   REDIS_URL=redis://localhost:6381 \
+#     cargo test --workspace -- --include-ignored
+#   docker compose -f docker-compose.test.yml down
+
+services:
+  test-postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: safe_tx_test
+    ports:
+      - "5435:5432"
+    tmpfs:
+      - /var/lib/postgresql/data    # RAM-backed for speed, no persistence needed
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d safe_tx_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  test-redis:
+    image: redis:7-alpine
+    ports:
+      - "6381:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+  # One-shot: apply SQL migrations so tests can run
+  test-migrate:
+    image: postgres:16-alpine
+    depends_on:
+      test-postgres:
+        condition: service_healthy
+    volumes:
+      - ./migrations:/migrations:ro
+      - ./scripts:/seed:ro
+    entrypoint: ["sh", "/seed/init-db.sh"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@test-postgres:5432/safe_tx_test
+    restart: "no"

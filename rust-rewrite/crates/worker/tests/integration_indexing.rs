@@ -27,7 +27,7 @@ fn hex_decode(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-const DB_URL: &str = "postgres://postgres:postgres@localhost:5433/safe_tx_test";
+const DB_URL: &str = "postgres://postgres:postgres@localhost:5435/safe_tx_test";
 const RPC_URL: &str =
     "https://lively-greatest-tab.quiknode.pro/542448ba03f1ac656c906cd4536bda8a7284e96b";
 

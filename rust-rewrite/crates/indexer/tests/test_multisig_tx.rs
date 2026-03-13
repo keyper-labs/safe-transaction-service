@@ -1,14 +1,14 @@
 /// Integration test: verifies that TxProcessorService creates MultisigTransaction
 /// rows when processing execTransaction decoded events.
 ///
-/// Requires running PostgreSQL on localhost:5433 with safe_tx_test database.
-/// Run with: DATABASE_URL=postgres://postgres:postgres@localhost:5433/safe_tx_test CHAIN_ID=146 cargo test -p indexer --test test_multisig_tx -- --include-ignored
+/// Requires running PostgreSQL on localhost:5435 with safe_tx_test database.
+/// Run with: DATABASE_URL=postgres://postgres:postgres@localhost:5435/safe_tx_test CHAIN_ID=146 cargo test -p indexer --test test_multisig_tx -- --include-ignored
 
 #[tokio::test]
 #[ignore]
 async fn process_for_safe_creates_multisig_transactions() {
     let db_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5433/safe_tx_test".into());
+        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5435/safe_tx_test".into());
     let chain_id = std::env::var("CHAIN_ID").unwrap_or_else(|_| "146".into());
 
     let pool = sqlx::postgres::PgPoolOptions::new()

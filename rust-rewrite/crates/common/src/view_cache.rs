@@ -206,7 +206,7 @@ mod tests {
 
     async fn create_test_cache() -> ViewCache {
         let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".to_string());
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6381".to_string());
         let client = redis::Client::open(redis_url.as_str()).expect("redis client");
         let conn = redis::aio::ConnectionManager::new(client)
             .await
@@ -296,7 +296,7 @@ mod tests {
     #[ignore = "requires Redis — run with docker-compose up -d"]
     async fn test_disabled_cache_returns_none() {
         let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".to_string());
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6381".to_string());
         let client = redis::Client::open(redis_url.as_str()).expect("redis client");
         let conn = redis::aio::ConnectionManager::new(client)
             .await

@@ -26,7 +26,7 @@ fn get_test_metrics_handle() -> PrometheusHandle {
 /// Build a real PgPool pointing at the Docker-Compose test database.
 pub async fn test_pool() -> PgPool {
     let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5433/safe_tx_test".into());
+        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5435/safe_tx_test".into());
     PgPoolOptions::new()
         .min_connections(1)
         .max_connections(5)

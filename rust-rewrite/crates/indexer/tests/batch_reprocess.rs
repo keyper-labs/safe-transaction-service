@@ -1,14 +1,14 @@
 /// Batch re-processing: processes all pending decoded events to create MultisigTransaction rows.
 ///
 /// Run with:
-/// DATABASE_URL=postgres://postgres:postgres@localhost:5433/safe_tx_test CHAIN_ID=146 \
+/// DATABASE_URL=postgres://postgres:postgres@localhost:5435/safe_tx_test CHAIN_ID=146 \
 ///   cargo test -p indexer --test batch_reprocess -- --include-ignored --nocapture
 
 #[tokio::test]
 #[ignore]
 async fn reprocess_all_decoded_events() {
     let db_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5433/safe_tx_test".into());
+        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5435/safe_tx_test".into());
     let chain_id = std::env::var("CHAIN_ID").unwrap_or_else(|_| "146".into());
 
     let pool = sqlx::postgres::PgPoolOptions::new()

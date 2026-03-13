@@ -356,8 +356,8 @@ impl AppConfig {
     /// using struct update syntax: `AppConfig { debug: true, ..AppConfig::test_default() }`.
     pub fn test_default() -> Self {
         Self {
-            database_url: "postgres://postgres:postgres@localhost:5433/safe_tx_test".to_string(),
-            redis_url: "redis://localhost:6380".to_string(),
+            database_url: "postgres://postgres:postgres@localhost:5435/safe_tx_test".to_string(),
+            redis_url: "redis://localhost:6381".to_string(),
             db_min_conns: 1,
             db_max_conns: 5,
             db_statement_timeout_ms: 60000,

@@ -2551,6 +2551,220 @@ async fn test_estimation_bad_address_returns_422() {
     assert_eq!(status, 422);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// P1 — trusted_user marking: proposer who is owner ⇒ trusted=true
+// Django parity: MultisigTransaction.trusted is set based on whether
+// the proposer is an owner of the Safe.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// POST propose by owner ⇒ trusted=true; then GET to verify.
+/// Django: trusted_user marking — if proposer is owner, tx.trusted = True.
+#[tokio::test]
+#[serial]
+#[ignore = "requires PostgreSQL"]
+async fn test_propose_by_owner_sets_trusted_true() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+
+    // Propose as the owner (0xcccc...) — should set trusted=true
+    let new_hash = "0xaaaa000000000000000000000000000000000000000000000000000000000099";
+    let propose_body = serde_json::json!({
+        "to": OWNER_ADDR,
+        "value": "0",
+        "data": null,
+        "operation": 0,
+        "gasToken": null,
+        "safeTxGas": "0",
+        "baseGas": "0",
+        "gasPrice": "0",
+        "refundReceiver": null,
+        "nonce": 999,
+        "safeTxHash": new_hash,
+        "sender": OWNER_ADDR,
+        "signature": null,
+        "origin": {}
+    });
+
+    let app = helpers::test_app(pool.clone()).await;
+    let req = axum::http::Request::post(&format!(
+        "/api/v1/safes/{}/multisig-transactions/",
+        SAFE_ADDR
+    ))
+    .header("content-type", "application/json")
+    .body(axum::body::Body::from(propose_body.to_string()))
+    .unwrap();
+
+    let (status, _body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 201, "propose by owner should succeed");
+
+    // Now fetch and verify trusted=true
+    let app2 = helpers::test_app(pool).await;
+    let req2 = axum::http::Request::get(&format!(
+        "/api/v1/multisig-transactions/{}/",
+        new_hash
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status2, body2) = helpers::response_json(app2, req2).await;
+    assert_eq!(status2, 200);
+    assert_eq!(
+        body2["trusted"].as_bool(),
+        Some(true),
+        "tx proposed by owner should have trusted=true, got: {:?}",
+        body2["trusted"]
+    );
+}
+
+/// POST propose by delegate (not owner) ⇒ trusted=false.
+/// Django: trusted_user marking — if proposer is NOT owner, tx.trusted = False.
+#[tokio::test]
+#[serial]
+#[ignore = "requires PostgreSQL"]
+async fn test_propose_by_delegate_sets_trusted_false() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+
+    // The delegate is 0x7777... (seeded in seed_qa.sql)
+    let delegate_addr = "0x7777000000000000000000000000000000000000";
+    let new_hash = "0xaaaa000000000000000000000000000000000000000000000000000000000098";
+    let propose_body = serde_json::json!({
+        "to": OWNER_ADDR,
+        "value": "0",
+        "data": null,
+        "operation": 0,
+        "gasToken": null,
+        "safeTxGas": "0",
+        "baseGas": "0",
+        "gasPrice": "0",
+        "refundReceiver": null,
+        "nonce": 998,
+        "safeTxHash": new_hash,
+        "sender": delegate_addr,
+        "signature": null,
+        "origin": {}
+    });
+
+    let app = helpers::test_app(pool.clone()).await;
+    let req = axum::http::Request::post(&format!(
+        "/api/v1/safes/{}/multisig-transactions/",
+        SAFE_ADDR
+    ))
+    .header("content-type", "application/json")
+    .body(axum::body::Body::from(propose_body.to_string()))
+    .unwrap();
+
+    let (status, _body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 201, "propose by delegate should succeed");
+
+    // Fetch and verify trusted=false
+    let app2 = helpers::test_app(pool).await;
+    let req2 = axum::http::Request::get(&format!(
+        "/api/v1/multisig-transactions/{}/",
+        new_hash
+    ))
+    .body(axum::body::Body::empty())
+    .unwrap();
+
+    let (status2, body2) = helpers::response_json(app2, req2).await;
+    assert_eq!(status2, 200);
+    assert_eq!(
+        body2["trusted"].as_bool(),
+        Some(false),
+        "tx proposed by delegate should have trusted=false, got: {:?}",
+        body2["trusted"]
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// P1 — Zero address as `to` (contract creation txs)
+// Django: MultisigTransaction with to=0x000...000 is allowed.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// POST propose with to=0x0000...0000 (the zero address) should succeed.
+/// This is used for contract creation transactions.
+#[tokio::test]
+#[serial]
+#[ignore = "requires PostgreSQL"]
+async fn test_propose_zero_address_to_returns_201() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+
+    let zero_addr = "0x0000000000000000000000000000000000000000";
+    let new_hash = "0xaaaa000000000000000000000000000000000000000000000000000000000097";
+    let propose_body = serde_json::json!({
+        "to": zero_addr,
+        "value": "0",
+        "data": "0x60806040",
+        "operation": 0,
+        "gasToken": null,
+        "safeTxGas": "0",
+        "baseGas": "0",
+        "gasPrice": "0",
+        "refundReceiver": null,
+        "nonce": 997,
+        "safeTxHash": new_hash,
+        "sender": OWNER_ADDR,
+        "signature": null,
+        "origin": {}
+    });
+
+    let app = helpers::test_app(pool).await;
+    let req = axum::http::Request::post(&format!(
+        "/api/v1/safes/{}/multisig-transactions/",
+        SAFE_ADDR
+    ))
+    .header("content-type", "application/json")
+    .body(axum::body::Body::from(propose_body.to_string()))
+    .unwrap();
+
+    let (status, _body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 201, "propose with zero address as 'to' should succeed");
+}
+
+/// POST propose with to=null should also succeed (null means contract creation).
+#[tokio::test]
+#[serial]
+#[ignore = "requires PostgreSQL"]
+async fn test_propose_null_to_returns_201() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+
+    let new_hash = "0xaaaa000000000000000000000000000000000000000000000000000000000096";
+    let propose_body = serde_json::json!({
+        "to": null,
+        "value": "0",
+        "data": "0x60806040",
+        "operation": 0,
+        "gasToken": null,
+        "safeTxGas": "0",
+        "baseGas": "0",
+        "gasPrice": "0",
+        "refundReceiver": null,
+        "nonce": 996,
+        "safeTxHash": new_hash,
+        "sender": OWNER_ADDR,
+        "signature": null,
+        "origin": {}
+    });
+
+    let app = helpers::test_app(pool).await;
+    let req = axum::http::Request::post(&format!(
+        "/api/v1/safes/{}/multisig-transactions/",
+        SAFE_ADDR
+    ))
+    .header("content-type", "application/json")
+    .body(axum::body::Body::from(propose_body.to_string()))
+    .unwrap();
+
+    let (status, _body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 201, "propose with null 'to' should succeed");
+}
+
 // ---------------------------------------------------------------------------
 // Utility
 // ---------------------------------------------------------------------------

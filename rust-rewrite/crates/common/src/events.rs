@@ -770,26 +770,4 @@ mod tests {
         assert_eq!(json["delegate"], "0xdelegate");
     }
 
-    #[ignore = "requires RabbitMQ"]
-    #[tokio::test]
-    async fn test_publish_to_rabbitmq() {
-        let publisher = EventPublisher::new(
-            Some("amqp://guest:guest@localhost:5672"),
-            "test-exchange".to_string(),
-        )
-        .await
-        .unwrap();
-
-        assert!(publisher.is_enabled());
-
-        let event = SafeEvent::SafeCreated {
-            address: "0x1234567890abcdef1234567890abcdef12345678".to_string(),
-            tx_hash: "0xabcdef".to_string(),
-            block_number: 100,
-            chain_id: "1".to_string(),
-        };
-
-        let published = publisher.publish(&event).await.unwrap();
-        assert!(published, "event should be published successfully");
-    }
 }

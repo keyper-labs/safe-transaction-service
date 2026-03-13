@@ -19,7 +19,7 @@ mod tests {
     #[ignore = "requires Redis — run with docker-compose up -d"]
     async fn test_create_redis() {
         let redis_url = std::env::var("REDIS_URL")
-            .unwrap_or_else(|_| "redis://localhost:6380".to_string());
+            .unwrap_or_else(|_| "redis://localhost:6381".to_string());
         let config = AppConfig {
             redis_url,
             ..AppConfig::test_default()

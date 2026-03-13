@@ -317,6 +317,160 @@ async fn test_data_decoder_invalid_hex_returns_422() {
     assert_eq!(status, 422, "invalid hex should return 422");
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// P1 — Contracts filter: trusted_for_delegate_call param
+// Django parity: contracts/tests/test_views.py
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// GET /api/v1/contracts/?trustedForDelegateCall=true — filter works.
+#[tokio::test]
+#[serial]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_contracts_filter_trusted_for_delegate_call_true() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    clean_contracts(&pool).await;
+
+    // Insert one trusted contract
+    let addr1 = hex_to_bytes("aa00000000000000000000000000000000000001");
+    sqlx::query(
+        "INSERT INTO contracts_contract (address, name, display_name, logo, contract_abi_id, trusted_for_delegate_call) VALUES ($1, $2, $3, $4, NULL, $5)"
+    )
+    .bind(&addr1)
+    .bind("TrustedContract")
+    .bind("Trusted")
+    .bind("")
+    .bind(true)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Insert one untrusted contract
+    let addr2 = hex_to_bytes("bb00000000000000000000000000000000000002");
+    sqlx::query(
+        "INSERT INTO contracts_contract (address, name, display_name, logo, contract_abi_id, trusted_for_delegate_call) VALUES ($1, $2, $3, $4, NULL, $5)"
+    )
+    .bind(&addr2)
+    .bind("UntrustedContract")
+    .bind("Untrusted")
+    .bind("")
+    .bind(false)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = helpers::test_app(pool).await;
+
+    // Filter: trustedForDelegateCall=true — should return only the trusted contract
+    let req = axum::http::Request::get("/api/v1/contracts/?trustedForDelegateCall=true")
+        .body(axum::body::Body::empty())
+        .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["count"].as_i64().unwrap(), 1, "should return only trusted contracts");
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["trustedForDelegateCall"].as_bool().unwrap(), true);
+    assert_eq!(results[0]["name"].as_str().unwrap(), "TrustedContract");
+}
+
+/// GET /api/v1/contracts/?trustedForDelegateCall=false — returns only untrusted.
+#[tokio::test]
+#[serial]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_contracts_filter_trusted_for_delegate_call_false() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    clean_contracts(&pool).await;
+
+    let addr1 = hex_to_bytes("aa00000000000000000000000000000000000001");
+    sqlx::query(
+        "INSERT INTO contracts_contract (address, name, display_name, logo, contract_abi_id, trusted_for_delegate_call) VALUES ($1, $2, $3, $4, NULL, $5)"
+    )
+    .bind(&addr1)
+    .bind("TrustedContract")
+    .bind("Trusted")
+    .bind("")
+    .bind(true)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let addr2 = hex_to_bytes("bb00000000000000000000000000000000000002");
+    sqlx::query(
+        "INSERT INTO contracts_contract (address, name, display_name, logo, contract_abi_id, trusted_for_delegate_call) VALUES ($1, $2, $3, $4, NULL, $5)"
+    )
+    .bind(&addr2)
+    .bind("UntrustedContract")
+    .bind("Untrusted")
+    .bind("")
+    .bind(false)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get("/api/v1/contracts/?trustedForDelegateCall=false")
+        .body(axum::body::Body::empty())
+        .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["count"].as_i64().unwrap(), 1, "should return only untrusted contracts");
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["trustedForDelegateCall"].as_bool().unwrap(), false);
+    assert_eq!(results[0]["name"].as_str().unwrap(), "UntrustedContract");
+}
+
+/// GET /api/v1/contracts/ without filter — returns all.
+#[tokio::test]
+#[serial]
+#[ignore = "requires PostgreSQL"]
+async fn test_list_contracts_no_filter_returns_all() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    clean_contracts(&pool).await;
+
+    let addr1 = hex_to_bytes("aa00000000000000000000000000000000000001");
+    sqlx::query(
+        "INSERT INTO contracts_contract (address, name, display_name, logo, contract_abi_id, trusted_for_delegate_call) VALUES ($1, $2, $3, $4, NULL, $5)"
+    )
+    .bind(&addr1)
+    .bind("TrustedContract")
+    .bind("Trusted")
+    .bind("")
+    .bind(true)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let addr2 = hex_to_bytes("bb00000000000000000000000000000000000002");
+    sqlx::query(
+        "INSERT INTO contracts_contract (address, name, display_name, logo, contract_abi_id, trusted_for_delegate_call) VALUES ($1, $2, $3, $4, NULL, $5)"
+    )
+    .bind(&addr2)
+    .bind("UntrustedContract")
+    .bind("Untrusted")
+    .bind("")
+    .bind(false)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = helpers::test_app(pool).await;
+
+    let req = axum::http::Request::get("/api/v1/contracts/")
+        .body(axum::body::Body::empty())
+        .unwrap();
+
+    let (status, body) = helpers::response_json(app, req).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["count"].as_i64().unwrap(), 2, "without filter should return all contracts");
+}
+
 // ---------------------------------------------------------------------------
 // Utility
 // ---------------------------------------------------------------------------

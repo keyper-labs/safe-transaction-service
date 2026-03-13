@@ -23,7 +23,7 @@ use worker::jobs::indexing::{
 };
 use worker::jobs::processing::{process_decoded_txs, ProcessDecodedTxsJob};
 
-const DB_URL: &str = "postgres://postgres:postgres@localhost:5433/safe_tx_test";
+const DB_URL: &str = "postgres://postgres:postgres@localhost:5435/safe_tx_test";
 
 async fn test_pool() -> PgPool {
     let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DB_URL.into());
@@ -38,7 +38,7 @@ fn test_config() -> AppConfig {
     AppConfig {
         database_url: std::env::var("DATABASE_URL").unwrap_or_else(|_| DB_URL.into()),
         redis_url: std::env::var("REDIS_URL")
-            .unwrap_or_else(|_| "redis://localhost:6380".to_string()),
+            .unwrap_or_else(|_| "redis://localhost:6381".to_string()),
         debug: true,
         ..AppConfig::test_default()
     }

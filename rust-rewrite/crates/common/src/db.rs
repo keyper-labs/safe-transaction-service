@@ -29,7 +29,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires PostgreSQL — run with docker-compose up -d"]
     async fn test_create_pool() {
-        // Hardcoded to match docker-compose.yml (5433 = host port for Postgres)
+        // Hardcoded to match docker-compose.test.yml (5435 = host port for Postgres)
         // Do NOT read DATABASE_URL from env — config tests mutate it in parallel.
         let config = AppConfig::test_default();
         let result = create_pool(&config).await;

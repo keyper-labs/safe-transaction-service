@@ -267,7 +267,7 @@ mod tests {
 
     fn test_client() -> redis::Client {
         let url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6380".to_string());
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6381".to_string());
         redis::Client::open(url).expect("valid redis URL")
     }
 
