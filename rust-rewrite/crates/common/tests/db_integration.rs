@@ -3714,3 +3714,831 @@ async fn test_get_delegates_for_safe_multiple_owners(pool: PgPool) {
     assert_eq!(delegates.len(), 1);
     assert_eq!(delegates[0], delegate1);
 }
+
+// ==========================================================================
+// P3 — Gap 19: SafeRelevantTransaction deduplication
+// ==========================================================================
+
+/// bulk_insert with duplicate (ethereum_tx_id, safe) pairs returns 0 for second insert.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_relevant_tx_bulk_insert_idempotent(pool: PgPool) {
+    insert_block(&pool, 1).await;
+    let tx1 = hash(0xA1);
+    insert_tx(&pool, &tx1, 1).await;
+    let safe = addr(0xAA);
+
+    let repo = SafeRelevantTransactionRepo { pool: &pool };
+
+    let rows = vec![SafeRelevantTransaction {
+        id: 0,
+        timestamp: Utc::now(),
+        ethereum_tx_id: tx1.clone(),
+        safe: safe.clone(),
+    }];
+
+    let inserted = repo.bulk_insert(&rows).await.unwrap();
+    assert_eq!(inserted, 1, "First insert should add 1 row");
+
+    let inserted_again = repo.bulk_insert(&rows).await.unwrap();
+    assert_eq!(inserted_again, 0, "Duplicate insert should add 0 rows");
+}
+
+/// list_for_safe returns results ordered by timestamp DESC, then ethereum_tx_id ASC.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_relevant_tx_pagination_and_ordering(pool: PgPool) {
+    insert_block(&pool, 1).await;
+    insert_block(&pool, 2).await;
+    let safe = addr(0xBB);
+
+    // Insert 5 txs with different timestamps
+    for i in 0u8..5 {
+        let tx = hash(0xC0 + i);
+        insert_tx(&pool, &tx, if i < 3 { 1 } else { 2 }).await;
+        // Use different timestamps — block 1 is "older", block 2 is "newer"
+        let ts = chrono::DateTime::parse_from_rfc3339(&format!("2024-01-0{}T00:00:00Z", i + 1))
+            .unwrap()
+            .with_timezone(&Utc);
+        sqlx::query(
+            "INSERT INTO history_saferelevanttransaction (timestamp, ethereum_tx_id, safe)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(ts)
+        .bind(&tx)
+        .bind(&safe)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let repo = SafeRelevantTransactionRepo { pool: &pool };
+
+    // Full list
+    let (count, rows) = repo.list_for_safe(&safe, 10, 0).await.unwrap();
+    assert_eq!(count, 5);
+    assert_eq!(rows.len(), 5);
+    // Should be ordered DESC by timestamp
+    for i in 0..rows.len() - 1 {
+        assert!(rows[i].timestamp >= rows[i + 1].timestamp);
+    }
+
+    // Pagination: limit=2, offset=0 → first 2
+    let (count2, page1) = repo.list_for_safe(&safe, 2, 0).await.unwrap();
+    assert_eq!(count2, 5, "Total count stays the same");
+    assert_eq!(page1.len(), 2);
+
+    // Pagination: limit=2, offset=2 → next 2
+    let (_, page2) = repo.list_for_safe(&safe, 2, 2).await.unwrap();
+    assert_eq!(page2.len(), 2);
+
+    // Pagination: limit=2, offset=4 → last 1
+    let (_, page3) = repo.list_for_safe(&safe, 2, 4).await.unwrap();
+    assert_eq!(page3.len(), 1);
+}
+
+/// Empty bulk_insert returns 0 without error.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_relevant_tx_bulk_insert_empty(pool: PgPool) {
+    let repo = SafeRelevantTransactionRepo { pool: &pool };
+    let inserted = repo.bulk_insert(&[]).await.unwrap();
+    assert_eq!(inserted, 0);
+}
+
+// ==========================================================================
+// P3 — Gap 20: Multisig count_unique_nonce_filtered
+// ==========================================================================
+
+/// count_unique_nonce_filtered with nonce range filters.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_count_unique_nonce_filtered_nonce_range(pool: PgPool) {
+    use common::repositories::multisig_transaction::MultisigTxQueryFilter;
+
+    let safe = addr(0xD1);
+    insert_block(&pool, 1).await;
+    let tx = hash(0x01);
+    insert_tx(&pool, &tx, 1).await;
+    // SafeContract for FK
+    sqlx::query(
+        "INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned)
+         VALUES ($1, $2, NOW(), FALSE) ON CONFLICT DO NOTHING",
+    )
+    .bind(&safe)
+    .bind(&tx)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Insert multisig txs with nonces 0..9
+    for nonce in 0i64..10 {
+        let mut stx = vec![0u8; 32];
+        stx[0] = nonce as u8;
+        sqlx::query(
+            r#"INSERT INTO history_multisigtransaction (
+                safe_tx_hash, safe, proposer, "to", value, operation, safe_tx_gas, base_gas,
+                gas_price, nonce, failed, origin, trusted, created, modified
+            ) VALUES ($1, $2, $3, $3, 0, 0, 0, 0, 0, $4, FALSE, '{}', TRUE, NOW(), NOW())"#,
+        )
+        .bind(&stx)
+        .bind(&safe)
+        .bind(&addr(0xCC))
+        .bind(nonce)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let repo = MultisigTransactionRepo { pool: &pool };
+
+    // No filter → 10 distinct nonces
+    let count_all = repo
+        .count_unique_nonce_filtered(&safe, &MultisigTxQueryFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(count_all, 10);
+
+    // nonce_gte=5 → nonces 5,6,7,8,9 = 5 distinct
+    let count_gte = repo
+        .count_unique_nonce_filtered(
+            &safe,
+            &MultisigTxQueryFilter {
+                nonce_gte: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(count_gte, 5);
+
+    // nonce_lte=3 → nonces 0,1,2,3 = 4 distinct
+    let count_lte = repo
+        .count_unique_nonce_filtered(
+            &safe,
+            &MultisigTxQueryFilter {
+                nonce_lte: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(count_lte, 4);
+
+    // nonce_gte=2 AND nonce_lte=7 → nonces 2,3,4,5,6,7 = 6 distinct
+    let count_range = repo
+        .count_unique_nonce_filtered(
+            &safe,
+            &MultisigTxQueryFilter {
+                nonce_gte: Some(2),
+                nonce_lte: Some(7),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(count_range, 6);
+}
+
+/// count_unique_nonce_filtered with executed filter.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_count_unique_nonce_filtered_executed(pool: PgPool) {
+    use common::repositories::multisig_transaction::MultisigTxQueryFilter;
+
+    let safe = addr(0xD2);
+    insert_block(&pool, 1).await;
+    let tx = hash(0x01);
+    insert_tx(&pool, &tx, 1).await;
+    sqlx::query(
+        "INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned)
+         VALUES ($1, $2, NOW(), FALSE) ON CONFLICT DO NOTHING",
+    )
+    .bind(&safe)
+    .bind(&tx)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Executed tx (has ethereum_tx_id)
+    let stx1 = hash(0xE1);
+    sqlx::query(
+        r#"INSERT INTO history_multisigtransaction (
+            safe_tx_hash, safe, proposer, ethereum_tx_id, "to", value, operation,
+            safe_tx_gas, base_gas, gas_price, nonce, failed, origin, trusted, created, modified
+        ) VALUES ($1, $2, $3, $4, $3, 0, 0, 0, 0, 0, 0, FALSE, '{}', TRUE, NOW(), NOW())"#,
+    )
+    .bind(&stx1)
+    .bind(&safe)
+    .bind(&addr(0xCC))
+    .bind(&tx)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Pending tx (no ethereum_tx_id)
+    let stx2 = hash(0xE2);
+    sqlx::query(
+        r#"INSERT INTO history_multisigtransaction (
+            safe_tx_hash, safe, proposer, "to", value, operation,
+            safe_tx_gas, base_gas, gas_price, nonce, failed, origin, trusted, created, modified
+        ) VALUES ($1, $2, $3, $3, 0, 0, 0, 0, 0, 1, FALSE, '{}', TRUE, NOW(), NOW())"#,
+    )
+    .bind(&stx2)
+    .bind(&safe)
+    .bind(&addr(0xCC))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repo = MultisigTransactionRepo { pool: &pool };
+
+    // executed=true → only nonce 0
+    let count_exec = repo
+        .count_unique_nonce_filtered(
+            &safe,
+            &MultisigTxQueryFilter {
+                executed: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(count_exec, 1);
+
+    // executed=false → only nonce 1
+    let count_pending = repo
+        .count_unique_nonce_filtered(
+            &safe,
+            &MultisigTxQueryFilter {
+                executed: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(count_pending, 1);
+}
+
+// ==========================================================================
+// P3 — Gap 21: SafeLastStatus nonce rollback prevention
+// ==========================================================================
+
+/// UPSERT with older nonce should NOT overwrite newer state.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_safe_last_status_nonce_rollback_prevented(pool: PgPool) {
+    insert_block(&pool, 1).await;
+    let tx = hash(0x01);
+    insert_tx(&pool, &tx, 1).await;
+    let itx_id = insert_internal_tx(&pool, &tx, &addr(0xDD), 1, "{}").await;
+
+    let safe = addr(0xAA);
+    let repo = SafeLastStatusRepo { pool: &pool };
+
+    // Insert with nonce=5
+    let status_v1 = SafeLastStatus {
+        address: safe.clone(),
+        internal_tx_id: itx_id,
+        owners: vec![addr(0x01), addr(0x02)],
+        threshold: bd(2),
+        nonce: bd(5),
+        master_copy: addr(0xDD),
+        fallback_handler: addr(0x00),
+        guard: None,
+        enabled_modules: vec![],
+    };
+    repo.upsert(&status_v1).await.unwrap();
+
+    // Try to overwrite with older nonce=3
+    let status_v2 = SafeLastStatus {
+        nonce: bd(3),
+        owners: vec![addr(0x99)], // different owners
+        ..status_v1.clone()
+    };
+    repo.upsert(&status_v2).await.unwrap(); // Should succeed but not update
+
+    // Verify nonce is still 5 and owners are still [0x01, 0x02]
+    let current = repo.find_by_address(&safe).await.unwrap().unwrap();
+    assert_eq!(current.nonce, bd(5), "Nonce should NOT be rolled back to 3");
+    assert_eq!(current.owners.len(), 2, "Owners should NOT be overwritten");
+}
+
+/// UPSERT with equal nonce should update (>= in WHERE clause).
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_safe_last_status_same_nonce_updates(pool: PgPool) {
+    insert_block(&pool, 1).await;
+    let tx = hash(0x01);
+    insert_tx(&pool, &tx, 1).await;
+    let itx_id = insert_internal_tx(&pool, &tx, &addr(0xDD), 1, "{}").await;
+
+    let safe = addr(0xBB);
+    let repo = SafeLastStatusRepo { pool: &pool };
+
+    // Insert with nonce=5, 2 owners
+    let status = SafeLastStatus {
+        address: safe.clone(),
+        internal_tx_id: itx_id,
+        owners: vec![addr(0x01), addr(0x02)],
+        threshold: bd(2),
+        nonce: bd(5),
+        master_copy: addr(0xDD),
+        fallback_handler: addr(0x00),
+        guard: None,
+        enabled_modules: vec![],
+    };
+    repo.upsert(&status).await.unwrap();
+
+    // Upsert with same nonce=5 but 3 owners (addOwnerWithThreshold was called)
+    let status2 = SafeLastStatus {
+        owners: vec![addr(0x01), addr(0x02), addr(0x03)],
+        ..status.clone()
+    };
+    repo.upsert(&status2).await.unwrap();
+
+    let current = repo.find_by_address(&safe).await.unwrap().unwrap();
+    assert_eq!(current.owners.len(), 3, "Same nonce should allow update");
+}
+
+// ==========================================================================
+// P3 — Gap 23: InternalTxDecoded processing queue ordering
+// ==========================================================================
+
+/// pending_for_safe returns setup events first, then ordered by block/tx_index/id.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_pending_for_safe_setup_first(pool: PgPool) {
+    insert_block(&pool, 10).await;
+    insert_block(&pool, 20).await;
+    let safe = addr(0xAA);
+
+    // Tx in block 10
+    let tx1 = hash(0x10);
+    insert_tx(&pool, &tx1, 10).await;
+    let itx1 = insert_internal_tx(&pool, &tx1, &addr(0xDD), 10, "{0}").await;
+
+    // Tx in block 20
+    let tx2 = hash(0x20);
+    insert_tx(&pool, &tx2, 20).await;
+    let itx2 = insert_internal_tx(&pool, &tx2, &addr(0xDD), 20, "{0}").await;
+
+    // Insert decoded: addOwner at block 10 (earlier), setup at block 20 (later)
+    insert_decoded(&pool, itx1, "addOwnerWithThreshold", &safe).await;
+    insert_decoded(&pool, itx2, "setup", &safe).await;
+
+    let repo = InternalTxDecodedRepo { pool: &pool };
+    let pending = repo.pending_for_safe(&safe).await.unwrap();
+    assert_eq!(pending.len(), 2);
+
+    // setup should come first despite being at a later block
+    assert_eq!(pending[0].function_name, "setup");
+    assert_eq!(pending[1].function_name, "addOwnerWithThreshold");
+}
+
+/// mark_processed removes from pending queue.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_mark_processed_excludes_from_pending(pool: PgPool) {
+    insert_block(&pool, 1).await;
+    let safe = addr(0xBB);
+    let tx = hash(0x01);
+    insert_tx(&pool, &tx, 1).await;
+    let itx1 = insert_internal_tx(&pool, &tx, &addr(0xDD), 1, "{0}").await;
+    let itx2 = insert_internal_tx(&pool, &tx, &addr(0xDD), 1, "{1}").await;
+
+    insert_decoded(&pool, itx1, "setup", &safe).await;
+    insert_decoded(&pool, itx2, "addOwnerWithThreshold", &safe).await;
+
+    let repo = InternalTxDecodedRepo { pool: &pool };
+
+    // Both pending
+    let pending = repo.pending_for_safe(&safe).await.unwrap();
+    assert_eq!(pending.len(), 2);
+
+    // Mark first as processed
+    repo.mark_processed(itx1).await.unwrap();
+
+    // Only one pending now
+    let pending = repo.pending_for_safe(&safe).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].function_name, "addOwnerWithThreshold");
+}
+
+/// safes_pending_to_be_processed returns distinct safe addresses.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_safes_pending_distinct(pool: PgPool) {
+    insert_block(&pool, 1).await;
+    let tx = hash(0x01);
+    insert_tx(&pool, &tx, 1).await;
+
+    let safe1 = addr(0xA1);
+    let safe2 = addr(0xA2);
+
+    // Two decoded txs for safe1, one for safe2
+    let itx1 = insert_internal_tx(&pool, &tx, &addr(0xDD), 1, "{0}").await;
+    let itx2 = insert_internal_tx(&pool, &tx, &addr(0xDD), 1, "{1}").await;
+    let itx3 = insert_internal_tx(&pool, &tx, &addr(0xDD), 1, "{2}").await;
+    insert_decoded(&pool, itx1, "setup", &safe1).await;
+    insert_decoded(&pool, itx2, "addOwner", &safe1).await;
+    insert_decoded(&pool, itx3, "setup", &safe2).await;
+
+    let repo = InternalTxDecodedRepo { pool: &pool };
+    let safes = repo.safes_pending_to_be_processed().await.unwrap();
+    assert_eq!(safes.len(), 2, "Should return 2 distinct safe addresses");
+
+    // Mark all of safe1's decoded txs as processed
+    repo.mark_processed(itx1).await.unwrap();
+    repo.mark_processed(itx2).await.unwrap();
+
+    let safes = repo.safes_pending_to_be_processed().await.unwrap();
+    assert_eq!(safes.len(), 1, "Only safe2 should remain pending");
+    assert_eq!(safes[0], safe2);
+}
+
+// ==========================================================================
+// P3 — Gap 24: Contract & ContractAbi model tests
+// ==========================================================================
+
+/// Contract find_by_address and list with trusted_for_delegate_call filter.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_contract_find_and_list(pool: PgPool) {
+    use common::repositories::contract::{ContractAbiRepo, ContractRepo};
+
+    // Insert ABI first (FK)
+    sqlx::query(
+        "INSERT INTO contracts_contractabi (abi, description, relevance)
+         VALUES ('[]'::jsonb, 'test abi', 100)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let abi_id: i32 =
+        sqlx::query_scalar("SELECT id FROM contracts_contractabi LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Insert contracts
+    let addr_trusted = addr(0x11);
+    let addr_untrusted = addr(0x22);
+    sqlx::query(
+        "INSERT INTO contracts_contract (address, name, display_name, contract_abi_id, trusted_for_delegate_call)
+         VALUES ($1, 'Trusted Contract', 'TC', $2, TRUE)",
+    )
+    .bind(&addr_trusted)
+    .bind(abi_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO contracts_contract (address, name, display_name, trusted_for_delegate_call)
+         VALUES ($1, 'Untrusted Contract', 'UC', FALSE)",
+    )
+    .bind(&addr_untrusted)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repo = ContractRepo { pool: &pool };
+
+    // find_by_address
+    let found = repo.find_by_address(&addr_trusted).await.unwrap().unwrap();
+    assert_eq!(found.name, "Trusted Contract");
+    assert!(found.trusted_for_delegate_call);
+    assert_eq!(found.contract_abi_id, Some(abi_id));
+
+    // find unknown
+    let not_found = repo.find_by_address(&addr(0xFF)).await.unwrap();
+    assert!(not_found.is_none());
+
+    // list — all
+    let all = repo.list(10, 0, None, None).await.unwrap();
+    assert_eq!(all.len(), 2);
+
+    // list — trusted only
+    let trusted = repo.list(10, 0, Some(true), None).await.unwrap();
+    assert_eq!(trusted.len(), 1);
+    assert_eq!(trusted[0].name, "Trusted Contract");
+
+    // list — untrusted only
+    let untrusted = repo.list(10, 0, Some(false), None).await.unwrap();
+    assert_eq!(untrusted.len(), 1);
+    assert_eq!(untrusted[0].name, "Untrusted Contract");
+
+    // count
+    let count_all = repo.count(None).await.unwrap();
+    assert_eq!(count_all, 2);
+    let count_trusted = repo.count(Some(true)).await.unwrap();
+    assert_eq!(count_trusted, 1);
+}
+
+/// ContractAbi ordering by relevance.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_contract_abi_relevance_ordering(pool: PgPool) {
+    use common::repositories::contract::ContractAbiRepo;
+
+    // Insert ABIs with different relevance values
+    for (desc, relevance) in [("low", 10i16), ("high", 100), ("medium", 50)] {
+        sqlx::query(
+            "INSERT INTO contracts_contractabi (abi, description, relevance)
+             VALUES ('[]'::jsonb, $1, $2)",
+        )
+        .bind(desc)
+        .bind(relevance)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let repo = ContractAbiRepo { pool: &pool };
+    let abis = repo.all_ordered_by_relevance().await.unwrap();
+    assert_eq!(abis.len(), 3);
+
+    // ORDER BY relevance DESC → high(100), medium(50), low(10)
+    assert_eq!(abis[0].description, "high");
+    assert_eq!(abis[1].description, "medium");
+    assert_eq!(abis[2].description, "low");
+}
+
+/// Contract list with name ordering.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_contract_list_ordering(pool: PgPool) {
+    use common::repositories::contract::ContractRepo;
+
+    for (i, name) in ["Charlie", "Alice", "Bob"].iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO contracts_contract (address, name, trusted_for_delegate_call)
+             VALUES ($1, $2, FALSE)",
+        )
+        .bind(&addr(0x10 + i as u8))
+        .bind(name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let repo = ContractRepo { pool: &pool };
+
+    // Order by name ASC
+    let asc = repo.list(10, 0, None, Some("name")).await.unwrap();
+    assert_eq!(asc[0].name, "Alice");
+    assert_eq!(asc[1].name, "Bob");
+    assert_eq!(asc[2].name, "Charlie");
+
+    // Order by name DESC
+    let desc = repo.list(10, 0, None, Some("-name")).await.unwrap();
+    assert_eq!(desc[0].name, "Charlie");
+    assert_eq!(desc[1].name, "Bob");
+    assert_eq!(desc[2].name, "Alice");
+}
+
+// ==========================================================================
+// P3 — Gap 25: Token model DB tests
+// ==========================================================================
+
+/// Token upsert updates name/symbol/decimals but preserves trusted/spam.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_token_upsert_preserves_flags(pool: PgPool) {
+    use common::repositories::token::TokenRepo;
+
+    let token_addr = addr(0xE1);
+    let repo = TokenRepo { pool: &pool };
+
+    // Initial insert
+    let t1 = repo.upsert(&token_addr, "USDC", "USDC", Some(6), None).await.unwrap();
+    assert_eq!(t1.name, "USDC");
+    assert_eq!(t1.decimals, Some(6));
+    assert!(!t1.trusted);
+    assert!(!t1.spam);
+
+    // Set trusted=true and spam=true directly
+    sqlx::query("UPDATE tokens_token SET trusted = TRUE, spam = TRUE WHERE address = $1")
+        .bind(&token_addr)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Upsert with different name — should NOT reset trusted/spam
+    let t2 = repo.upsert(&token_addr, "USD Coin", "USDC", Some(6), None).await.unwrap();
+    assert_eq!(t2.name, "USD Coin", "Name should be updated");
+    assert!(t2.trusted, "trusted should be preserved");
+    assert!(t2.spam, "spam should be preserved");
+}
+
+/// Token ILIKE search matches case-insensitively.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_token_search_ilike(pool: PgPool) {
+    use common::repositories::token::{TokenFilter, TokenRepo};
+
+    let repo = TokenRepo { pool: &pool };
+
+    // Insert tokens with mixed case names
+    for (i, (name, symbol)) in [("Wrapped Ether", "WETH"), ("wrapped bitcoin", "wbtc"), ("WETHEREUM", "WETH2")]
+        .iter()
+        .enumerate()
+    {
+        repo.upsert(&addr(0xE0 + i as u8), name, symbol, Some(18), None)
+            .await
+            .unwrap();
+    }
+
+    // Search for "weth" — should match "Wrapped Ether" (name contains) and "WETHEREUM"
+    let filter = TokenFilter {
+        search: Some("weth".to_string()),
+        ..Default::default()
+    };
+    let results = repo.list_filtered(10, 0, &filter).await.unwrap();
+    // "weth" matches WETH symbol (Wrapped Ether) and WETHEREUM name, and WETH2 symbol
+    assert!(results.len() >= 2, "ILIKE should match case-insensitively, got {}", results.len());
+}
+
+/// Token with decimals=None is ERC721, decimals=Some(0) is ERC20.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_token_type_classification_in_db(pool: PgPool) {
+    use common::repositories::token::TokenRepo;
+
+    let repo = TokenRepo { pool: &pool };
+
+    // ERC721 (no decimals)
+    let erc721 = repo.upsert(&addr(0xE1), "CryptoPunk", "PUNK", None, None).await.unwrap();
+    assert!(erc721.decimals.is_none());
+
+    // ERC20 with zero decimals (valid — some tokens have 0 decimals)
+    let erc20_zero = repo.upsert(&addr(0xE2), "Zero Dec", "ZD", Some(0), None).await.unwrap();
+    assert_eq!(erc20_zero.decimals, Some(0));
+
+    // Verify DB round-trip
+    let loaded_721 = repo.find_by_address(&addr(0xE1)).await.unwrap().unwrap();
+    assert!(loaded_721.decimals.is_none(), "ERC721 decimals should be NULL in DB");
+
+    let loaded_20 = repo.find_by_address(&addr(0xE2)).await.unwrap().unwrap();
+    assert_eq!(loaded_20.decimals, Some(0), "Zero decimals should survive round-trip");
+}
+
+// ==========================================================================
+// P3 — Gap 26: Confirmation ordering and deduplication
+// ==========================================================================
+
+/// Confirmations are returned ordered by created ASC (chronological).
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_confirmation_ordering_by_created(pool: PgPool) {
+    use common::repositories::multisig_confirmation::MultisigConfirmationRepo;
+
+    let safe = addr(0xAA);
+    insert_block(&pool, 1).await;
+    let tx = hash(0x01);
+    insert_tx(&pool, &tx, 1).await;
+    sqlx::query(
+        "INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned)
+         VALUES ($1, $2, NOW(), FALSE) ON CONFLICT DO NOTHING",
+    )
+    .bind(&safe)
+    .bind(&tx)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Multisig tx
+    let stx = hash(0xF1);
+    sqlx::query(
+        r#"INSERT INTO history_multisigtransaction (
+            safe_tx_hash, safe, proposer, "to", value, operation, safe_tx_gas, base_gas,
+            gas_price, nonce, failed, origin, trusted, created, modified
+        ) VALUES ($1, $2, $3, $3, 0, 0, 0, 0, 0, 0, FALSE, '{}', TRUE, NOW(), NOW())"#,
+    )
+    .bind(&stx)
+    .bind(&safe)
+    .bind(&addr(0xCC))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repo = MultisigConfirmationRepo { pool: &pool };
+
+    // Insert 3 confirmations from different owners
+    for i in 0u8..3 {
+        repo.insert(&addr(0x10 + i), &stx, &vec![0xAB; 65], 2) // signature_type=2 (EOA)
+            .await
+            .unwrap();
+    }
+
+    let confirmations = repo.list_by_tx_hash(&stx).await.unwrap();
+    assert_eq!(confirmations.len(), 3);
+
+    // Should be in chronological order (created ASC)
+    for i in 0..confirmations.len() - 1 {
+        assert!(
+            confirmations[i].created <= confirmations[i + 1].created,
+            "Confirmations should be ordered by created ASC"
+        );
+    }
+}
+
+/// Duplicate confirmation (same owner + same tx) is idempotent.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_confirmation_duplicate_insert_idempotent(pool: PgPool) {
+    use common::repositories::multisig_confirmation::MultisigConfirmationRepo;
+
+    let safe = addr(0xBB);
+    insert_block(&pool, 1).await;
+    let tx = hash(0x02);
+    insert_tx(&pool, &tx, 1).await;
+    sqlx::query(
+        "INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned)
+         VALUES ($1, $2, NOW(), FALSE) ON CONFLICT DO NOTHING",
+    )
+    .bind(&safe)
+    .bind(&tx)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let stx = hash(0xF2);
+    sqlx::query(
+        r#"INSERT INTO history_multisigtransaction (
+            safe_tx_hash, safe, proposer, "to", value, operation, safe_tx_gas, base_gas,
+            gas_price, nonce, failed, origin, trusted, created, modified
+        ) VALUES ($1, $2, $3, $3, 0, 0, 0, 0, 0, 0, FALSE, '{}', TRUE, NOW(), NOW())"#,
+    )
+    .bind(&stx)
+    .bind(&safe)
+    .bind(&addr(0xCC))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repo = MultisigConfirmationRepo { pool: &pool };
+    let owner = addr(0x10);
+
+    // First insert
+    repo.insert(&owner, &stx, &vec![0xAB; 65], 2).await.unwrap();
+    assert!(repo.exists_for_owner(&stx, &owner).await.unwrap());
+
+    // Duplicate insert — should succeed silently
+    repo.insert(&owner, &stx, &vec![0xCD; 65], 2).await.unwrap();
+
+    // Still only 1 confirmation
+    let confirmations = repo.list_by_tx_hash(&stx).await.unwrap();
+    assert_eq!(confirmations.len(), 1, "Duplicate should be ignored");
+}
+
+// ==========================================================================
+// P3 — Gap 27: Multisig transaction count for a Safe
+// ==========================================================================
+
+/// count_unique_nonce returns distinct nonce count for trusted txs only.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_count_unique_nonce_excludes_untrusted(pool: PgPool) {
+    let safe = addr(0xD3);
+    insert_block(&pool, 1).await;
+    let tx = hash(0x01);
+    insert_tx(&pool, &tx, 1).await;
+    sqlx::query(
+        "INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned)
+         VALUES ($1, $2, NOW(), FALSE) ON CONFLICT DO NOTHING",
+    )
+    .bind(&safe)
+    .bind(&tx)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Insert: nonce 0 trusted, nonce 1 trusted, nonce 1 untrusted, nonce 2 untrusted
+    for (nonce, trusted) in [(0i64, true), (1, true), (1, false), (2, false)] {
+        let mut stx = vec![0u8; 32];
+        stx[0] = nonce as u8;
+        stx[1] = if trusted { 1 } else { 0 };
+        sqlx::query(
+            r#"INSERT INTO history_multisigtransaction (
+                safe_tx_hash, safe, proposer, "to", value, operation, safe_tx_gas, base_gas,
+                gas_price, nonce, failed, origin, trusted, created, modified
+            ) VALUES ($1, $2, $3, $3, 0, 0, 0, 0, 0, $4, FALSE, '{}', $5, NOW(), NOW())"#,
+        )
+        .bind(&stx)
+        .bind(&safe)
+        .bind(&addr(0xCC))
+        .bind(nonce)
+        .bind(trusted)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let repo = MultisigTransactionRepo { pool: &pool };
+
+    // count_unique_nonce counts distinct nonces WHERE trusted=true
+    let count = repo.count_unique_nonce(&safe).await.unwrap();
+    assert_eq!(count, 2, "Should count 2 distinct trusted nonces (0, 1)");
+}
