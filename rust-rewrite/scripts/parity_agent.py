@@ -998,12 +998,105 @@ class RpcVerifier:
 
         return Verdict.SKIPPED
 
+    # ── Batch prefetch ────────────────────────────────────────────────
+
+    def _prefetch_rpc_data(self, issues: list[Issue]) -> None:
+        """Pre-populate caches by batch-fetching all needed RPC data in parallel.
+
+        Scans every verifiable issue to collect tx hashes, block numbers, and
+        token addresses, then fetches them concurrently with ThreadPoolExecutor.
+        After this, verify_all hits only cached data — no serial RPC waits.
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed as _as_completed
+
+        tx_hashes: set[str] = set()
+        block_numbers: set[int] = set()
+        token_safes: set[tuple[str, str]] = set()
+        token_addrs: set[str] = set()
+
+        for issue in issues:
+            detail = issue.detail
+
+            # Pre-warm endpoint caches for transfer and balance issues
+            safe = self._extract_safe_address(detail)
+            if safe:
+                if "transferId=" in detail:
+                    self._refetch_endpoint(safe, "transfers/")
+                if "/balances/" in detail:
+                    self._refetch_endpoint(safe, "balances/")
+
+            # Collect tx hashes from py_val / rs_val
+            if ".transactionHash" in detail:
+                for val in (issue.py_val, issue.rs_val):
+                    s = str(val) if val else ""
+                    if s.startswith("0x") and len(s) == 66:
+                        tx_hashes.add(s.lower())
+
+            # Collect block numbers
+            if ".blockNumber" in detail:
+                for val in (issue.py_val, issue.rs_val):
+                    try:
+                        n = int(str(val))
+                        if n > 0:
+                            block_numbers.add(n)
+                    except (ValueError, TypeError):
+                        pass
+
+            # Collect token+safe pairs for balance / metadata
+            if "/balances/" in detail and safe:
+                tok = self._extract_token_address(detail)
+                if tok:
+                    py_results, _ = self._refetch_endpoint(safe, "balances/")
+                    for item in py_results:
+                        if isinstance(item, dict):
+                            ta = item.get("tokenAddress") or ""
+                            if ta.lower().startswith(tok.lower()):
+                                token_addrs.add(ta)
+                                token_safes.add((ta, safe))
+                                break
+
+        # Collect tx hashes from pre-warmed transfer endpoint caches
+        for (_safe_lower, ep), (py_body, rs_body) in self._endpoint_cache.items():
+            if ep == "transfers/":
+                def _to_list(body):
+                    return body if isinstance(body, list) else body.get("results", []) if isinstance(body, dict) else []
+                for item in _to_list(py_body) + _to_list(rs_body):
+                    if isinstance(item, dict) and item.get("transactionHash"):
+                        tx_hashes.add(item["transactionHash"].lower())
+
+        # Batch-fetch everything in parallel
+        tasks = []
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            for h in tx_hashes:
+                if h not in self._receipt_cache:
+                    tasks.append(pool.submit(self.get_receipt, h))
+            for n in block_numbers:
+                if n not in self._block_cache:
+                    tasks.append(pool.submit(self.get_block, n))
+            for tok, safe in token_safes:
+                tasks.append(pool.submit(self.get_balance_of, tok, safe))
+            for tok in token_addrs:
+                if tok.lower() not in self._token_meta_cache:
+                    tasks.append(pool.submit(self.get_token_metadata, tok))
+
+            for future in _as_completed(tasks):
+                try:
+                    future.result()
+                except Exception:
+                    pass
+
+        self._prefetch_count = len(tasks)
+
     # ── Main entry point ─────────────────────────────────────────────────
 
     def verify_all(self, issues: list[Issue]) -> None:
         """Run RPC verification on all MEDIUM+ issues."""
         verifiable = [i for i in issues if i.severity in ("CRITICAL", "HIGH", "MEDIUM")]
 
+        # Phase 1: batch-prefetch all RPC data in parallel
+        self._prefetch_rpc_data(verifiable)
+
+        # Phase 2: verify each issue (most RPC calls are now cache hits)
         for issue in verifiable:
             try:
                 verdict = self._dispatch(issue)
@@ -1051,7 +1144,9 @@ class RpcVerifier:
             parts.append(err(f"{self.stats['both_wrong']} both_wrong"))
         if self.stats["inconclusive"]:
             parts.append(dim(f"{self.stats['inconclusive']} inconclusive"))
-        print(f"{total} verified: " + ", ".join(parts))
+        prefetch = getattr(self, "_prefetch_count", 0)
+        suffix = f" ({prefetch} RPC calls batched)" if prefetch else ""
+        print(f"{total} verified: " + ", ".join(parts) + suffix)
 
     def get_report_section(self) -> dict:
         return {
