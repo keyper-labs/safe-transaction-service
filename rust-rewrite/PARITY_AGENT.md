@@ -36,6 +36,17 @@ python3 scripts/parity_agent.py -v
 python3 scripts/parity_agent.py --trend
 ```
 
+```bash
+# Run with RPC verification (on by default)
+python3 scripts/parity_agent.py --suite api
+
+# Custom RPC endpoint
+python3 scripts/parity_agent.py --rpc-url https://rpc.soniclabs.com
+
+# Skip RPC verification
+python3 scripts/parity_agent.py --no-rpc
+```
+
 **Requirements**: `requests`, `psycopg2` (only for the `db` suite)
 
 **Exit codes**: `0` = no high-severity issues, `1` = high-severity issues found
@@ -170,6 +181,8 @@ python3 scripts/parity_agent.py [OPTIONS]
 | `--json` | false | JSON output instead of human-readable |
 | `--save FILE` | — | Save JSON report to file |
 | `--diff-from FILE` | — | Compare against a saved baseline |
+| `--rpc-url URL` | `https://rpc.soniclabs.com` | Blockchain RPC URL for verification |
+| `--no-rpc` | false | Skip RPC verification step |
 | `--watch MINUTES` | — | Re-run every N minutes |
 | `-v, --verbose` | false | Show all issues (default shows HIGH + first few MEDIUM) |
 | `--trend` | false | Print issue count trend from saved history |
@@ -185,6 +198,83 @@ When the agent detects that Rust indexing is below 90% on ERC20 or master copies
 - A banner is printed showing the sync percentages
 
 This prevents noise from incomplete indexing from masking real bugs. The mode activates automatically — no flags needed.
+
+---
+
+## RPC Verification Layer
+
+After all suites run, the agent performs a **post-processing verification step** that queries the blockchain RPC to determine which service has the correct data when they disagree.
+
+### How it works
+
+For each MEDIUM+ issue, the `RpcVerifier` dispatches to a specialized handler based on the diff type:
+
+| Diff Pattern | RPC Call | What it checks |
+|---|---|---|
+| ERC20 vs ERC721 type mismatch | `eth_getTransactionReceipt` | Counts topics on the Transfer log: 3 = ERC20, 4 = ERC721 |
+| Balance value diff | `eth_call` `balanceOf()` | Calls the token contract at latest block |
+| Token name/symbol diff | `eth_call` `name()`/`symbol()` | Reads metadata directly from the contract |
+| Transaction hash diff | `eth_getTransactionReceipt` | Checks which tx hash actually exists on-chain |
+
+### Verdicts
+
+Each verified issue gets a verdict:
+
+| Verdict | Meaning | Severity change |
+|---|---|---|
+| `rust_correct` | Rust matches the blockchain, Python doesn't | Downgraded to LOW |
+| `python_correct` | Python matches the blockchain, Rust doesn't | Stays MEDIUM (real Rust bug) |
+| `both_correct` | Both match the blockchain | Downgraded to LOW |
+| `both_wrong` | Neither matches the blockchain | Stays MEDIUM |
+| `inconclusive` | Can't determine from RPC (e.g., state changed since indexing) | Stays MEDIUM |
+
+### Example output
+
+```
+  Running RPC VERIFICATION... 117 verified: 49 rust_correct, 7 python_correct, 61 inconclusive
+```
+
+### JSON report
+
+When RPC verification runs, the report includes an `rpc_verification` section and per-issue `verdict` / `rpc_value` fields:
+
+```json
+{
+  "rpc_verification": {
+    "enabled": true,
+    "rpc_url": "https://rpc.soniclabs.com",
+    "verified": 117,
+    "python_correct": 7,
+    "rust_correct": 49,
+    "both_correct": 0,
+    "both_wrong": 0,
+    "inconclusive": 61,
+    "skipped": 215
+  },
+  "issues": [
+    {
+      "severity": "LOW",
+      "kind": "VALUE_MISMATCH",
+      "detail": "...transfers...type [RPC: rust_correct]",
+      "python": "ERC721_TRANSFER",
+      "rust": "ERC20_TRANSFER",
+      "verdict": "rust_correct",
+      "rpc_value": "ERC20_TRANSFER"
+    }
+  ]
+}
+```
+
+### CLI flags
+
+| Option | Default | Description |
+|---|---|---|
+| `--rpc-url URL` | `https://rpc.soniclabs.com` | Blockchain RPC endpoint for verification |
+| `--no-rpc` | false | Skip RPC verification entirely |
+
+### Caching
+
+The verifier caches block data, transaction receipts, and token metadata to avoid redundant RPC calls. API responses are also cached per (safe, endpoint) pair when re-fetching for full ID resolution.
 
 ---
 
@@ -485,3 +575,56 @@ multisig_filters = [
 2. Add `"my_suite"` to the `ALL_SUITES` list
 3. Register it in the `suite_runners` dict inside `run_agent()`
 4. Issues must use the `Issue` dataclass with appropriate severity
+
+---
+
+## Recent Changes (2026-03-13)
+
+### RPC Verification Layer
+- Added `RpcVerifier` class that queries the blockchain after all suites run
+- Verifies ERC20/ERC721 classification, balances, token metadata, and tx hashes
+- Issues where Rust is confirmed correct by the chain are downgraded to LOW
+- First run: 49 rust_correct (44 ERC20/721 + 5 metadata), 7 python_correct, reducing MEDIUM from 332 → 283
+
+### Timestamp Corruption Fix
+- Fixed false-positive TIMESTAMP_CORRUPTION detection on transfers endpoint
+- Old behavior: compared first results positionally — flagged 2 HIGHs when Python and Rust returned different "most recent" transfers due to per-type LIMIT caps
+- New behavior: matches transfers by `transferId` before comparing dates — only flags corruption when the *same* transfer has different timestamps across services
+- Eliminated all false-positive HIGHs, achieving `ok=true` for the first time
+
+### Issue Model Enhancements
+- Added `verdict` field (python_correct, rust_correct, both_correct, both_wrong, inconclusive)
+- Added `rpc_val` field for ground-truth blockchain values
+- Both fields appear in JSON reports and human-readable output
+
+---
+
+## Future Improvements
+
+### P0 — High impact, straightforward
+
+1. **Verify module transaction diffs via RPC** — Currently 40 module-tx MEDIUMs are unverified. The verifier could fetch `eth_getTransactionReceipt` for both Python/Rust tx hashes to determine which actually exists at the claimed block.
+
+2. **Verify all-transactions ordering** — The 173 all-transactions MEDIUMs are mostly data-gap issues (missing blockNumber, transfers). The verifier could confirm whether a tx hash exists and which block it belongs to.
+
+3. **Batch RPC calls** — Use `ThreadPoolExecutor` to parallelize receipt/block fetches (currently sequential). Would cut RPC verification time from ~30s to ~5s.
+
+### P1 — Medium impact
+
+4. **ERC165 interface detection for ERC20/721** — Beyond topic count, call `supportsInterface(0x80ac58cd)` to definitively classify tokens. Useful for edge cases where topic count is ambiguous (some tokens emit 3-topic Transfer but are ERC721).
+
+5. **Historical balance verification** — Current balance checks use `eth_call` at "latest" block, which may have changed since indexing. Could use `eth_call` at a specific block number (archive node required) for exact comparison.
+
+6. **Safe state verification** — For owners/modules ordering diffs (13 MEDIUMs), call `getOwners()` and `getModules()` on the Safe contract to determine the correct order.
+
+7. **Confidence scoring** — Instead of binary verdicts, assign a confidence score (0-1) based on: exact match vs tolerance, freshness of data, number of corroborating checks.
+
+### P2 — Nice to have
+
+8. **Multi-chain support** — Parameterize the RPC URL per chain so the agent can verify against any EVM chain, not just Sonic.
+
+9. **Automatic root-cause clustering** — Group related issues (e.g., all diffs for the same token address) and verify once, then apply the verdict to the group. Would reduce RPC calls significantly.
+
+10. **Webhook/Slack alerts** — Post a summary to Slack when regressions are detected in watch mode.
+
+11. **Gas/receipt enrichment verification** — Verify `gasUsed`, `fee`, `effectiveGasPrice` fields against `eth_getTransactionReceipt` for L1 chains where these are populated.
