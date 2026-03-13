@@ -37,7 +37,7 @@ pub struct AboutSettings {
 )]
 pub async fn about(State(state): State<AppState>) -> Json<AboutResponse> {
     Json(AboutResponse {
-        name: "Safe Transaction Service".to_string(),
+        name: "Safe Transaction Indexer (Rust)".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         api_version: "v1".to_string(),
         secure: false,
@@ -399,7 +399,7 @@ mod tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
-        assert_eq!(json["name"], "Safe Transaction Service");
+        assert_eq!(json["name"], "Safe Transaction Indexer (Rust)");
         assert_eq!(json["apiVersion"], "v1");
         assert!(json["settings"]["ethL2Network"].is_boolean());
         assert!(json["settings"]["ethReorgBlocks"].is_number());
