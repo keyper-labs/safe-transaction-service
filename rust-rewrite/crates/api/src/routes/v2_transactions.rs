@@ -391,7 +391,7 @@ pub async fn list_multisig_txs_v2(
         } else {
             None
         };
-        let conf_required = load_confirmations_required(&state.db, &tx.safe, &tx.nonce).await;
+        let conf_required = load_confirmations_required(&state.db, &tx.safe, &tx.nonce, &tx.safe_tx_hash).await;
         let v1_resp = build_multisig_response(
             tx,
             confs,
@@ -465,7 +465,7 @@ pub async fn get_multisig_tx_v2(
     } else {
         None
     };
-    let conf_required = load_confirmations_required(&state.db, &tx.safe, &tx.nonce).await;
+    let conf_required = load_confirmations_required(&state.db, &tx.safe, &tx.nonce, &tx.safe_tx_hash).await;
     let v1_resp = build_multisig_response(
         &tx,
         confs,
@@ -606,13 +606,16 @@ pub async fn delete_multisig_tx_v2(
     let signer_is_proposer = signer[..] == proposer[..];
 
     if !signer_is_proposer {
-        // Check if signer is a delegate for the proposer
+        // Check if signer is an authorized delegate for the proposer on this Safe.
+        // Uses proper delegate validation: scoped to Safe (or global), not expired,
+        // and delegator is the proposer.
         let delegate_repo = common::repositories::delegate::DelegateRepo { pool: &state.db };
+        let proposer_vec = proposer.to_vec();
         let is_delegate = match delegate_repo
-            .list(Some(safe_address), Some(&signer), Some(&proposer), None)
+            .is_delegate_for_safe(safe_address, &signer, &[proposer_vec])
             .await
         {
-            Ok(delegates) => !delegates.is_empty(),
+            Ok(v) => v,
             Err(_) => false,
         };
 
@@ -794,7 +797,7 @@ pub async fn all_transactions_v2(
                     .await
                     .unwrap_or_default();
                 let conf_required =
-                    load_confirmations_required(&state.db, &mtx.safe, &mtx.nonce).await;
+                    load_confirmations_required(&state.db, &mtx.safe, &mtx.nonce, &mtx.safe_tx_hash).await;
                 let v1_inner = build_multisig_response(
                     &mtx,
                     confs,

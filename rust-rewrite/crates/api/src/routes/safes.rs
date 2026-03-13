@@ -70,9 +70,9 @@ pub async fn safe_info(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     }
-    // Load last status
+    // Load last status (with fallback to SafeStatus if SafeLastStatus missing)
     let status_repo = SafeLastStatusRepo { pool: &state.db };
-    let status = match status_repo.find_by_address(&addr_bytes).await {
+    let status = match status_repo.get_or_generate(&addr_bytes).await {
         Ok(s) => s,
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };

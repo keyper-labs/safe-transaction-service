@@ -862,7 +862,7 @@ pub async fn all_transactions(
                     .list_by_tx_hash(&mtx.safe_tx_hash)
                     .await
                     .unwrap_or_default();
-                let conf_required = load_confirmations_required(&state.db, &mtx.safe, &mtx.nonce).await;
+                let conf_required = load_confirmations_required(&state.db, &mtx.safe, &mtx.nonce, &mtx.safe_tx_hash).await;
                 let inner = build_multisig_response(&mtx, confs, exec_info.as_ref(), conf_required, Some(&state.decoder));
                 results.push(AllTxItem::Multisig(MultisigTxWithTransfersResponse {
                     inner,

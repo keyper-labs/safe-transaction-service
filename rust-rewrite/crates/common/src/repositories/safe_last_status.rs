@@ -52,6 +52,63 @@ impl<'a> SafeLastStatusRepo<'a> {
         Ok(())
     }
 
+    /// Returns the SafeLastStatus if it exists, otherwise tries to build it
+    /// from the latest SafeStatus row (matching Django's `get_or_generate()`).
+    ///
+    /// Fallback chain:
+    ///   1. history_safelaststatus WHERE address = $1
+    ///   2. history_safestatus WHERE address = $1 ORDER BY nonce DESC, internal_tx_id DESC LIMIT 1
+    ///      → upsert into history_safelaststatus
+    ///   3. None (Safe not found)
+    pub async fn get_or_generate(
+        &self,
+        address: &[u8],
+    ) -> Result<Option<SafeLastStatus>, AppError> {
+        // Tier 1: try SafeLastStatus directly
+        if let Some(status) = self.find_by_address(address).await? {
+            return Ok(Some(status));
+        }
+
+        // Tier 2: fall back to latest SafeStatus, matching Django's
+        // SafeStatus.objects.last_for_address(address) which uses
+        // sorted_by_mined() = ORDER BY address, -nonce, -block_number,
+        // -transaction_index, -internal_tx_id
+        let safe_status: Option<SafeLastStatus> = sqlx::query_as(
+            r#"
+            SELECT
+                ss.address,
+                ss.internal_tx_id,
+                ss.owners,
+                ss.threshold,
+                ss.nonce,
+                ss.master_copy,
+                ss.fallback_handler,
+                ss.guard,
+                ss.enabled_modules
+            FROM history_safestatus ss
+            INNER JOIN history_internaltx it ON it.id = ss.internal_tx_id
+            INNER JOIN history_ethereumtx et ON et.tx_hash = it.ethereum_tx_id
+            WHERE ss.address = $1
+            ORDER BY ss.nonce DESC,
+                     it.block_number DESC,
+                     et.transaction_index DESC,
+                     ss.internal_tx_id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(address)
+        .fetch_optional(self.pool)
+        .await?;
+
+        if let Some(ref status) = safe_status {
+            // Persist to SafeLastStatus so future lookups are fast
+            // (matches Django's update_or_create_from_safe_status)
+            self.upsert(status).await?;
+        }
+
+        Ok(safe_status)
+    }
+
     /// Finds the current status for a Safe by its address.
     pub async fn find_by_address(
         &self,

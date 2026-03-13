@@ -177,13 +177,19 @@ pub async fn load_exec_info(
 }
 
 /// Load confirmations_required for a safe at a given nonce.
-/// Uses SafeStatus first, falls back to SafeLastStatus.
+///
+/// 3-tier fallback matching Django's `with_confirmations_required()`:
+///   1. SafeStatus at the exact nonce (most accurate — threshold at that point in time)
+///   2. SafeLastStatus (current threshold — used when Safe is being reprocessed)
+///   3. COUNT of existing confirmations (last resort — e.g. after reorg wipes state)
 pub async fn load_confirmations_required(
     pool: &sqlx::PgPool,
     safe: &[u8],
     nonce: &BigDecimal,
+    safe_tx_hash: &[u8],
 ) -> Option<i64> {
-    // Try SafeStatus at this nonce first
+    // Tier 1: SafeStatus at this nonce (ordered by internal_tx_id DESC to get
+    // the threshold *before* any threshold-changing tx at the same nonce)
     let from_status: Option<(Option<i64>,)> = sqlx::query_as(
         r#"
         SELECT threshold::bigint
@@ -204,7 +210,7 @@ pub async fn load_confirmations_required(
         return Some(t);
     }
 
-    // Fall back to SafeLastStatus
+    // Tier 2: SafeLastStatus (current threshold)
     let from_last: Option<(Option<i64>,)> = sqlx::query_as(
         r#"
         SELECT threshold::bigint
@@ -218,7 +224,26 @@ pub async fn load_confirmations_required(
     .ok()
     .flatten();
 
-    from_last.and_then(|(t,)| t)
+    if let Some((Some(t),)) = from_last {
+        return Some(t);
+    }
+
+    // Tier 3: COUNT of confirmations as last-resort fallback
+    // (matches Django's Coalesce(Subquery(Count(confirmations)), 0))
+    let from_confs: Option<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM history_multisigconfirmation
+        WHERE multisig_transaction_hash = $1
+        "#,
+    )
+    .bind(safe_tx_hash)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    from_confs.map(|(c,)| if c > 0 { c } else { 0 })
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -506,7 +531,7 @@ pub async fn list_multisig_txs(
         } else {
             None
         };
-        let conf_required = load_confirmations_required(&state.db, &tx.safe, &tx.nonce).await;
+        let conf_required = load_confirmations_required(&state.db, &tx.safe, &tx.nonce, &tx.safe_tx_hash).await;
         results.push(build_multisig_response(tx, confs, exec_info.as_ref(), conf_required, Some(&state.decoder)));
     }
 
@@ -571,7 +596,7 @@ pub async fn get_multisig_tx(
     } else {
         None
     };
-    let conf_required = load_confirmations_required(&state.db, &tx.safe, &tx.nonce).await;
+    let conf_required = load_confirmations_required(&state.db, &tx.safe, &tx.nonce, &tx.safe_tx_hash).await;
     let response = build_multisig_response(&tx, confs, exec_info.as_ref(), conf_required, Some(&state.decoder));
     (StatusCode::OK, Json(response)).into_response()
 }
@@ -740,16 +765,21 @@ pub async fn propose_multisig_tx(
         ).into_response();
     }
 
-    // Sender is owner or delegate check
+    // Sender must be an owner or an authorized delegate (matching Django's get_for_safe_and_delegate)
     {
         let status_repo = SafeLastStatusRepo { pool: &state.db };
         if let Ok(Some(owners)) = status_repo.owners_for_safe(&addr_bytes).await {
             let is_owner = owners.iter().any(|o| o[..] == sender_bytes[..]);
             if !is_owner {
-                // Check if sender is a delegate for this safe
+                // Check if sender is an authorized delegate for this Safe.
+                // Django logic: delegate must be linked to one of the Safe's owners,
+                // scoped to this Safe (or global), and not expired.
                 let delegate_repo = common::repositories::delegate::DelegateRepo { pool: &state.db };
-                let is_delegate = match delegate_repo.list(Some(&addr_bytes), Some(&sender_bytes), None, None).await {
-                    Ok(delegates) => !delegates.is_empty(),
+                let is_delegate = match delegate_repo
+                    .is_delegate_for_safe(&addr_bytes, &sender_bytes, &owners)
+                    .await
+                {
+                    Ok(v) => v,
                     Err(_) => false,
                 };
                 if !is_delegate {
