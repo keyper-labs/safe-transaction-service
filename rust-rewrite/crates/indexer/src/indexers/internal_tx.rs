@@ -23,6 +23,7 @@ const KNOWN_SAFE_SELECTORS: &[(&str, &str)] = &[
     ("7de7edef", "changeMasterCopy"),
     ("f08a0323", "setFallbackHandler"),
     ("e19a9dd9", "setGuard"),
+    ("e068df37", "setModuleGuard"),
     ("610b5925", "enableModule"),
     ("e009cfde", "disableModule"),
     ("d4d9bdcd", "approveHash"),

@@ -13,6 +13,7 @@ pub struct SafeState {
     pub master_copy: Address,
     pub fallback_handler: Address,
     pub guard: Option<Address>,
+    pub module_guard: Option<Address>,
     pub enabled_modules: Vec<Address>,
 }
 
@@ -53,6 +54,9 @@ pub enum SafeFunction {
     SetGuard {
         guard: Option<Address>, // None = unset (was NULL_ADDRESS)
     },
+    SetModuleGuard {
+        module_guard: Option<Address>, // None = unset (was NULL_ADDRESS)
+    },
     EnableModule {
         module: Address,
     },
@@ -92,6 +96,7 @@ impl SafeProcessor {
                 new_state.master_copy = master_copy;
                 new_state.nonce = 0;
                 new_state.guard = None;
+                new_state.module_guard = None;
                 new_state.enabled_modules = Vec::new();
             }
             SafeFunction::AddOwnerWithThreshold { owner, threshold } => {
@@ -145,6 +150,9 @@ impl SafeProcessor {
             SafeFunction::SetGuard { guard } => {
                 new_state.guard = guard;
             }
+            SafeFunction::SetModuleGuard { module_guard } => {
+                new_state.module_guard = module_guard;
+            }
             SafeFunction::EnableModule { module } => {
                 new_state.enabled_modules.push(module);
             }
@@ -188,6 +196,7 @@ mod tests {
             master_copy: address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
             fallback_handler: address!("cccccccccccccccccccccccccccccccccccccccc"),
             guard: None,
+            module_guard: None,
             enabled_modules: vec![],
         }
     }
@@ -562,6 +571,7 @@ mod tests {
             master_copy: Address::ZERO,
             fallback_handler: Address::ZERO,
             guard: None,
+            module_guard: None,
             enabled_modules: vec![],
         };
         let state = SafeProcessor::apply(

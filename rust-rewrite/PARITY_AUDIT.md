@@ -1127,12 +1127,20 @@ Django decodes `deposit(uint256)` and `withdraw(uint256)` but Rust returns `null
 
 Three fixes were committed (`2c2ddbb9`) and deployed before this deep parity run:
 
-**Fix 1: moduleGuard field missing from `/safes/{addr}/` response**
+**Fix 1: moduleGuard — full pipeline implementation (2026-03-13 update)**
 
-- **Issue**: Python returned `moduleGuard: "0x0000000000000000000000000000000000000000"` in SafeInfo responses. Rust omitted the field entirely.
-- **Root cause**: `SafeInfoResponse` struct in `safes.rs` didn't include the `module_guard` field.
-- **Fix**: Added `module_guard: String` field to `SafeInfoResponse`, set to zero-address default (no Safes on Sonic use module guards). Both response construction paths updated.
-- **Files**: `crates/api/src/routes/safes.rs`
+- **Issue**: Python returned `moduleGuard` in SafeInfo responses; Rust had hardcoded zero. DB schema was also missing the `module_guard` column entirely (parity agent flagged schema diff).
+- **Root cause**: Safe v1.5.0 `module_guard` feature was never implemented in Rust — no migration, no event handling (`ChangedModuleGuard`), no indexer support, API returned hardcoded zero.
+- **Fix (12 files)**: Full end-to-end implementation:
+  - Migration `20240109_module_guard.sql` adds `module_guard BYTEA DEFAULT NULL` to `history_safestatus` + `history_safelaststatus`
+  - `SafeState.module_guard`, `SafeFunction::SetModuleGuard` variant, `SafeProcessor::apply()` handler
+  - `ChangedModuleGuard` event in `events.rs` (topic0, decode_log, function name mapping)
+  - `decode_event_args("setModuleGuard")` in `safe_events.rs`
+  - `decode_to_safe_function("setModuleGuard")` + `insert_safe_status()` SQL (10 cols) in indexer tx_processor
+  - `upsert()` / `get_or_generate()` / `safes_for_owner/module` SQL in `safe_last_status.rs`
+  - `SafeInfoResponse.module_guard` reads from DB in `safes.rs`
+  - L1 selector `("e068df37", "setModuleGuard")` in `internal_tx.rs`
+- **Files**: `migrations/20240109_module_guard.sql`, `safe_status.rs`, `safe_last_status.rs`, `tx_processor.rs` (safe-protocol + indexer), `events.rs`, `safe_events.rs`, `safe_last_status.rs` (repo), `safes.rs`, `internal_tx.rs`, `v2.rs`
 
 **Fix 2: masterCopy corruption from transient RPC failures**
 

@@ -473,6 +473,7 @@ mod tests {
             master_copy: vec![3u8; 20],
             fallback_handler: vec![4u8; 20],
             guard: Some(vec![0u8; 20]),
+            module_guard: None,
             enabled_modules: vec![vec![5u8; 20]],
         };
         let resp = status_to_response(&status);
@@ -496,6 +497,7 @@ mod tests {
             master_copy: vec![3u8; 20],
             fallback_handler: vec![4u8; 20],
             guard: Some(vec![0xAA; 20]),
+            module_guard: None,
             enabled_modules: vec![],
         };
         let resp = status_to_response(&status);

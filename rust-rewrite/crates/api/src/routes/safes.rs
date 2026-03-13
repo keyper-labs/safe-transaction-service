@@ -31,7 +31,6 @@ pub struct SafeInfoResponse {
     pub modules: Vec<String>,
     pub fallback_handler: String,
     pub guard: String,
-    pub module_guard: String,
     pub version: Option<String>,
 }
 
@@ -109,7 +108,6 @@ pub async fn safe_info(
                 .as_deref()
                 .map(to_checksum_hex)
                 .unwrap_or_else(|| to_checksum_hex(&[0u8; 20])),
-            module_guard: to_checksum_hex(&[0u8; 20]),
             version,
         }
     } else {
@@ -123,7 +121,6 @@ pub async fn safe_info(
             modules: vec![],
             fallback_handler: to_checksum_hex(&[0u8; 20]),
             guard: to_checksum_hex(&[0u8; 20]),
-            module_guard: to_checksum_hex(&[0u8; 20]),
             version: None,
         }
     };
@@ -887,13 +884,12 @@ mod tests {
             modules: vec![],
             fallback_handler: "0x0000000000000000000000000000000000000000".to_string(),
             guard: "0x0000000000000000000000000000000000000000".to_string(),
-            module_guard: "0x0000000000000000000000000000000000000000".to_string(),
             version: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"masterCopy\""));
         assert!(json.contains("\"fallbackHandler\""));
-        assert!(json.contains("\"moduleGuard\""));
+        assert!(!json.contains("\"moduleGuard\""));
         assert!(json.contains("\"address\""));
     }
 

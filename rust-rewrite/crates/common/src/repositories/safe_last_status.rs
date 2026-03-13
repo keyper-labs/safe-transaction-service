@@ -23,8 +23,9 @@ impl<'a> SafeLastStatusRepo<'a> {
                 master_copy,
                 fallback_handler,
                 guard,
+                module_guard,
                 enabled_modules
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (address) DO UPDATE SET
                 internal_tx_id   = EXCLUDED.internal_tx_id,
                 owners           = EXCLUDED.owners,
@@ -33,6 +34,7 @@ impl<'a> SafeLastStatusRepo<'a> {
                 master_copy      = EXCLUDED.master_copy,
                 fallback_handler = EXCLUDED.fallback_handler,
                 guard            = EXCLUDED.guard,
+                module_guard     = EXCLUDED.module_guard,
                 enabled_modules  = EXCLUDED.enabled_modules
             WHERE EXCLUDED.nonce >= history_safelaststatus.nonce
             "#,
@@ -45,6 +47,7 @@ impl<'a> SafeLastStatusRepo<'a> {
         .bind(&status.master_copy)
         .bind(&status.fallback_handler)
         .bind(&status.guard)
+        .bind(&status.module_guard)
         .bind(&status.enabled_modules)
         .execute(self.pool)
         .await?;
@@ -84,6 +87,7 @@ impl<'a> SafeLastStatusRepo<'a> {
                 ss.master_copy,
                 ss.fallback_handler,
                 ss.guard,
+                ss.module_guard,
                 ss.enabled_modules
             FROM history_safestatus ss
             INNER JOIN history_internaltx it ON it.id = ss.internal_tx_id
@@ -218,7 +222,7 @@ impl<'a> SafeLastStatusRepo<'a> {
         let rows = sqlx::query_as::<_, SafeLastStatus>(
             r#"
             SELECT address, internal_tx_id, owners, threshold, nonce,
-                   master_copy, fallback_handler, guard, enabled_modules
+                   master_copy, fallback_handler, guard, module_guard, enabled_modules
             FROM history_safelaststatus
             WHERE owners @> ARRAY[$1::bytea]
             ORDER BY address
@@ -260,7 +264,7 @@ impl<'a> SafeLastStatusRepo<'a> {
         let rows = sqlx::query_as::<_, SafeLastStatus>(
             r#"
             SELECT address, internal_tx_id, owners, threshold, nonce,
-                   master_copy, fallback_handler, guard, enabled_modules
+                   master_copy, fallback_handler, guard, module_guard, enabled_modules
             FROM history_safelaststatus
             WHERE enabled_modules @> ARRAY[$1::bytea]
             ORDER BY address

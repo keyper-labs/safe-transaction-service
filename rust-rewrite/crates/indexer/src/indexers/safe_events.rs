@@ -824,6 +824,13 @@ pub fn decode_event_args(function_name: &str, log: &EthLog) -> Option<serde_json
                 "guard": guard,
             }))
         }
+        "setModuleGuard" => {
+            // ChangedModuleGuard(address moduleGuard)
+            let module_guard = extract_single_address_param(log)?;
+            Some(serde_json::json!({
+                "moduleGuard": module_guard,
+            }))
+        }
         "enableModule" | "disableModule" => {
             // EnabledModule(address module) / DisabledModule(address module)
             let module = extract_single_address_param(log)?;
@@ -1473,8 +1480,8 @@ mod tests {
     fn safe_event_topics_has_expected_count() {
         let topics = crate::indexers::events::safe_event_topics();
         assert_eq!(
-            topics.len(), 18,
-            "safe_event_topics() must return exactly 18 event topic0s (matching Python events_to_listen)"
+            topics.len(), 19,
+            "safe_event_topics() must return exactly 19 event topic0s (matching Python events_to_listen + ChangedModuleGuard)"
         );
     }
 

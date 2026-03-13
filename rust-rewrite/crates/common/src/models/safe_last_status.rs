@@ -12,6 +12,7 @@ pub struct SafeLastStatus {
     pub master_copy: Vec<u8>,          // BYTEA 20 bytes
     pub fallback_handler: Vec<u8>,     // BYTEA 20 bytes
     pub guard: Option<Vec<u8>>,        // BYTEA 20 bytes
+    pub module_guard: Option<Vec<u8>>, // BYTEA 20 bytes (Safe v1.5.0)
     pub enabled_modules: Vec<Vec<u8>>, // BYTEA[] — list of enabled module addresses
 }
 
@@ -30,6 +31,7 @@ mod tests {
             master_copy: vec![3u8; 20],
             fallback_handler: vec![4u8; 20],
             guard: Some(vec![5u8; 20]),
+            module_guard: None,
             enabled_modules: vec![vec![6u8; 20]],
         };
         assert_eq!(status.address.len(), 20);

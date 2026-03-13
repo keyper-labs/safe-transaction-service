@@ -587,13 +587,14 @@ async fn insert_safe_status(
         .map(|a| a.as_slice().to_vec())
         .collect();
     let guard: Option<Vec<u8>> = state.guard.as_ref().map(|g| g.as_slice().to_vec());
+    let module_guard: Option<Vec<u8>> = state.module_guard.as_ref().map(|g| g.as_slice().to_vec());
 
     sqlx::query(
         r#"
         INSERT INTO history_safestatus (
             internal_tx_id, address, owners, threshold, nonce,
-            master_copy, fallback_handler, guard, enabled_modules
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            master_copy, fallback_handler, guard, module_guard, enabled_modules
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         ON CONFLICT (internal_tx_id) DO NOTHING
         "#,
     )
@@ -605,6 +606,7 @@ async fn insert_safe_status(
     .bind(state.master_copy.as_slice())
     .bind(state.fallback_handler.as_slice())
     .bind(&guard)
+    .bind(&module_guard)
     .bind(&modules)
     .execute(pool)
     .await
@@ -1013,6 +1015,7 @@ fn initial_safe_state(safe_address: &[u8]) -> SafeState {
         master_copy: Address::ZERO,
         fallback_handler: Address::ZERO,
         guard: None,
+        module_guard: None,
         enabled_modules: vec![],
     }
 }
@@ -1036,6 +1039,7 @@ fn safe_state_from_status(
     let master_copy = to_address(&status.master_copy);
     let fallback_handler = to_address(&status.fallback_handler);
     let guard = status.guard.as_deref().map(to_address);
+    let module_guard = status.module_guard.as_deref().map(to_address);
     let enabled_modules: Vec<Address> =
         status.enabled_modules.iter().map(|m| to_address(m)).collect();
 
@@ -1050,6 +1054,7 @@ fn safe_state_from_status(
         master_copy,
         fallback_handler,
         guard,
+        module_guard,
         enabled_modules,
     }
 }
@@ -1074,6 +1079,7 @@ fn safe_last_status_from_state(
         master_copy: addr_bytes(&state.master_copy),
         fallback_handler: addr_bytes(&state.fallback_handler),
         guard: state.guard.as_ref().map(addr_bytes),
+        module_guard: state.module_guard.as_ref().map(addr_bytes),
         enabled_modules: state.enabled_modules.iter().map(addr_bytes).collect(),
     }
 }
@@ -1175,6 +1181,12 @@ fn decode_to_safe_function(
             let guard = parse_addr("guard");
             Some(SafeFunction::SetGuard {
                 guard: guard.filter(|a| !a.is_zero()),
+            })
+        }
+        "setModuleGuard" => {
+            let module_guard = parse_addr("moduleGuard");
+            Some(SafeFunction::SetModuleGuard {
+                module_guard: module_guard.filter(|a| !a.is_zero()),
             })
         }
         "enableModule" => Some(SafeFunction::EnableModule {
@@ -1722,6 +1734,7 @@ mod tests {
             master_copy: mc,
             fallback_handler: fh,
             guard: Some(guard),
+            module_guard: None,
             enabled_modules: vec![module],
         };
 

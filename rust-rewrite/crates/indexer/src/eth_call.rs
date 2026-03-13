@@ -61,8 +61,8 @@ impl EthCallClient {
             .ok()?;
         let hex_str = result.as_str()?;
         let hex = hex_str.strip_prefix("0x").unwrap_or(hex_str);
-        let value = num_bigint::BigInt::parse_bytes(hex.as_bytes(), 16)?;
-        Some(BigDecimal::new(value, 0))
+        let value = num_bigint::BigUint::parse_bytes(hex.as_bytes(), 16)?;
+        Some(BigDecimal::new(num_bigint::BigInt::from(value), 0))
     }
 
     async fn eth_call(&self, to: &str, data: &str) -> Result<String, IndexerError> {
@@ -119,13 +119,14 @@ fn decode_uint256_as_i32(hex_data: &str) -> Option<i32> {
 }
 
 /// Decode a uint256 ABI-encoded value to BigDecimal (for balanceOf).
+/// Uses BigUint to ensure the result is always non-negative (uint256 is unsigned).
 fn decode_uint256_as_bigdecimal(hex_data: &str) -> Option<BigDecimal> {
     let hex = hex_data.strip_prefix("0x").unwrap_or(hex_data);
     if hex.is_empty() || hex == "0" {
         return Some(BigDecimal::from(0));
     }
-    let value = num_bigint::BigInt::parse_bytes(hex.as_bytes(), 16)?;
-    Some(BigDecimal::new(value, 0))
+    let value = num_bigint::BigUint::parse_bytes(hex.as_bytes(), 16)?;
+    Some(BigDecimal::new(num_bigint::BigInt::from(value), 0))
 }
 
 #[cfg(test)]
@@ -189,5 +190,26 @@ mod tests {
         let result = decode_uint256_as_bigdecimal(hex);
         assert!(result.is_some());
         assert_eq!(result.unwrap().to_plain_string(), "1000000");
+    }
+
+    #[test]
+    fn decode_uint256_as_bigdecimal_high_bit_is_unsigned() {
+        // Value with high bit set — must NOT go negative (uint256 is unsigned)
+        // 0xff...ff = 2^256 - 1 (max uint256)
+        let hex = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let result = decode_uint256_as_bigdecimal(hex);
+        assert!(result.is_some());
+        let val = result.unwrap();
+        assert!(val > BigDecimal::from(0), "uint256 with high bit must be positive, got {}", val);
+    }
+
+    #[test]
+    fn decode_uint256_as_bigdecimal_mid_range_unsigned() {
+        // 0x80...00 = 2^255 — first value that would go negative with signed parsing
+        let hex = "0x8000000000000000000000000000000000000000000000000000000000000000";
+        let result = decode_uint256_as_bigdecimal(hex);
+        assert!(result.is_some());
+        let val = result.unwrap();
+        assert!(val > BigDecimal::from(0), "2^255 must be positive, got {}", val);
     }
 }

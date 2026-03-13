@@ -93,6 +93,8 @@ sol! {
     event ChangedFallbackHandler(address handler);
     /// v1.3.0 — non-indexed
     event ChangedGuard(address guard);
+    /// v1.5.0 — emitted when module guard is changed
+    event ChangedModuleGuard(address moduleGuard);
     /// v1.1.1 — emitted on Safe master copy upgrade
     event ChangedMasterCopy(address masterCopy);
     event SafeReceived(address indexed sender, uint256 value);
@@ -154,6 +156,7 @@ pub fn safe_event_topics() -> Vec<B256> {
         ChangedThreshold::SIGNATURE_HASH,
         ChangedFallbackHandler::SIGNATURE_HASH,
         ChangedGuard::SIGNATURE_HASH,
+        ChangedModuleGuard::SIGNATURE_HASH,
         ChangedMasterCopy::SIGNATURE_HASH,
         SafeReceived::SIGNATURE_HASH,
     ]
@@ -367,6 +370,7 @@ pub fn decode_log(log: &EthLog) -> Option<DecodedEvent> {
     try_decode!(ChangedFallbackHandlerV141, "ChangedFallbackHandler");
     try_decode!(ChangedGuard, "ChangedGuard");
     try_decode!(ChangedGuardV141, "ChangedGuard");
+    try_decode!(ChangedModuleGuard, "ChangedModuleGuard");
     try_decode!(ChangedMasterCopy, "ChangedMasterCopy");
     try_decode!(SafeReceived, "SafeReceived");
     try_decode!(ProxyCreationV111, "ProxyCreationV111");
@@ -405,6 +409,8 @@ pub fn topic0_to_function_name(topic0: &str) -> Option<&'static str> {
         Some("setFallbackHandler")
     } else if b == ChangedGuard::SIGNATURE_HASH {
         Some("setGuard")
+    } else if b == ChangedModuleGuard::SIGNATURE_HASH {
+        Some("setModuleGuard")
     } else if b == EnabledModule::SIGNATURE_HASH {
         Some("enableModule")
     } else if b == DisabledModule::SIGNATURE_HASH {
@@ -550,8 +556,8 @@ mod tests {
         for t in &proxy_only {
             assert!(combined.contains(t), "missing ProxyCreation topic");
         }
-        // 18 Safe + 2 ProxyCreation = 20 unique topics
-        assert_eq!(combined.len(), 20);
+        // 19 Safe + 2 ProxyCreation = 21 unique topics
+        assert_eq!(combined.len(), 21);
     }
 
     #[test]
