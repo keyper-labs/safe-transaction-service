@@ -576,3 +576,58 @@ VALUES (
     '\xaaaa000000000000000000000000000000000000'
 )
 ON CONFLICT DO NOTHING;
+
+-- =============================================================================
+-- SCENARIO 9: Plain Ethereum transaction (no multisig or module tx associated)
+-- This creates an ETHEREUM_TRANSACTION item in the all-transactions endpoint.
+-- =============================================================================
+
+-- 25. Block 1003
+INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
+VALUES (
+    1003,
+    30000000,
+    21000,
+    '2024-01-04T00:00:00Z',
+    '\xffff000000000000000000000000000000000000000000000000000000000001',
+    '\xcccc000000000000000000000000000000000000000000000000000000000001',
+    TRUE
+)
+ON CONFLICT DO NOTHING;
+
+-- 26. Plain ETH transfer tx (0xffff...) — no multisig or module tx references this hash
+INSERT INTO history_ethereumtx (
+    tx_hash, block_id, gas_used, status, logs, transaction_index,
+    _from, gas, gas_price, max_fee_per_gas, max_priority_fee_per_gas,
+    data, nonce, "to", value, type, created, modified
+)
+VALUES (
+    '\xffff000000000000000000000000000000000000000000000000000000000000',
+    1003,
+    21000,
+    1,
+    NULL,
+    0,
+    '\x3333000000000000000000000000000000000000',
+    21000,
+    1000000000,
+    NULL,
+    NULL,
+    NULL,
+    1,
+    '\xaaaa000000000000000000000000000000000000',
+    1000000000000000000,
+    0,
+    '2024-01-04T00:00:00Z',
+    '2024-01-04T00:00:00Z'
+)
+ON CONFLICT DO NOTHING;
+
+-- 27. Relevant transaction: plain ETH transfer for first Safe
+INSERT INTO history_saferelevanttransaction (ethereum_tx_id, timestamp, safe)
+VALUES (
+    '\xffff000000000000000000000000000000000000000000000000000000000000',
+    '2024-01-04T00:00:00Z',
+    '\xaaaa000000000000000000000000000000000000'
+)
+ON CONFLICT DO NOTHING;

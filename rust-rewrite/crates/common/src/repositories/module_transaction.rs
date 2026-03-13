@@ -70,7 +70,7 @@ impl<'a> ModuleTransactionRepo<'a> {
             SELECT *
             FROM history_moduletransaction
             WHERE safe = $1
-            ORDER BY created DESC
+            ORDER BY created DESC, internal_tx_id DESC
             LIMIT $2 OFFSET $3
             "#,
         )
@@ -146,7 +146,7 @@ impl<'a> ModuleTransactionRepo<'a> {
               AND ($7::int8 IS NULL OR et.block_id = $7::int4)
               AND ($8::int8 IS NULL OR et.block_id > $8::int4)
               AND ($9::int8 IS NULL OR et.block_id < $9::int4)
-            ORDER BY mt.created {order_dir}
+            ORDER BY mt.created {order_dir}, mt.internal_tx_id {order_dir}
             LIMIT $10 OFFSET $11
             "#,
         );
@@ -187,7 +187,7 @@ impl<'a> ModuleTransactionRepo<'a> {
             JOIN history_internaltx it ON mt.internal_tx_id = it.id
             WHERE mt.safe = $1
               AND it.ethereum_tx_id = ANY($2::bytea[])
-            ORDER BY mt.created DESC
+            ORDER BY mt.created DESC, mt.internal_tx_id DESC
             "#,
         )
         .bind(safe)

@@ -178,73 +178,9 @@ pub async fn load_exec_info(
 
 /// Load confirmations_required for a safe at a given nonce.
 ///
-/// 3-tier fallback matching Django's `with_confirmations_required()`:
-///   1. SafeStatus at the exact nonce (most accurate — threshold at that point in time)
-///   2. SafeLastStatus (current threshold — used when Safe is being reprocessed)
-///   3. COUNT of existing confirmations (last resort — e.g. after reorg wipes state)
-pub async fn load_confirmations_required(
-    pool: &sqlx::PgPool,
-    safe: &[u8],
-    nonce: &BigDecimal,
-    safe_tx_hash: &[u8],
-) -> Option<i64> {
-    // Tier 1: SafeStatus at this nonce (ordered by internal_tx_id DESC to get
-    // the threshold *before* any threshold-changing tx at the same nonce)
-    let from_status: Option<(Option<i64>,)> = sqlx::query_as(
-        r#"
-        SELECT threshold::bigint
-        FROM history_safestatus
-        WHERE address = $1 AND nonce = $2
-        ORDER BY internal_tx_id DESC
-        LIMIT 1
-        "#,
-    )
-    .bind(safe)
-    .bind(nonce)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
-
-    if let Some((Some(t),)) = from_status {
-        return Some(t);
-    }
-
-    // Tier 2: SafeLastStatus (current threshold)
-    let from_last: Option<(Option<i64>,)> = sqlx::query_as(
-        r#"
-        SELECT threshold::bigint
-        FROM history_safelaststatus
-        WHERE address = $1
-        "#,
-    )
-    .bind(safe)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
-
-    if let Some((Some(t),)) = from_last {
-        return Some(t);
-    }
-
-    // Tier 3: COUNT of confirmations as last-resort fallback
-    // (matches Django's Coalesce(Subquery(Count(confirmations)), 0))
-    let from_confs: Option<(i64,)> = sqlx::query_as(
-        r#"
-        SELECT COUNT(*)
-        FROM history_multisigconfirmation
-        WHERE multisig_transaction_hash = $1
-        "#,
-    )
-    .bind(safe_tx_hash)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
-
-    from_confs.map(|(c,)| if c > 0 { c } else { 0 })
-}
+/// Re-exported from `common::repositories::multisig_transaction` so that
+/// existing call sites in the API crate continue to work.
+pub use common::repositories::multisig_transaction::load_confirmations_required;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 

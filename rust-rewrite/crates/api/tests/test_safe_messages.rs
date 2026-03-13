@@ -3,6 +3,7 @@ mod helpers;
 
 use axum::body::Body;
 use axum::http::Request;
+use serial_test::serial;
 
 // Safe address from seed data (checksummed)
 const SAFE_ADDR: &str = "0xaaaa000000000000000000000000000000000000";
@@ -20,6 +21,7 @@ const UNKNOWN_HASH: &str =
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_messages_empty_returns_paginated() {
     let pool = helpers::test_pool().await;
@@ -52,6 +54,7 @@ async fn test_list_messages_empty_returns_paginated() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_messages_bad_address_returns_422() {
     let pool = helpers::test_pool().await;
@@ -76,6 +79,7 @@ async fn test_list_messages_bad_address_returns_422() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_message_unknown_hash_returns_404() {
     let pool = helpers::test_pool().await;
@@ -99,6 +103,7 @@ async fn test_get_message_unknown_hash_returns_404() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_post_message_creates_record() {
     let pool = helpers::test_pool().await;
@@ -157,6 +162,7 @@ async fn test_post_message_creates_record() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_message_by_hash_returns_200_with_confirmations() {
     let pool = helpers::test_pool().await;
@@ -234,6 +240,7 @@ async fn test_get_message_by_hash_returns_200_with_confirmations() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_messages_for_safe_returns_results() {
     let pool = helpers::test_pool().await;
@@ -288,6 +295,7 @@ async fn test_list_messages_for_safe_returns_results() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_message_invalid_hash_format_returns_404() {
     let pool = helpers::test_pool().await;
@@ -313,6 +321,7 @@ async fn test_get_message_invalid_hash_format_returns_404() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_add_signature_invalid_hash_returns_404() {
     let pool = helpers::test_pool().await;
@@ -341,6 +350,7 @@ async fn test_add_signature_invalid_hash_returns_404() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_add_signature_unknown_hash_returns_404() {
     let pool = helpers::test_pool().await;
@@ -369,6 +379,7 @@ async fn test_add_signature_unknown_hash_returns_404() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_add_signature_short_sig_returns_400() {
     let pool = helpers::test_pool().await;
@@ -432,6 +443,7 @@ async fn test_add_signature_short_sig_returns_400() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_duplicate_confirmation_upserts() {
     let pool = helpers::test_pool().await;
@@ -526,6 +538,7 @@ async fn test_duplicate_confirmation_upserts() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_prepared_signature_sorted_concatenation() {
     let pool = helpers::test_pool().await;
@@ -615,6 +628,7 @@ async fn test_prepared_signature_sorted_concatenation() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_response_shape_matches_python() {
     let pool = helpers::test_pool().await;
@@ -735,6 +749,7 @@ async fn test_response_shape_matches_python() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_messages_pagination() {
     let pool = helpers::test_pool().await;
@@ -816,6 +831,7 @@ async fn test_list_messages_pagination() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_message_string_message_preserved() {
     let pool = helpers::test_pool().await;
@@ -877,6 +893,7 @@ async fn test_get_message_string_message_preserved() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_create_message_missing_fields_returns_422() {
     let pool = helpers::test_pool().await;
@@ -901,6 +918,7 @@ async fn test_create_message_missing_fields_returns_422() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_create_message_missing_signature_returns_422() {
     let pool = helpers::test_pool().await;
@@ -927,6 +945,7 @@ async fn test_create_message_missing_signature_returns_422() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_message_field_keys_not_camelcased() {
     let pool = helpers::test_pool().await;
@@ -1000,6 +1019,7 @@ async fn test_message_field_keys_not_camelcased() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_messages_field_keys_not_camelcased() {
     let pool = helpers::test_pool().await;
@@ -1060,6 +1080,7 @@ async fn test_list_messages_field_keys_not_camelcased() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_messages_different_safe_returns_empty() {
     let pool = helpers::test_pool().await;

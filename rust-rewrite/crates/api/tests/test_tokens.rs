@@ -2,6 +2,7 @@ mod helpers;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use serial_test::serial;
 
 use helpers::{clean_db, response_json, seed_db, test_app, test_pool};
 
@@ -19,6 +20,7 @@ fn get(uri: &str) -> Request<Body> {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_tokens_empty_returns_paginated() {
     let pool = test_pool().await;
@@ -34,6 +36,7 @@ async fn test_list_tokens_empty_returns_paginated() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_tokens_with_data() {
     let pool = test_pool().await;
@@ -74,6 +77,7 @@ async fn test_list_tokens_with_data() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_token_unknown_returns_404() {
     let pool = test_pool().await;
@@ -90,6 +94,7 @@ async fn test_get_token_unknown_returns_404() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_token_found() {
     let pool = test_pool().await;
@@ -130,6 +135,7 @@ async fn test_get_token_found() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_balances_unknown_safe_returns_404() {
     let pool = test_pool().await;
@@ -146,6 +152,7 @@ async fn test_list_balances_unknown_safe_returns_404() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_balances_empty_safe_returns_eth_only() {
     let pool = test_pool().await;
@@ -174,6 +181,7 @@ async fn test_list_balances_empty_safe_returns_eth_only() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_token_with_all_optional_fields() {
     let pool = test_pool().await;
@@ -217,6 +225,7 @@ async fn test_token_with_all_optional_fields() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_erc721_token_null_decimals() {
     let pool = test_pool().await;
@@ -251,7 +260,9 @@ async fn test_erc721_token_null_decimals() {
     assert_eq!(json["symbol"], "CK");
     assert!(json["decimals"].is_null(), "ERC721 tokens should have null decimals");
     assert_eq!(json["type"], "ERC721");
-    assert!(json["logoUri"].is_null());
+    // logoUri is never null — the 3-tier fallback constructs a URL from the address
+    // when both logo and logo_uri are missing (matching Django's get_full_logo_uri())
+    assert!(json["logoUri"].is_string(), "logoUri should be a constructed fallback URL, not null");
 }
 
 // ==========================================================================
@@ -259,6 +270,7 @@ async fn test_erc721_token_null_decimals() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_token_list_pagination_shape_matches_python() {
     let pool = test_pool().await;
@@ -319,6 +331,7 @@ async fn test_token_list_pagination_shape_matches_python() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_token_invalid_address_returns_422() {
     let pool = test_pool().await;
@@ -343,6 +356,7 @@ async fn test_get_token_invalid_address_returns_422() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_balances_with_erc20_transfer() {
     let pool = test_pool().await;
@@ -401,6 +415,7 @@ async fn test_balances_with_erc20_transfer() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_balances_invalid_address_returns_422() {
     let pool = test_pool().await;
@@ -422,6 +437,7 @@ async fn test_balances_invalid_address_returns_422() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_token_address_is_checksummed() {
     let pool = test_pool().await;
@@ -464,6 +480,7 @@ async fn test_token_address_is_checksummed() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_balances_safe_with_no_transfers_returns_only_eth() {
     let pool = test_pool().await;
@@ -490,6 +507,7 @@ async fn test_balances_safe_with_no_transfers_returns_only_eth() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_token_list_pagination_limit_offset() {
     let pool = test_pool().await;
@@ -529,6 +547,7 @@ async fn test_token_list_pagination_limit_offset() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_balance_net_computation() {
     let pool = test_pool().await;
@@ -589,6 +608,7 @@ async fn test_balance_net_computation() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_erc20_token_zero_decimals() {
     let pool = test_pool().await;
@@ -628,6 +648,7 @@ async fn test_erc20_token_zero_decimals() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_token_view_erc20_and_erc721() {
     let pool = test_pool().await;

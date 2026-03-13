@@ -2,6 +2,7 @@ mod helpers;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use serial_test::serial;
 
 use helpers::{clean_db, response_json, seed_db, test_app, test_pool};
 
@@ -30,6 +31,7 @@ fn get(uri: &str) -> Request<Body> {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_returns_200_for_seeded_safe() {
     let pool = test_pool().await;
@@ -66,6 +68,7 @@ async fn safe_info_returns_200_for_seeded_safe() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_returns_404_for_unknown_address() {
     let pool = test_pool().await;
@@ -81,6 +84,7 @@ async fn safe_info_returns_404_for_unknown_address() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_returns_422_for_invalid_address() {
     let pool = test_pool().await;
@@ -95,6 +99,7 @@ async fn safe_info_returns_422_for_invalid_address() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_response_has_expected_fields() {
     let pool = test_pool().await;
@@ -123,6 +128,7 @@ async fn safe_info_response_has_expected_fields() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_multi_owner_safe_has_threshold_2() {
     let pool = test_pool().await;
@@ -142,6 +148,7 @@ async fn safe_info_multi_owner_safe_has_threshold_2() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_multi_owner_safe_owners_contains_all_three() {
     let pool = test_pool().await;
@@ -179,6 +186,7 @@ async fn safe_info_multi_owner_safe_owners_contains_all_three() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_creation_returns_200_for_seeded_safe() {
     let pool = test_pool().await;
@@ -202,6 +210,7 @@ async fn safe_creation_returns_200_for_seeded_safe() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_creation_transaction_hash_matches_seeded_eth_tx() {
     let pool = test_pool().await;
@@ -227,6 +236,7 @@ async fn safe_creation_transaction_hash_matches_seeded_eth_tx() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_creation_returns_404_for_unknown_address() {
     let pool = test_pool().await;
@@ -244,6 +254,7 @@ async fn safe_creation_returns_404_for_unknown_address() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_creation_returns_422_for_invalid_address() {
     let pool = test_pool().await;
@@ -265,6 +276,7 @@ async fn safe_creation_returns_422_for_invalid_address() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_nonce_is_string_zero_for_seeded_safe() {
     let pool = test_pool().await;
@@ -285,6 +297,7 @@ async fn safe_info_nonce_is_string_zero_for_seeded_safe() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_guard_defaults_to_null_address() {
     let pool = test_pool().await;
@@ -309,6 +322,7 @@ async fn safe_info_guard_defaults_to_null_address() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_modules_empty_for_seeded_safe() {
     let pool = test_pool().await;
@@ -329,6 +343,7 @@ async fn safe_info_modules_empty_for_seeded_safe() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_address_is_checksummed() {
     let pool = test_pool().await;
@@ -357,6 +372,7 @@ async fn safe_info_address_is_checksummed() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_creation_short_invalid_address_returns_422() {
     let pool = test_pool().await;
@@ -374,6 +390,7 @@ async fn safe_creation_short_invalid_address_returns_422() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_version_from_master_copy() {
     let pool = test_pool().await;
@@ -395,6 +412,7 @@ async fn safe_info_version_from_master_copy() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_fallback_handler_is_null_address() {
     let pool = test_pool().await;
@@ -418,6 +436,7 @@ async fn safe_info_fallback_handler_is_null_address() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_info_safe2_has_same_master_copy_version() {
     let pool = test_pool().await;
@@ -439,6 +458,7 @@ async fn safe_info_safe2_has_same_master_copy_version() {
 // ==========================================================================
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn safe_creation_response_has_expected_fields() {
     let pool = test_pool().await;

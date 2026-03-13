@@ -2,6 +2,7 @@ mod helpers;
 
 use axum::body::Body;
 use axum::http::Request;
+use serial_test::serial;
 
 /// Safe 1 address (EIP-55 checksummed for display; parse_address accepts any valid hex).
 const SAFE_ADDR: &str = "0xAAAA000000000000000000000000000000000000";
@@ -17,6 +18,7 @@ const UNKNOWN_ADDR: &str = "0x1234000000000000000000000000000000000000";
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_transfers_returns_paginated_response() {
     let pool = helpers::test_pool().await;
@@ -102,6 +104,7 @@ async fn test_list_transfers_returns_paginated_response() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_incoming_transfers_only_returns_to_safe() {
     let pool = helpers::test_pool().await;
@@ -137,6 +140,7 @@ async fn test_list_incoming_transfers_only_returns_to_safe() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_transfers_invalid_address_returns_422() {
     let pool = helpers::test_pool().await;
@@ -159,6 +163,7 @@ async fn test_list_transfers_invalid_address_returns_422() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_all_transactions_returns_paginated_response() {
     let pool = helpers::test_pool().await;
@@ -206,6 +211,7 @@ async fn test_all_transactions_returns_paginated_response() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_all_transactions_pagination_count_accurate() {
     // After BUG-QA-003 fix, count should be accurate
@@ -243,6 +249,7 @@ async fn test_all_transactions_pagination_count_accurate() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_all_transactions_invalid_address_returns_422() {
     let pool = helpers::test_pool().await;
@@ -265,6 +272,7 @@ async fn test_all_transactions_invalid_address_returns_422() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_module_txs_returns_paginated_response() {
     let pool = helpers::test_pool().await;
@@ -290,6 +298,7 @@ async fn test_list_module_txs_returns_paginated_response() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_invalid_address_returns_422() {
     let pool = helpers::test_pool().await;
@@ -312,6 +321,7 @@ async fn test_module_txs_invalid_address_returns_422() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_empty_for_unknown_safe() {
     let pool = helpers::test_pool().await;
@@ -342,6 +352,7 @@ async fn test_transfers_empty_for_unknown_safe() {
 
 /// At least one result has type == "ERC20_TRANSFER" and tokenAddress containing "5555".
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_transfers_includes_erc20_transfer() {
     let pool = helpers::test_pool().await;
@@ -375,6 +386,7 @@ async fn test_list_transfers_includes_erc20_transfer() {
 
 /// At least one result has type == "ERC721_TRANSFER" and tokenId == "42".
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_transfers_includes_erc721_transfer() {
     let pool = helpers::test_pool().await;
@@ -415,6 +427,7 @@ async fn test_list_transfers_includes_erc721_transfer() {
 
 /// The ERC20 transfer has value == "500000000000000000" (from seed).
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_transfers_erc20_has_correct_value() {
     let pool = helpers::test_pool().await;
@@ -447,6 +460,7 @@ async fn test_list_transfers_erc20_has_correct_value() {
 
 /// Safe 1 has 3 entries in history_saferelevanttransaction (0xbbbb, 0xeeee, 0xdddd).
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_all_transactions_count_equals_3() {
     let pool = helpers::test_pool().await;
@@ -463,21 +477,23 @@ async fn test_all_transactions_count_equals_3() {
     .await;
 
     assert_eq!(status, 200);
-    // 3 saferelevanttransaction rows for Safe 1:
+    // 4 saferelevanttransaction rows for Safe 1:
     //   - 0xbbbb (ERC20+ERC721 eth tx)
     //   - 0xeeee (module tx eth tx)
     //   - 0xdddd (executed-failed multisig eth tx)
+    //   - 0xffff (plain ETH transfer — ETHEREUM_TRANSACTION)
     // The pending multisig (0x1111) has no ethereum_tx_id so it has no saferelevanttransaction entry.
     assert_eq!(
         body["count"].as_i64().unwrap(),
-        3,
-        "Safe 1 must have 3 entries in history_saferelevanttransaction"
+        4,
+        "Safe 1 must have 4 entries in history_saferelevanttransaction"
     );
 }
 
 /// all-transactions for Safe 1 must include at least one item — the current implementation
 /// labels all entries as ETHEREUM_TRANSACTION; verify txType is present.
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_all_transactions_contains_ethereum_transaction() {
     let pool = helpers::test_pool().await;
@@ -508,6 +524,7 @@ async fn test_all_transactions_contains_ethereum_transaction() {
 
 /// GET /api/v1/safes/{safe1}/module-transactions/ — exactly 1 module tx seeded.
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_returns_one_seeded_module_tx() {
     let pool = helpers::test_pool().await;
@@ -545,6 +562,7 @@ async fn test_module_txs_returns_one_seeded_module_tx() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_incoming_transfers_empty_for_unknown_safe() {
     let pool = helpers::test_pool().await;
@@ -573,6 +591,7 @@ async fn test_incoming_transfers_empty_for_unknown_safe() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_incoming_transfers_invalid_address_returns_422() {
     let pool = helpers::test_pool().await;
@@ -595,6 +614,7 @@ async fn test_incoming_transfers_invalid_address_returns_422() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_response_has_camel_case_fields() {
     let pool = helpers::test_pool().await;
@@ -628,6 +648,7 @@ async fn test_transfers_response_has_camel_case_fields() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_value_is_string() {
     let pool = helpers::test_pool().await;
@@ -665,6 +686,7 @@ async fn test_transfers_value_is_string() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_all_transactions_does_not_include_unexecuted() {
     let pool = helpers::test_pool().await;
@@ -686,7 +708,7 @@ async fn test_all_transactions_does_not_include_unexecuted() {
     // The pending multisig tx (0x1111) has no ethereum_tx_id so it should NOT be
     // in all-transactions. Only entries from history_saferelevanttransaction.
     let count = body["count"].as_i64().unwrap();
-    assert_eq!(count, 3, "only 3 relevant txs (not the pending one)");
+    assert_eq!(count, 4, "only 4 relevant txs (not the pending one)");
 }
 
 // ---------------------------------------------------------------------------
@@ -694,6 +716,7 @@ async fn test_all_transactions_does_not_include_unexecuted() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_all_transactions_each_item_has_transfers_array() {
     let pool = helpers::test_pool().await;
@@ -727,6 +750,7 @@ async fn test_all_transactions_each_item_has_transfers_array() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_all_transactions_pagination_limit_and_offset() {
     let pool = helpers::test_pool().await;
@@ -734,7 +758,7 @@ async fn test_all_transactions_pagination_limit_and_offset() {
     helpers::seed_db(&pool).await;
     let app = helpers::test_app(pool).await;
 
-    // limit=2, offset=0 — should return 2 results, count=3
+    // limit=2, offset=0 — should return 2 results, count=4
     let (status, body) = helpers::response_json(
         app,
         Request::get(&format!(
@@ -750,8 +774,8 @@ async fn test_all_transactions_pagination_limit_and_offset() {
     assert_eq!(results.len(), 2, "limit=2 must return exactly 2 results");
     assert_eq!(
         body["count"].as_i64().unwrap(),
-        3,
-        "total count should be 3"
+        4,
+        "total count should be 4"
     );
 }
 
@@ -760,6 +784,7 @@ async fn test_all_transactions_pagination_limit_and_offset() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_response_has_expected_fields() {
     let pool = helpers::test_pool().await;
@@ -796,6 +821,7 @@ async fn test_module_txs_response_has_expected_fields() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_is_successful_true_when_not_failed() {
     let pool = helpers::test_pool().await;
@@ -830,6 +856,7 @@ async fn test_module_txs_is_successful_true_when_not_failed() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_empty_for_safe2() {
     let pool = helpers::test_pool().await;
@@ -857,6 +884,7 @@ async fn test_module_txs_empty_for_safe2() {
 
 /// GET /api/v1/safes/0x2222.../transfers/ — Safe 2 has no transfers.
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_second_safe_has_no_transfers() {
     let pool = helpers::test_pool().await;
@@ -887,6 +915,7 @@ async fn test_transfers_second_safe_has_no_transfers() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_include_outgoing_from_safe() {
     let pool = helpers::test_pool().await;
@@ -942,6 +971,7 @@ async fn test_transfers_include_outgoing_from_safe() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_all_transactions_default_order_is_newest_first() {
     let pool = helpers::test_pool().await;
@@ -979,6 +1009,7 @@ async fn test_all_transactions_default_order_is_newest_first() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_safe_field_matches_request() {
     let pool = helpers::test_pool().await;
@@ -1014,6 +1045,7 @@ async fn test_module_txs_safe_field_matches_request() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_incoming_transfers_from_is_not_the_safe() {
     let pool = helpers::test_pool().await;
@@ -1049,6 +1081,7 @@ async fn test_incoming_transfers_from_is_not_the_safe() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_all_transactions_safe2_has_entries() {
     let pool = helpers::test_pool().await;
@@ -1084,6 +1117,7 @@ async fn test_all_transactions_safe2_has_entries() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_filter_erc20_only() {
     let pool = helpers::test_pool().await;
@@ -1119,6 +1153,7 @@ async fn test_transfers_filter_erc20_only() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_filter_erc721_only() {
     let pool = helpers::test_pool().await;
@@ -1154,6 +1189,7 @@ async fn test_transfers_filter_erc721_only() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_filter_ether_only_returns_empty() {
     let pool = helpers::test_pool().await;
@@ -1181,6 +1217,7 @@ async fn test_transfers_filter_ether_only_returns_empty() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_filter_block_number() {
     let pool = helpers::test_pool().await;
@@ -1213,6 +1250,7 @@ async fn test_transfers_filter_block_number() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_filter_block_number_gt() {
     let pool = helpers::test_pool().await;
@@ -1240,6 +1278,7 @@ async fn test_transfers_filter_block_number_gt() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_filter_token_address() {
     let pool = helpers::test_pool().await;
@@ -1270,6 +1309,7 @@ async fn test_transfers_filter_token_address() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_filter_erc20_and_erc721() {
     let pool = helpers::test_pool().await;
@@ -1297,6 +1337,7 @@ async fn test_transfers_filter_erc20_and_erc721() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_filter_erc20_false() {
     let pool = helpers::test_pool().await;
@@ -1327,6 +1368,7 @@ async fn test_transfers_filter_erc20_false() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_transfers_no_filters_returns_all() {
     let pool = helpers::test_pool().await;
@@ -1354,6 +1396,7 @@ async fn test_transfers_no_filters_returns_all() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_incoming_transfers_filter_erc20_only() {
     let pool = helpers::test_pool().await;
@@ -1391,6 +1434,7 @@ async fn test_incoming_transfers_filter_erc20_only() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_filter_by_module_address() {
     let pool = helpers::test_pool().await;
@@ -1418,6 +1462,7 @@ async fn test_module_txs_filter_by_module_address() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_filter_by_nonexistent_module() {
     let pool = helpers::test_pool().await;
@@ -1445,6 +1490,7 @@ async fn test_module_txs_filter_by_nonexistent_module() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_filter_failed_true_returns_empty() {
     let pool = helpers::test_pool().await;
@@ -1472,6 +1518,7 @@ async fn test_module_txs_filter_failed_true_returns_empty() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_filter_failed_false_returns_one() {
     let pool = helpers::test_pool().await;
@@ -1499,6 +1546,7 @@ async fn test_module_txs_filter_failed_false_returns_one() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_filter_operation_call() {
     let pool = helpers::test_pool().await;
@@ -1526,6 +1574,7 @@ async fn test_module_txs_filter_operation_call() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_filter_operation_delegatecall_empty() {
     let pool = helpers::test_pool().await;
@@ -1553,6 +1602,7 @@ async fn test_module_txs_filter_operation_delegatecall_empty() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_ordering_created_ascending() {
     let pool = helpers::test_pool().await;
@@ -1580,6 +1630,7 @@ async fn test_module_txs_ordering_created_ascending() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_module_txs_no_filters_returns_all() {
     let pool = helpers::test_pool().await;
@@ -1611,6 +1662,7 @@ async fn test_module_txs_no_filters_returns_all() {
 // ERC721 transfer: ethereum_tx_id=0xbbbb..., log_index=1
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_transfer_erc20_returns_200() {
     let pool = helpers::test_pool().await;
@@ -1643,6 +1695,7 @@ async fn test_get_transfer_erc20_returns_200() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_transfer_erc721_returns_200() {
     let pool = helpers::test_pool().await;
@@ -1669,6 +1722,7 @@ async fn test_get_transfer_erc721_returns_200() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_transfer_invalid_id_returns_400() {
     let pool = helpers::test_pool().await;
@@ -1686,6 +1740,7 @@ async fn test_get_transfer_invalid_id_returns_400() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_transfer_nonexistent_returns_404() {
     let pool = helpers::test_pool().await;
@@ -1708,6 +1763,7 @@ async fn test_get_transfer_nonexistent_returns_404() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_transfer_wrong_prefix_returns_400() {
     let pool = helpers::test_pool().await;
@@ -1735,6 +1791,7 @@ async fn test_get_transfer_wrong_prefix_returns_400() {
 // internal_tx_id=3, linked to ethereum_tx=0xeeee..., trace_address='[0]'
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_module_tx_returns_200() {
     let pool = helpers::test_pool().await;
@@ -1765,6 +1822,7 @@ async fn test_get_module_tx_returns_200() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_module_tx_invalid_id_returns_400() {
     let pool = helpers::test_pool().await;
@@ -1782,6 +1840,7 @@ async fn test_get_module_tx_invalid_id_returns_400() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_get_module_tx_nonexistent_returns_404() {
     let pool = helpers::test_pool().await;

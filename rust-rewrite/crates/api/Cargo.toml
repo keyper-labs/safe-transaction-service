@@ -41,3 +41,4 @@ serde_json  = { workspace = true }
 sqlx        = { workspace = true }
 hex         = { workspace = true }
 serde_urlencoded = "0.7"
+serial_test = "3"

@@ -74,21 +74,49 @@ pub fn transfer_row_to_response_with_token(
     token_info: Option<TokenInfoResponse>,
 ) -> TransferResponse {
     let tx_hash_hex: String = row.ethereum_tx_id.iter().map(|b| format!("{b:02x}")).collect();
+
+    // Refine transfer type using token metadata (mirrors Django's
+    // TransferWithTokenInfoResponseSerializer.get_type). ERC20 and ERC721
+    // Transfer events share the same signature, so the DB classification
+    // based on topic count can be wrong. When token info is available,
+    // use `decimals` to decide: decimals=None → ERC721, decimals=Some → ERC20.
+    let mut transfer_type = row.transfer_type.clone();
+    let mut value = row.value.as_ref().map(|v| v.to_plain_string());
+    let mut token_id = row.token_id.as_ref().map(|v| v.to_plain_string());
+
+    if transfer_type == "ERC20_TRANSFER" || transfer_type == "ERC721_TRANSFER" {
+        if let Some(ref ti) = token_info {
+            if ti.decimals.is_none() {
+                // NFT — force ERC721; swap value→token_id if needed
+                transfer_type = "ERC721_TRANSFER".to_string();
+                if token_id.is_none() {
+                    std::mem::swap(&mut token_id, &mut value);
+                }
+            } else {
+                // Fungible — force ERC20; swap token_id→value if needed
+                transfer_type = "ERC20_TRANSFER".to_string();
+                if value.is_none() {
+                    std::mem::swap(&mut token_id, &mut value);
+                }
+            }
+        }
+    }
+
     let tid = transfer_id(
-        &row.transfer_type,
+        &transfer_type,
         &row.ethereum_tx_id,
         row.log_index,
         row.trace_address.as_deref(),
     );
     TransferResponse {
-        transfer_type: row.transfer_type.clone(),
+        transfer_type,
         execution_date: row.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         block_number: row.block_number,
         transaction_hash: format!("0x{tx_hash_hex}"),
         to: row.to_addr.as_ref().map(|b| to_checksum_hex(b)),
         from: to_checksum_hex(&row.from_addr),
-        value: row.value.as_ref().map(|v| v.to_plain_string()),
-        token_id: row.token_id.as_ref().map(|v| v.to_plain_string()),
+        value,
+        token_id,
         token_address: row.token_address.as_ref().map(|b| to_checksum_hex(b)),
         transfer_id: tid,
         token_info,

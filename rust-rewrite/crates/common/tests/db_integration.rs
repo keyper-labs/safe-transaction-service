@@ -2522,3 +2522,1182 @@ async fn test_queued_full_lifecycle(pool: PgPool) {
         "only nonce 57 should be queued"
     );
 }
+
+// =============================================================================
+// Query Parity Fix Tests (G1, G2, G4, G5, G6)
+// =============================================================================
+
+// ── helpers for parity tests ────────────────────────────────────────────────
+
+/// Insert a minimal EthereumTx with _from and transaction_index.
+async fn insert_tx_full(
+    pool: &PgPool,
+    tx_hash: &[u8],
+    block_id: i32,
+    from: &[u8],
+    tx_index: i32,
+) {
+    sqlx::query(
+        "INSERT INTO history_ethereumtx
+             (tx_hash, block_id, _from, transaction_index, gas, gas_price, nonce, value, type, created, modified)
+         VALUES ($1, $2, $3, $4, '0', '0', '0', '0', 0, NOW(), NOW())
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(tx_hash)
+    .bind(block_id)
+    .bind(from)
+    .bind(tx_index)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Insert a SafeStatus row directly (takes owned Vec<u8> slices for owners).
+async fn insert_safe_status_owned(
+    pool: &PgPool,
+    internal_tx_id: i64,
+    address: &[u8],
+    owners: &[Vec<u8>],
+    threshold: i64,
+    nonce: i64,
+    master_copy: &[u8],
+) {
+    sqlx::query(
+        "INSERT INTO history_safestatus
+             (internal_tx_id, address, owners, threshold, nonce,
+              master_copy, fallback_handler, guard, enabled_modules)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, '{}')
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(internal_tx_id)
+    .bind(address)
+    .bind(owners)
+    .bind(BigDecimal::from(threshold))
+    .bind(BigDecimal::from(nonce))
+    .bind(master_copy)
+    .bind(&vec![0u8; 20]) // fallback_handler
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Insert a delegate row with optional expiry.
+async fn insert_delegate(
+    pool: &PgPool,
+    safe_contract_id: Option<&[u8]>,
+    delegate: &[u8],
+    delegator: &[u8],
+    label: &str,
+    expiry_date: Option<chrono::DateTime<Utc>>,
+) {
+    sqlx::query(
+        "INSERT INTO history_safecontractdelegate
+             (safe_contract_id, delegate, delegator, label, read, write, expiry_date)
+         VALUES ($1, $2, $3, $4, TRUE, TRUE, $5)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(safe_contract_id)
+    .bind(delegate)
+    .bind(delegator)
+    .bind(label)
+    .bind(expiry_date)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+// ── G6: load_confirmations_required 3-tier fallback ─────────────────────────
+
+/// Tier 1: when SafeStatus exists for the nonce, return its threshold.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_confirmations_required_tier1_safe_status(pool: PgPool) {
+    let safe = addr(0xA1);
+    let master_copy = addr(0xCC);
+    let owner = addr(0xDD);
+
+    // Set up block → tx → internal_tx → safe_status at nonce=5, threshold=3
+    insert_block(&pool, 100).await;
+    let tx_hash = hash(0x10);
+    insert_tx_full(&pool, &tx_hash, 100, &addr(0x00), 0).await;
+    let itx_id = insert_internal_tx(&pool, &tx_hash, &safe, 100, "0").await;
+    insert_safe_status_owned(&pool, itx_id, &safe, &[owner.clone()], 3, 5, &master_copy).await;
+
+    // Also insert a SafeLastStatus with threshold=2 (should NOT be used)
+    let repo = SafeLastStatusRepo { pool: &pool };
+    repo.upsert(&SafeLastStatus {
+        address: safe.clone(),
+        internal_tx_id: itx_id,
+        owners: vec![owner],
+        threshold: bd(2),
+        nonce: bd(5),
+        master_copy,
+        fallback_handler: vec![0u8; 20],
+        guard: None,
+        enabled_modules: vec![],
+    }).await.unwrap();
+
+    // Insert a multisig tx at nonce=5 so we have a safe_tx_hash
+    let safe_tx_hash = insert_multisig_tx(&pool, &safe, 5, false, 0x01, true).await;
+
+    let result = common::repositories::multisig_transaction::load_confirmations_required(
+        &pool, &safe, &bd(5), &safe_tx_hash,
+    ).await;
+    assert_eq!(result, Some(3), "tier 1 should use SafeStatus threshold=3");
+}
+
+/// Tier 2: when SafeStatus is missing but SafeLastStatus exists, use its threshold.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_confirmations_required_tier2_safe_last_status(pool: PgPool) {
+    let safe = addr(0xA2);
+    let owner = addr(0xDD);
+
+    insert_block(&pool, 200).await;
+    let tx_hash = hash(0x20);
+    insert_tx_full(&pool, &tx_hash, 200, &addr(0x00), 0).await;
+    let itx_id = insert_internal_tx(&pool, &tx_hash, &safe, 200, "0").await;
+
+    // Only SafeLastStatus at threshold=4, no SafeStatus for this nonce
+    let repo = SafeLastStatusRepo { pool: &pool };
+    repo.upsert(&SafeLastStatus {
+        address: safe.clone(),
+        internal_tx_id: itx_id,
+        owners: vec![owner],
+        threshold: bd(4),
+        nonce: bd(10),
+        master_copy: addr(0xCC),
+        fallback_handler: vec![0u8; 20],
+        guard: None,
+        enabled_modules: vec![],
+    }).await.unwrap();
+
+    let safe_tx_hash = insert_multisig_tx(&pool, &safe, 7, false, 0x21, true).await;
+
+    let result = common::repositories::multisig_transaction::load_confirmations_required(
+        &pool, &safe, &bd(7), &safe_tx_hash,
+    ).await;
+    assert_eq!(result, Some(4), "tier 2 should use SafeLastStatus threshold=4");
+}
+
+/// Tier 3: when neither SafeStatus nor SafeLastStatus exists, fall back to COUNT(confirmations).
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_confirmations_required_tier3_confirmation_count(pool: PgPool) {
+    let safe = addr(0xA3);
+
+    insert_block(&pool, 300).await;
+    let tx_hash = hash(0x30);
+    insert_tx(&pool, &tx_hash, 300).await;
+
+    // Insert multisig tx but NO SafeStatus or SafeLastStatus
+    let safe_tx_hash = insert_multisig_tx(&pool, &safe, 0, false, 0x31, true).await;
+
+    // Add 3 confirmations
+    insert_confirmation(&pool, &safe_tx_hash, &addr(0xD1), 2).await;
+    insert_confirmation(&pool, &safe_tx_hash, &addr(0xD2), 2).await;
+    insert_confirmation(&pool, &safe_tx_hash, &addr(0xD3), 2).await;
+
+    let result = common::repositories::multisig_transaction::load_confirmations_required(
+        &pool, &safe, &bd(0), &safe_tx_hash,
+    ).await;
+    assert_eq!(result, Some(3), "tier 3 should return COUNT(confirmations)=3");
+}
+
+/// When nothing exists at all, tier 3 returns 0 (not None).
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_confirmations_required_tier3_zero_confirmations(pool: PgPool) {
+    let safe = addr(0xA4);
+
+    insert_block(&pool, 400).await;
+    let tx_hash = hash(0x40);
+    insert_tx(&pool, &tx_hash, 400).await;
+
+    let safe_tx_hash = insert_multisig_tx(&pool, &safe, 0, false, 0x41, true).await;
+
+    let result = common::repositories::multisig_transaction::load_confirmations_required(
+        &pool, &safe, &bd(0), &safe_tx_hash,
+    ).await;
+    assert_eq!(result, Some(0), "tier 3 with 0 confirmations should return Some(0)");
+}
+
+// ── G1+G2: SafeLastStatusRepo::get_or_generate ─────────────────────────────
+
+/// Tier 1: when SafeLastStatus exists, return it directly without touching SafeStatus.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_get_or_generate_tier1_direct(pool: PgPool) {
+    let safe = addr(0xB1);
+    let owner = addr(0xEE);
+
+    insert_block(&pool, 500).await;
+    let tx_hash = hash(0x50);
+    insert_tx(&pool, &tx_hash, 500).await;
+    let itx_id = insert_internal_tx(&pool, &tx_hash, &safe, 500, "0").await;
+
+    let repo = SafeLastStatusRepo { pool: &pool };
+    repo.upsert(&SafeLastStatus {
+        address: safe.clone(),
+        internal_tx_id: itx_id,
+        owners: vec![owner.clone()],
+        threshold: bd(1),
+        nonce: bd(7),
+        master_copy: addr(0xCC),
+        fallback_handler: vec![0u8; 20],
+        guard: None,
+        enabled_modules: vec![],
+    }).await.unwrap();
+
+    let result = repo.get_or_generate(&safe).await.unwrap();
+    assert!(result.is_some(), "should find SafeLastStatus directly");
+    let s = result.unwrap();
+    assert_eq!(s.nonce, bd(7));
+    assert_eq!(s.threshold, bd(1));
+    assert_eq!(s.owners, vec![owner]);
+}
+
+/// Tier 2: when SafeLastStatus is missing, build from SafeStatus and persist.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_get_or_generate_tier2_from_safe_status(pool: PgPool) {
+    let safe = addr(0xB2);
+    let owner1 = addr(0xE1);
+    let owner2 = addr(0xE2);
+    let master_copy = addr(0xCC);
+
+    // Create two SafeStatus rows at different nonces (5 and 10)
+    // The one at nonce 10 should be selected (highest nonce)
+    insert_block(&pool, 600).await;
+    insert_block(&pool, 601).await;
+
+    let tx1 = hash(0x61);
+    let tx2 = hash(0x62);
+    insert_tx_full(&pool, &tx1, 600, &addr(0x00), 0).await;
+    insert_tx_full(&pool, &tx2, 601, &addr(0x00), 1).await;
+
+    let itx1 = insert_internal_tx(&pool, &tx1, &safe, 600, "0").await;
+    let itx2 = insert_internal_tx(&pool, &tx2, &safe, 601, "0").await;
+
+    insert_safe_status_owned(&pool, itx1, &safe, &[owner1.clone()], 1, 5, &master_copy).await;
+    insert_safe_status_owned(&pool, itx2, &safe, &[owner1.clone(), owner2.clone()], 2, 10, &master_copy).await;
+
+    let repo = SafeLastStatusRepo { pool: &pool };
+
+    // Confirm SafeLastStatus does not exist yet
+    assert!(repo.find_by_address(&safe).await.unwrap().is_none());
+
+    // get_or_generate should fall back to SafeStatus
+    let result = repo.get_or_generate(&safe).await.unwrap();
+    assert!(result.is_some(), "should build from SafeStatus");
+    let s = result.unwrap();
+    assert_eq!(s.nonce, bd(10), "should pick the latest SafeStatus (nonce=10)");
+    assert_eq!(s.threshold, bd(2), "threshold should come from nonce=10 status");
+    assert_eq!(s.owners.len(), 2, "should have 2 owners from nonce=10");
+
+    // Verify it was persisted to SafeLastStatus
+    let persisted = repo.find_by_address(&safe).await.unwrap();
+    assert!(persisted.is_some(), "should have been auto-persisted");
+    assert_eq!(persisted.unwrap().nonce, bd(10));
+}
+
+/// Tier 3: when neither SafeLastStatus nor SafeStatus exists, return None.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_get_or_generate_tier3_not_found(pool: PgPool) {
+    let safe = addr(0xB3);
+    let repo = SafeLastStatusRepo { pool: &pool };
+
+    let result = repo.get_or_generate(&safe).await.unwrap();
+    assert!(result.is_none(), "unknown address should return None");
+}
+
+// ── G4: DelegateRepo::get_for_safe ──────────────────────────────────────────
+
+use common::repositories::delegate::DelegateRepo;
+
+/// get_for_safe returns delegates scoped to the Safe or global (NULL safe_contract_id),
+/// only if delegator is in owner_addresses and not expired.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_get_for_safe_basic(pool: PgPool) {
+    let safe = addr(0xC1);
+    let owner1 = addr(0xD1);
+    let owner2 = addr(0xD2);
+    let delegate_a = addr(0xA1);
+    let delegate_b = addr(0xA2);
+    let delegate_c = addr(0xA3);
+    let non_owner = addr(0xF1);
+
+    // Set up safe_contract so FK constraint is satisfied
+    insert_block(&pool, 700).await;
+    let eth_tx = hash(0x70);
+    insert_tx(&pool, &eth_tx, 700).await;
+    insert_safe_contract(&pool, &safe, &eth_tx).await;
+
+    // Delegate A: scoped to this Safe, delegated by owner1, no expiry
+    insert_delegate(&pool, Some(&safe), &delegate_a, &owner1, "A", None).await;
+
+    // Delegate B: global (NULL safe_contract_id), delegated by owner2, no expiry
+    insert_delegate(&pool, None, &delegate_b, &owner2, "B", None).await;
+
+    // Delegate C: scoped to Safe, delegated by non_owner — should NOT match
+    insert_delegate(&pool, Some(&safe), &delegate_c, &non_owner, "C", None).await;
+
+    let repo = DelegateRepo { pool: &pool };
+    let owners = vec![owner1.clone(), owner2.clone()];
+
+    let results = repo.get_for_safe(&safe, &owners).await.unwrap();
+    let delegate_addrs: Vec<&[u8]> = results.iter().map(|d| d.delegate.as_slice()).collect();
+
+    assert!(delegate_addrs.contains(&delegate_a.as_slice()), "scoped delegate A should be found");
+    assert!(delegate_addrs.contains(&delegate_b.as_slice()), "global delegate B should be found");
+    assert!(!delegate_addrs.contains(&delegate_c.as_slice()), "delegate C with non-owner delegator should NOT be found");
+}
+
+/// get_for_safe excludes expired delegates.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_get_for_safe_excludes_expired(pool: PgPool) {
+    let safe = addr(0xC2);
+    let owner = addr(0xD1);
+    let delegate_expired = addr(0xA4);
+    let delegate_valid = addr(0xA5);
+
+    insert_block(&pool, 710).await;
+    let eth_tx = hash(0x71);
+    insert_tx(&pool, &eth_tx, 710).await;
+    insert_safe_contract(&pool, &safe, &eth_tx).await;
+
+    let past = Utc::now() - chrono::Duration::hours(1);
+    let future = Utc::now() + chrono::Duration::hours(24);
+
+    insert_delegate(&pool, Some(&safe), &delegate_expired, &owner, "expired", Some(past)).await;
+    insert_delegate(&pool, Some(&safe), &delegate_valid, &owner, "valid", Some(future)).await;
+
+    let repo = DelegateRepo { pool: &pool };
+    let results = repo.get_for_safe(&safe, &[owner]).await.unwrap();
+
+    assert_eq!(results.len(), 1, "only the non-expired delegate should match");
+    assert_eq!(results[0].delegate, delegate_valid);
+}
+
+/// get_for_safe with empty owner_addresses returns empty.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_get_for_safe_empty_owners(pool: PgPool) {
+    let safe = addr(0xC3);
+    let repo = DelegateRepo { pool: &pool };
+
+    let results = repo.get_for_safe(&safe, &[]).await.unwrap();
+    assert!(results.is_empty(), "empty owners should return empty");
+}
+
+// ── G4: DelegateRepo::is_delegate_for_safe ──────────────────────────────────
+
+/// is_delegate_for_safe returns true for valid delegate, false for invalid.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_is_delegate_for_safe(pool: PgPool) {
+    let safe = addr(0xC4);
+    let owner = addr(0xD1);
+    let delegate = addr(0xA6);
+    let stranger = addr(0xF2);
+
+    insert_block(&pool, 720).await;
+    let eth_tx = hash(0x72);
+    insert_tx(&pool, &eth_tx, 720).await;
+    insert_safe_contract(&pool, &safe, &eth_tx).await;
+
+    insert_delegate(&pool, Some(&safe), &delegate, &owner, "test", None).await;
+
+    let repo = DelegateRepo { pool: &pool };
+    let owners = vec![owner.clone()];
+
+    assert!(
+        repo.is_delegate_for_safe(&safe, &delegate, &owners).await.unwrap(),
+        "valid delegate should return true"
+    );
+    assert!(
+        !repo.is_delegate_for_safe(&safe, &stranger, &owners).await.unwrap(),
+        "stranger should return false"
+    );
+    assert!(
+        !repo.is_delegate_for_safe(&safe, &delegate, &[]).await.unwrap(),
+        "empty owners should return false"
+    );
+}
+
+// ── G5: DelegateRepo::get_delegates_for_safe_and_owners ─────────────────────
+
+/// get_delegates_for_safe_and_owners returns DISTINCT delegate addresses.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_get_delegates_for_safe_and_owners(pool: PgPool) {
+    let safe = addr(0xC5);
+    let owner1 = addr(0xD1);
+    let owner2 = addr(0xD2);
+    let delegate = addr(0xA7);
+
+    insert_block(&pool, 730).await;
+    let eth_tx = hash(0x73);
+    insert_tx(&pool, &eth_tx, 730).await;
+    insert_safe_contract(&pool, &safe, &eth_tx).await;
+
+    // Same delegate added by two different owners → should appear only once
+    insert_delegate(&pool, Some(&safe), &delegate, &owner1, "by-owner1", None).await;
+    // unique constraint (safe_contract_id, delegate, delegator), different delegator is ok
+    insert_delegate(&pool, Some(&safe), &delegate, &owner2, "by-owner2", None).await;
+
+    let repo = DelegateRepo { pool: &pool };
+    let delegates = repo.get_delegates_for_safe_and_owners(&safe, &[owner1, owner2]).await.unwrap();
+
+    assert_eq!(delegates.len(), 1, "delegate should appear exactly once (DISTINCT)");
+    assert_eq!(delegates[0], delegate);
+}
+
+// ── G5: DelegateRepo::remove_delegates_for_owner_in_safe ────────────────────
+
+/// remove_delegates_for_owner_in_safe deletes only scoped delegates for that owner.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_remove_delegates_for_owner_in_safe(pool: PgPool) {
+    let safe = addr(0xC6);
+    let owner1 = addr(0xD1);
+    let owner2 = addr(0xD2);
+    let delegate1 = addr(0xA8);
+    let delegate2 = addr(0xA9);
+
+    insert_block(&pool, 740).await;
+    let eth_tx = hash(0x74);
+    insert_tx(&pool, &eth_tx, 740).await;
+    insert_safe_contract(&pool, &safe, &eth_tx).await;
+
+    insert_delegate(&pool, Some(&safe), &delegate1, &owner1, "d1", None).await;
+    insert_delegate(&pool, Some(&safe), &delegate2, &owner2, "d2", None).await;
+
+    let repo = DelegateRepo { pool: &pool };
+
+    // Remove owner1's delegates
+    let deleted = repo.remove_delegates_for_owner_in_safe(&safe, &owner1).await.unwrap();
+    assert_eq!(deleted, 1, "should delete 1 row");
+
+    // owner2's delegate should still exist
+    let remaining = repo.list(Some(&safe), None, None, None).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].delegator, owner2);
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Django parity tests — ported from test_models.py
+// ══════════════════════════════════════════════════════════════════════════════
+
+use common::repositories::multisig_confirmation::MultisigConfirmationRepo;
+use common::repositories::token::TokenRepo;
+
+// ── test_with_confirmations / test_without_confirmations ──────────────────
+
+/// Django: MultisigTransaction.objects.with_confirmations() returns only txs
+/// that have at least one MultisigConfirmation row.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_with_confirmations_filter(pool: PgPool) {
+    let safe = addr(0xE1);
+
+    insert_block(&pool, 800).await;
+    insert_tx(&pool, &hash(0x80), 800).await;
+
+    // tx1: has a confirmation
+    let hash1 = insert_multisig_tx(&pool, &safe, 0, false, 0xE1, true).await;
+    insert_confirmation(&pool, &hash1, &addr(0xD1), 2).await;
+
+    // tx2: no confirmations
+    let _hash2 = insert_multisig_tx(&pool, &safe, 1, false, 0xE2, true).await;
+
+    let repo = MultisigTransactionRepo { pool: &pool };
+
+    // has_confirmations=true should return only tx1
+    let mut filter = common::repositories::multisig_transaction::MultisigTxQueryFilter::default();
+    filter.has_confirmations = Some(true);
+    let (count, results) = repo.list_for_safe_filtered(&safe, &filter, 100, 0).await.unwrap();
+    assert_eq!(results.len(), 1, "only tx with confirmations should be returned");
+    assert_eq!(count, 1);
+    assert_eq!(results[0].safe_tx_hash, hash1);
+
+    // has_confirmations=false (None filter) should return both
+    filter.has_confirmations = None;
+    let (count, results) = repo.list_for_safe_filtered(&safe, &filter, 100, 0).await.unwrap();
+    assert_eq!(count, 2, "no filter should return all");
+    assert_eq!(results.len(), 2);
+}
+
+// ── test_count_unique_nonce ──────────────────────────────────────────────────
+
+/// Django: count_unique_nonce counts distinct nonce values.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_count_unique_nonce(pool: PgPool) {
+    let safe = addr(0xE3);
+
+    insert_block(&pool, 810).await;
+    insert_tx(&pool, &hash(0x81), 810).await;
+
+    // Two txs at nonce=0 (same nonce, different hashes)
+    insert_multisig_tx(&pool, &safe, 0, false, 0xE3, true).await;
+    insert_multisig_tx(&pool, &safe, 0, false, 0xE4, true).await;
+
+    // One tx at nonce=1
+    insert_multisig_tx(&pool, &safe, 1, false, 0xE5, true).await;
+
+    let repo = MultisigTransactionRepo { pool: &pool };
+    let count = repo.count_unique_nonce(&safe).await.unwrap();
+    assert_eq!(count, 2, "should count 2 unique nonces (0 and 1)");
+}
+
+// ── test_queued_advanced (Django: test_queued edge cases) ─────────────────
+
+/// Queued txs: only non-executed with nonce > max executed nonce.
+/// Txs from other Safes should not affect the result.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_queued_other_safe_does_not_affect(pool: PgPool) {
+    let safe1 = addr(0xE6);
+    let safe2 = addr(0xE7);
+
+    insert_block(&pool, 1).await; // needed by insert_multisig_tx(executed=true) which uses block_id=1
+    insert_block(&pool, 820).await;
+    insert_tx(&pool, &hash(0x82), 820).await;
+
+    // safe1: executed at nonce=0, pending at nonce=1 (queued)
+    insert_multisig_tx(&pool, &safe1, 0, true, 0xF1, true).await;
+    insert_multisig_tx(&pool, &safe1, 1, false, 0xF2, true).await;
+
+    // safe2: pending at nonce=0 (queued for safe2, not safe1)
+    insert_multisig_tx(&pool, &safe2, 0, false, 0xF3, true).await;
+
+    let repo = MultisigTransactionRepo { pool: &pool };
+
+    // safe1: max executed nonce=0, so queued = nonce > 0
+    let queued1 = repo.queued(&safe1, &bd(0)).await.unwrap();
+    assert_eq!(queued1.len(), 1, "safe1 should have 1 queued tx at nonce=1");
+    assert_eq!(queued1[0].nonce, bd(1));
+
+    // safe2: no executed txs, so queued with nonce > -1 (all pending)
+    let queued2 = repo.queued(&safe2, &bd(-1)).await.unwrap();
+    assert_eq!(queued2.len(), 1, "safe2 should have 1 queued tx at nonce=0");
+    assert_eq!(queued2[0].nonce, bd(0));
+}
+
+/// Queued: pending tx with nonce <= max executed nonce is NOT queued.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_queued_old_nonce_excluded(pool: PgPool) {
+    let safe = addr(0xE8);
+
+    insert_block(&pool, 1).await; // needed by insert_multisig_tx(executed=true) which uses block_id=1
+    insert_block(&pool, 830).await;
+    insert_tx(&pool, &hash(0x83), 830).await;
+
+    // Executed at nonce=5
+    insert_multisig_tx(&pool, &safe, 5, true, 0xF4, true).await;
+
+    // Pending at nonce=3 (older than executed -> NOT queued)
+    insert_multisig_tx(&pool, &safe, 3, false, 0xF5, true).await;
+
+    // Pending at nonce=6 (newer -> IS queued)
+    insert_multisig_tx(&pool, &safe, 6, false, 0xF6, true).await;
+
+    let repo = MultisigTransactionRepo { pool: &pool };
+    // Max executed nonce=5, so queued = nonce > 5
+    let queued = repo.queued(&safe, &bd(5)).await.unwrap();
+    assert_eq!(queued.len(), 1, "only nonce=6 should be queued");
+    assert_eq!(queued[0].nonce, bd(6));
+}
+
+// ── test_exists_with_nonce ───────────────────────────────────────────────────
+
+/// Django: exists_with_nonce returns true if an executed tx exists at that nonce.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_exists_with_nonce(pool: PgPool) {
+    let safe = addr(0xE9);
+
+    insert_block(&pool, 1).await; // needed by insert_multisig_tx(executed=true) which uses block_id=1
+    insert_block(&pool, 840).await;
+    insert_tx(&pool, &hash(0x84), 840).await;
+
+    // Executed tx at nonce=0
+    insert_multisig_tx(&pool, &safe, 0, true, 0xF7, true).await;
+
+    // Pending tx at nonce=1
+    insert_multisig_tx(&pool, &safe, 1, false, 0xF8, true).await;
+
+    let repo = MultisigTransactionRepo { pool: &pool };
+    assert!(repo.exists_with_nonce(&safe, &bd(0)).await.unwrap(), "nonce=0 tx should exist");
+    assert!(repo.exists_with_nonce(&safe, &bd(1)).await.unwrap(), "nonce=1 tx should exist");
+    assert!(!repo.exists_with_nonce(&safe, &bd(99)).await.unwrap(), "non-existent nonce should not exist");
+}
+
+// ── test_delete_by_hash ──────────────────────────────────────────────────────
+
+/// Django: MultisigTransaction can be deleted by safe_tx_hash.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_delete_by_hash(pool: PgPool) {
+    let safe = addr(0xEA);
+
+    insert_block(&pool, 850).await;
+    insert_tx(&pool, &hash(0x85), 850).await;
+
+    let safe_tx_hash = insert_multisig_tx(&pool, &safe, 0, false, 0xF9, true).await;
+
+    let repo = MultisigTransactionRepo { pool: &pool };
+
+    // Verify it exists
+    assert!(repo.find_by_hash(&safe_tx_hash).await.unwrap().is_some());
+
+    // Delete it
+    assert!(repo.delete_by_hash(&safe_tx_hash).await.unwrap(), "should return true on delete");
+
+    // Verify it's gone
+    assert!(repo.find_by_hash(&safe_tx_hash).await.unwrap().is_none());
+
+    // Delete again should return false
+    assert!(!repo.delete_by_hash(&safe_tx_hash).await.unwrap(), "should return false if already deleted");
+}
+
+// ── Token type tests (Django: test_token_querysets) ──────────────────────────
+
+/// ERC20 tokens have decimals, ERC721 tokens have NULL decimals.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_token_erc20_vs_erc721(pool: PgPool) {
+    let repo = TokenRepo { pool: &pool };
+
+    // Insert ERC20 token (decimals=18)
+    let erc20_addr = addr(0xA1);
+    let erc20 = repo.upsert(&erc20_addr, "TestCoin", "TC", Some(18), None).await.unwrap();
+    assert!(erc20.is_erc20());
+    assert!(!erc20.is_erc721());
+    assert_eq!(erc20.token_type(), "ERC20");
+
+    // Insert ERC721 token (decimals=NULL)
+    let erc721_addr = addr(0xA2);
+    let erc721 = repo.upsert(&erc721_addr, "TestNFT", "TNFT", None, None).await.unwrap();
+    assert!(erc721.is_erc721());
+    assert!(!erc721.is_erc20());
+    assert_eq!(erc721.token_type(), "ERC721");
+}
+
+/// ERC20 with zero decimals is still ERC20 (not ERC721).
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_token_zero_decimals_is_erc20(pool: PgPool) {
+    let repo = TokenRepo { pool: &pool };
+    let t = repo.upsert(&addr(0xA3), "ZeroDec", "ZD", Some(0), None).await.unwrap();
+    assert!(t.is_erc20(), "decimals=0 is ERC20, not ERC721");
+    assert_eq!(t.token_type(), "ERC20");
+}
+
+// ── Token trusted/spam filtering (Django: test_token_trusted_spam_queryset) ──
+
+/// Token trust and spam flags are correctly stored and retrieved.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_token_trusted_and_spam_flags(pool: PgPool) {
+    let repo = TokenRepo { pool: &pool };
+
+    // Insert a token, then set trusted/spam flags directly
+    let t_addr = addr(0xB1);
+    repo.upsert(&t_addr, "TrustedCoin", "TRC", Some(18), None).await.unwrap();
+
+    // Set trusted=true
+    sqlx::query("UPDATE tokens_token SET trusted = TRUE WHERE address = $1")
+        .bind(&t_addr)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let t = repo.find_by_address(&t_addr).await.unwrap().unwrap();
+    assert!(t.trusted, "token should be trusted");
+    assert!(!t.spam, "token should not be spam");
+
+    // Set spam=true
+    sqlx::query("UPDATE tokens_token SET spam = TRUE WHERE address = $1")
+        .bind(&t_addr)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let t = repo.find_by_address(&t_addr).await.unwrap().unwrap();
+    assert!(t.trusted, "token should still be trusted");
+    assert!(t.spam, "token should now be spam");
+}
+
+// ── Token upsert semantics (Django: test_token_create_truncate) ──────────────
+
+/// Token upsert updates name/symbol on conflict instead of failing.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_token_upsert_updates_on_conflict(pool: PgPool) {
+    let repo = TokenRepo { pool: &pool };
+    let t_addr = addr(0xB2);
+
+    // First insert
+    let t1 = repo.upsert(&t_addr, "OriginalName", "ORIG", Some(18), None).await.unwrap();
+    assert_eq!(t1.name, "OriginalName");
+    assert_eq!(t1.symbol, "ORIG");
+
+    // Upsert with new name/symbol
+    let t2 = repo.upsert(&t_addr, "UpdatedName", "UPDT", Some(18), None).await.unwrap();
+    assert_eq!(t2.name, "UpdatedName");
+    assert_eq!(t2.symbol, "UPDT");
+
+    // Verify only one token exists
+    let count = repo.count().await.unwrap();
+    assert_eq!(count, 1, "upsert should not create a duplicate");
+}
+
+// ── Token logo URI (Django: test_token_get_full_logo_uri) ────────────────────
+
+/// Token::get_full_logo_uri falls back to constructed URL when logo/logo_uri are empty.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_token_logo_uri_fallback(pool: PgPool) {
+    let repo = TokenRepo { pool: &pool };
+    let t_addr = addr(0xB3);
+
+    // No logo_uri, no logo file -> falls back to constructed URL
+    let t = repo.upsert(&t_addr, "NoLogo", "NL", Some(18), None).await.unwrap();
+    let uri = t.get_full_logo_uri(None);
+    assert!(uri.is_some(), "should always return Some");
+    let uri = uri.unwrap();
+    assert!(uri.contains("tokens/logos/"), "fallback should use tokens/logos/ path");
+    assert!(uri.ends_with(".png"), "fallback should end with .png");
+
+    // With explicit logo_uri -> returns it directly
+    let t2 = repo.upsert(&addr(0xB4), "HasLogo", "HL", Some(18), Some("https://example.com/logo.png")).await.unwrap();
+    let uri2 = t2.get_full_logo_uri(None).unwrap();
+    assert_eq!(uri2, "https://example.com/logo.png", "explicit logo_uri should be returned");
+}
+
+// ── Token find_by_addresses (batch lookup) ───────────────────────────────────
+
+/// find_by_addresses returns tokens for existing addresses, ignores unknown.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_token_find_by_addresses(pool: PgPool) {
+    let repo = TokenRepo { pool: &pool };
+
+    let a1 = addr(0xC1);
+    let a2 = addr(0xC2);
+    let a3 = addr(0xC3); // not inserted
+
+    repo.upsert(&a1, "Token1", "T1", Some(18), None).await.unwrap();
+    repo.upsert(&a2, "Token2", "T2", Some(8), None).await.unwrap();
+
+    let results = repo.find_by_addresses(&[a1.clone(), a2.clone(), a3.clone()]).await.unwrap();
+    assert_eq!(results.len(), 2, "should find 2 out of 3");
+
+    let empty = repo.find_by_addresses(&[]).await.unwrap();
+    assert!(empty.is_empty(), "empty input should return empty");
+}
+
+// ── MultisigConfirmation list_by_tx_hash ─────────────────────────────────────
+
+/// Confirmations are returned for a given safe_tx_hash.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_list_confirmations_by_tx_hash(pool: PgPool) {
+    let safe = addr(0xEB);
+
+    insert_block(&pool, 860).await;
+    insert_tx(&pool, &hash(0x86), 860).await;
+
+    let safe_tx_hash = insert_multisig_tx(&pool, &safe, 0, false, 0xFA, true).await;
+
+    // Add 2 confirmations with different owners
+    insert_confirmation(&pool, &safe_tx_hash, &addr(0xD1), 2).await;
+    insert_confirmation(&pool, &safe_tx_hash, &addr(0xD2), 2).await;
+
+    let repo = MultisigConfirmationRepo { pool: &pool };
+    let confs = repo.list_by_tx_hash(&safe_tx_hash).await.unwrap();
+    assert_eq!(confs.len(), 2, "should have 2 confirmations");
+
+    // Different hash should return empty
+    let empty = repo.list_by_tx_hash(&hash(0xFF)).await.unwrap();
+    assert!(empty.is_empty(), "unknown hash should have 0 confirmations");
+}
+
+// ── SafeLastStatus: safes_for_owner with pagination (Django: addresses_for_owner v2) ──
+
+/// safes_for_owner returns full SafeLastStatus rows with correct pagination.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_safes_for_owner_paginated(pool: PgPool) {
+    let owner = addr(0xEC);
+
+    // Create 3 Safes owned by the same owner
+    for i in 0..3u8 {
+        let safe = {
+            let mut a = vec![0u8; 20];
+            a[0] = 0xD0 + i;
+            a
+        };
+        insert_block(&pool, 900 + i as i32).await;
+        let tx = {
+            let mut h = vec![0u8; 32];
+            h[0] = 0x90 + i;
+            h
+        };
+        insert_tx(&pool, &tx, 900 + i as i32).await;
+        let itx_id = insert_internal_tx(&pool, &tx, &safe, 900 + i as i32, "0").await;
+
+        let repo = SafeLastStatusRepo { pool: &pool };
+        repo.upsert(&SafeLastStatus {
+            address: safe,
+            internal_tx_id: itx_id,
+            owners: vec![owner.clone()],
+            threshold: bd(1),
+            nonce: bd(0),
+            master_copy: addr(0xCC),
+            fallback_handler: vec![0u8; 20],
+            guard: None,
+            enabled_modules: vec![],
+        }).await.unwrap();
+    }
+
+    let repo = SafeLastStatusRepo { pool: &pool };
+
+    // Get all 3
+    let (results, count) = repo.safes_for_owner(&owner, 100, 0).await.unwrap();
+    assert_eq!(count, 3, "total count should be 3");
+    assert_eq!(results.len(), 3, "should return all 3");
+
+    // Paginate: limit=2, offset=0
+    let (page1, count) = repo.safes_for_owner(&owner, 2, 0).await.unwrap();
+    assert_eq!(count, 3, "total count unchanged with pagination");
+    assert_eq!(page1.len(), 2, "page 1 should have 2 items");
+
+    // Paginate: limit=2, offset=2
+    let (page2, _) = repo.safes_for_owner(&owner, 2, 2).await.unwrap();
+    assert_eq!(page2.len(), 1, "page 2 should have 1 item");
+}
+
+// ── SafeLastStatus: safes_for_module with pagination ─────────────────────────
+
+/// safes_for_module returns Safes where the given address is an enabled module.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_safes_for_module_paginated(pool: PgPool) {
+    let module = addr(0xED);
+    let safe = addr(0xD4);
+
+    insert_block(&pool, 910).await;
+    let tx = hash(0x91);
+    insert_tx(&pool, &tx, 910).await;
+    let itx_id = insert_internal_tx(&pool, &tx, &safe, 910, "0").await;
+
+    let repo = SafeLastStatusRepo { pool: &pool };
+    repo.upsert(&SafeLastStatus {
+        address: safe.clone(),
+        internal_tx_id: itx_id,
+        owners: vec![addr(0xEE)],
+        threshold: bd(1),
+        nonce: bd(0),
+        master_copy: addr(0xCC),
+        fallback_handler: vec![0u8; 20],
+        guard: None,
+        enabled_modules: vec![module.clone()],
+    }).await.unwrap();
+
+    let (results, count) = repo.safes_for_module(&module, 100, 0).await.unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].address, safe);
+
+    // Unknown module returns empty
+    let (results, count) = repo.safes_for_module(&addr(0xFF), 100, 0).await.unwrap();
+    assert_eq!(count, 0);
+    assert!(results.is_empty());
+}
+
+// ── MultisigTransaction ordering validation ──────────────────────────────────
+
+/// Django: ordering_fields whitelist — invalid fields rejected.
+#[test]
+fn test_ordering_validation() {
+    use common::repositories::multisig_transaction::validate_ordering;
+
+    assert!(validate_ordering("nonce").is_ok());
+    assert!(validate_ordering("-nonce").is_ok());
+    assert!(validate_ordering("created").is_ok());
+    assert!(validate_ordering("-created").is_ok());
+    assert!(validate_ordering("modified").is_ok());
+    assert!(validate_ordering("-modified").is_ok());
+
+    assert!(validate_ordering("invalid").is_err());
+    assert!(validate_ordering("address").is_err());
+    assert!(validate_ordering("safe_tx_hash").is_err());
+}
+
+// ── Confirmation exists_for_owner ────────────────────────────────────────────
+
+/// Django: MultisigConfirmation.objects.filter(owner=...) duplicate check.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_confirmation_exists_for_owner(pool: PgPool) {
+    let safe = addr(0xEE);
+
+    insert_block(&pool, 870).await;
+    insert_tx(&pool, &hash(0x87), 870).await;
+
+    let safe_tx_hash = insert_multisig_tx(&pool, &safe, 0, false, 0xFB, true).await;
+    insert_confirmation(&pool, &safe_tx_hash, &addr(0xD1), 2).await;
+
+    let repo = MultisigConfirmationRepo { pool: &pool };
+
+    assert!(
+        repo.exists_for_owner(&safe_tx_hash, &addr(0xD1)).await.unwrap(),
+        "owner who confirmed should exist"
+    );
+    assert!(
+        !repo.exists_for_owner(&safe_tx_hash, &addr(0xD2)).await.unwrap(),
+        "owner who did NOT confirm should not exist"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Django parity: last_nonce
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Ported from Python test_last_nonce.
+/// Returns MAX(nonce) of executed txs only; None if no executed txs.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_last_nonce(pool: PgPool) {
+    let safe = addr(0xF0);
+    insert_block(&pool, 1).await;
+
+    let repo = MultisigTransactionRepo { pool: &pool };
+
+    // No txs → None
+    assert!(repo.last_nonce(&safe).await.unwrap().is_none());
+
+    // Insert executed tx at nonce=0
+    insert_multisig_tx(&pool, &safe, 0, true, 0xA0, true).await;
+    assert_eq!(repo.last_nonce(&safe).await.unwrap(), Some(bd(0)));
+
+    // Insert executed tx at nonce=25
+    insert_multisig_tx(&pool, &safe, 25, true, 0xA1, true).await;
+    assert_eq!(repo.last_nonce(&safe).await.unwrap(), Some(bd(25)));
+
+    // Insert executed tx at nonce=13 (lower) — MAX should still be 25
+    insert_multisig_tx(&pool, &safe, 13, true, 0xA2, true).await;
+    assert_eq!(repo.last_nonce(&safe).await.unwrap(), Some(bd(25)));
+
+    // Insert pending tx at nonce=99 — should NOT affect last_nonce (only executed)
+    insert_multisig_tx(&pool, &safe, 99, false, 0xA3, true).await;
+    assert_eq!(repo.last_nonce(&safe).await.unwrap(), Some(bd(25)));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Django parity: count_unique_nonce
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Ported from Python: count_unique_nonce returns distinct nonce count for trusted txs.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_count_unique_nonce_trusted_only(pool: PgPool) {
+    let safe = addr(0xF1);
+    insert_block(&pool, 1).await;
+
+    let repo = MultisigTransactionRepo { pool: &pool };
+
+    // No txs → 0
+    assert_eq!(repo.count_unique_nonce(&safe).await.unwrap(), 0);
+
+    // Trusted tx at nonce=0
+    insert_multisig_tx(&pool, &safe, 0, false, 0xB0, true).await;
+    assert_eq!(repo.count_unique_nonce(&safe).await.unwrap(), 1);
+
+    // Another trusted tx at nonce=1
+    insert_multisig_tx(&pool, &safe, 1, false, 0xB1, true).await;
+    assert_eq!(repo.count_unique_nonce(&safe).await.unwrap(), 2);
+
+    // Untrusted tx at nonce=2 — NOT counted
+    insert_multisig_tx(&pool, &safe, 2, false, 0xB2, false).await;
+    assert_eq!(repo.count_unique_nonce(&safe).await.unwrap(), 2);
+
+    // Another trusted tx at nonce=0 (duplicate nonce) — still 2 distinct
+    insert_multisig_tx(&pool, &safe, 0, false, 0xB3, true).await;
+    assert_eq!(repo.count_unique_nonce(&safe).await.unwrap(), 2);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Django parity: is_delegate_for_safe
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Ported from Python test_get_for_safe_and_delegate.
+/// Delegate lookup: safe-scoped vs global, expiry, owner matching.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_is_delegate_for_safe_scoped(pool: PgPool) {
+    let safe = addr(0xF2);
+    let owner = addr(0xF3);
+    let delegate = addr(0xF4);
+    let non_delegate = addr(0xF5);
+    let other_safe = addr(0xF6);
+
+    // Setup: need a SafeContract for the delegate FK
+    insert_block(&pool, 900).await;
+    insert_tx(&pool, &hash(0x90), 900).await;
+    sqlx::query("INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned) VALUES ($1, $2, NOW(), false)")
+        .bind(&safe)
+        .bind(&hash(0x90))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let repo = DelegateRepo { pool: &pool };
+
+    // No delegates → false
+    assert!(!repo.is_delegate_for_safe(&safe, &delegate, &[owner.clone()]).await.unwrap());
+
+    // Add a safe-scoped delegate
+    sqlx::query(
+        "INSERT INTO history_safecontractdelegate (safe_contract_id, delegate, delegator, label, read, write, expiry_date) VALUES ($1, $2, $3, 'test', true, true, NULL)"
+    )
+    .bind(&safe)
+    .bind(&delegate)
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Now delegate is authorized for this safe
+    assert!(repo.is_delegate_for_safe(&safe, &delegate, &[owner.clone()]).await.unwrap());
+
+    // Non-delegate is still not authorized
+    assert!(!repo.is_delegate_for_safe(&safe, &non_delegate, &[owner.clone()]).await.unwrap());
+
+    // Delegate is NOT authorized for a different safe
+    assert!(!repo.is_delegate_for_safe(&other_safe, &delegate, &[owner.clone()]).await.unwrap());
+
+    // Empty owners list → false
+    assert!(!repo.is_delegate_for_safe(&safe, &delegate, &[]).await.unwrap());
+}
+
+/// Ported from Python: global delegate (safe_contract_id IS NULL) works for any safe.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_is_delegate_global_scope(pool: PgPool) {
+    let owner = addr(0xF7);
+    let delegate = addr(0xF8);
+    let any_safe1 = addr(0xF9);
+    let any_safe2 = addr(0xFA);
+
+    // Global delegate (safe_contract_id = NULL)
+    sqlx::query(
+        "INSERT INTO history_safecontractdelegate (safe_contract_id, delegate, delegator, label, read, write, expiry_date) VALUES (NULL, $1, $2, 'global', true, true, NULL)"
+    )
+    .bind(&delegate)
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repo = DelegateRepo { pool: &pool };
+
+    // Works for any safe, as long as owner is in the list
+    assert!(repo.is_delegate_for_safe(&any_safe1, &delegate, &[owner.clone()]).await.unwrap());
+    assert!(repo.is_delegate_for_safe(&any_safe2, &delegate, &[owner.clone()]).await.unwrap());
+
+    // Wrong owner → false
+    assert!(!repo.is_delegate_for_safe(&any_safe1, &delegate, &[addr(0xFB)]).await.unwrap());
+}
+
+/// Ported from Python: expired delegate should not be authorized.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_is_delegate_expired(pool: PgPool) {
+    let owner = addr(0xFC);
+    let delegate = addr(0xFD);
+    let safe = addr(0xFE);
+
+    // Insert expired delegate (expiry_date in the past)
+    sqlx::query(
+        "INSERT INTO history_safecontractdelegate (safe_contract_id, delegate, delegator, label, read, write, expiry_date) VALUES (NULL, $1, $2, 'expired', true, true, NOW() - interval '1 day')"
+    )
+    .bind(&delegate)
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repo = DelegateRepo { pool: &pool };
+    assert!(!repo.is_delegate_for_safe(&safe, &delegate, &[owner.clone()]).await.unwrap(),
+        "expired delegate should not be authorized");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Django parity: get_delegates_for_safe_and_owners
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Ported from Python: returns distinct delegate addresses for Safe's owners.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_get_delegates_for_safe_multiple_owners(pool: PgPool) {
+    let safe = addr(0xE0);
+    let owner1 = addr(0xE1);
+    let owner2 = addr(0xE2);
+    let delegate1 = addr(0xE3);
+    let delegate2 = addr(0xE4);
+
+    // Setup safe contract
+    insert_block(&pool, 910).await;
+    insert_tx(&pool, &hash(0x91), 910).await;
+    sqlx::query("INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned) VALUES ($1, $2, NOW(), false)")
+        .bind(&safe)
+        .bind(&hash(0x91))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let repo = DelegateRepo { pool: &pool };
+
+    // No delegates → empty
+    let delegates = repo.get_delegates_for_safe_and_owners(&safe, &[owner1.clone()]).await.unwrap();
+    assert!(delegates.is_empty());
+
+    // Add delegate1 for owner1
+    sqlx::query(
+        "INSERT INTO history_safecontractdelegate (safe_contract_id, delegate, delegator, label, read, write, expiry_date) VALUES ($1, $2, $3, 'd1', true, true, NULL)"
+    )
+    .bind(&safe)
+    .bind(&delegate1)
+    .bind(&owner1)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Add delegate2 for owner2
+    sqlx::query(
+        "INSERT INTO history_safecontractdelegate (safe_contract_id, delegate, delegator, label, read, write, expiry_date) VALUES ($1, $2, $3, 'd2', true, true, NULL)"
+    )
+    .bind(&safe)
+    .bind(&delegate2)
+    .bind(&owner2)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Both owners → both delegates returned
+    let delegates = repo.get_delegates_for_safe_and_owners(&safe, &[owner1.clone(), owner2.clone()]).await.unwrap();
+    assert_eq!(delegates.len(), 2, "should return 2 distinct delegates");
+
+    // Single owner → only that owner's delegate
+    let delegates = repo.get_delegates_for_safe_and_owners(&safe, &[owner1.clone()]).await.unwrap();
+    assert_eq!(delegates.len(), 1);
+    assert_eq!(delegates[0], delegate1);
+}

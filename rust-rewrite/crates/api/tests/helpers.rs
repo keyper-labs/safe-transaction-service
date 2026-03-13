@@ -80,6 +80,12 @@ pub async fn test_app(pool: PgPool) -> Router {
     api::routes::router().with_state(state)
 }
 
+/// Build a Router with a custom AppConfig, ready for `oneshot`.
+pub async fn test_app_with_config(pool: PgPool, config: AppConfig) -> Router {
+    let state = api::state::AppState::new(pool, config, EventPublisher::disabled(), None, get_test_metrics_handle());
+    api::routes::router().with_state(state)
+}
+
 /// Send a request through the app and return (status_code, json_body).
 pub async fn response_json(
     app: Router,

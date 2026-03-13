@@ -2,6 +2,7 @@
 mod helpers;
 
 use axum::{body::Body, http::Request};
+use serial_test::serial;
 
 // Checksummed addresses from seed_qa.sql.
 // For all-hex-digit addresses (0x2222..., 0x3333..., 0x4444..., 0x5555..., 0x6666..., 0x7777...)
@@ -16,6 +17,7 @@ const UNKNOWN_ADDR: &str = "0x1234000000000000000000000000000000000000";
 // ── Owner / Module discovery ────────────────────────────────────────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_safes_by_owner_returns_list() {
     let pool = helpers::test_pool().await;
@@ -59,6 +61,7 @@ async fn test_safes_by_owner_returns_list() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_safes_by_owner_unknown_returns_empty_list() {
     let pool = helpers::test_pool().await;
@@ -82,6 +85,7 @@ async fn test_safes_by_owner_unknown_returns_empty_list() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_safes_by_owner_invalid_returns_422() {
     let pool = helpers::test_pool().await;
@@ -99,6 +103,7 @@ async fn test_safes_by_owner_invalid_returns_422() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_safes_by_module_returns_list() {
     let pool = helpers::test_pool().await;
@@ -122,6 +127,7 @@ async fn test_safes_by_module_returns_list() {
 // ── Owner 2 has no Safe (only an owner of Safe 2, not Safe 1) ───────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_safes_by_owner2_returns_empty() {
     let pool = helpers::test_pool().await;
@@ -159,6 +165,7 @@ async fn test_safes_by_owner2_returns_empty() {
 // ── Owner (0xcccc) owns both Safe 1 and Safe 2 ──────────────────────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_safes_by_owner_cccc_returns_both_safes() {
     let pool = helpers::test_pool().await;
@@ -200,6 +207,7 @@ async fn test_safes_by_owner_cccc_returns_both_safes() {
 // ── Delegates ────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_delegates_returns_paginated_response() {
     let pool = helpers::test_pool().await;
@@ -247,6 +255,7 @@ async fn test_list_delegates_returns_paginated_response() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_delegates_with_safe_filter() {
     let pool = helpers::test_pool().await;
@@ -285,6 +294,7 @@ async fn test_list_delegates_with_safe_filter() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_delegate_has_correct_label() {
     let pool = helpers::test_pool().await;
@@ -319,6 +329,7 @@ async fn test_delegate_has_correct_label() {
 // ── Delegate address constant used for filtering ─────────────────────────────
 // (DELEGATE_ADDR declared above; keeping this test to validate delegate lookup)
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_delegates_by_delegate_address() {
     let pool = helpers::test_pool().await;
@@ -345,6 +356,7 @@ async fn test_list_delegates_by_delegate_address() {
 // ── About / Indexing ─────────────────────────────────────────────────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_indexing_status_returns_correct_fields() {
     let pool = helpers::test_pool().await;
@@ -373,6 +385,7 @@ async fn test_indexing_status_returns_correct_fields() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_singletons_returns_list() {
     let pool = helpers::test_pool().await;
@@ -418,6 +431,7 @@ async fn test_singletons_returns_list() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_singletons_include_seeded_version() {
     let pool = helpers::test_pool().await;
@@ -452,6 +466,7 @@ async fn test_singletons_include_seeded_version() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_about_returns_json() {
     let pool = helpers::test_pool().await;
@@ -473,6 +488,7 @@ async fn test_about_returns_json() {
 // ── Ported from Python test_owners_view: invalid address returns 422 ─────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_safes_by_owner_short_invalid_returns_422() {
     let pool = helpers::test_pool().await;
@@ -493,6 +509,7 @@ async fn test_safes_by_owner_short_invalid_returns_422() {
 // ── Ported from Python test_modules_view: invalid address returns 422 ────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_safes_by_module_invalid_returns_422() {
     let pool = helpers::test_pool().await;
@@ -512,6 +529,7 @@ async fn test_safes_by_module_invalid_returns_422() {
 // ── Ported from Python test_modules_view: empty modules returns empty safes ──
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_safes_by_module_unknown_returns_empty() {
     let pool = helpers::test_pool().await;
@@ -535,6 +553,7 @@ async fn test_safes_by_module_unknown_returns_empty() {
 // ── Ported from Python test_delegates_get: delegate has expected fields ───────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_delegate_response_has_camel_case_fields() {
     let pool = helpers::test_pool().await;
@@ -565,6 +584,7 @@ async fn test_delegate_response_has_camel_case_fields() {
 // ── Ported from Python test_delegates_get: filter by delegator ───────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_delegates_filter_by_delegator() {
     let pool = helpers::test_pool().await;
@@ -596,6 +616,7 @@ async fn test_list_delegates_filter_by_delegator() {
 // ── Ported from Python test_singletons_view: response shape ──────────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_singletons_response_has_all_fields() {
     let pool = helpers::test_pool().await;
@@ -627,6 +648,7 @@ async fn test_singletons_response_has_all_fields() {
 // ── Ported from Python test_singletons_view: l2 field is boolean ─────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_singletons_l2_is_boolean() {
     let pool = helpers::test_pool().await;
@@ -652,6 +674,7 @@ async fn test_singletons_l2_is_boolean() {
 // ── Ported from Python test_about_view: response shape ───────────────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_about_has_settings_fields() {
     let pool = helpers::test_pool().await;
@@ -679,6 +702,7 @@ async fn test_about_has_settings_fields() {
 // ── Ported from Python test_indexing_view: response shape ────────────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_indexing_status_has_synced_field() {
     let pool = helpers::test_pool().await;
@@ -701,6 +725,7 @@ async fn test_indexing_status_has_synced_field() {
 // ── Safe 2 delegates ─────────────────────────────────────────────────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_delegates_for_safe2_returns_empty() {
     let pool = helpers::test_pool().await;
@@ -728,6 +753,7 @@ async fn test_list_delegates_for_safe2_returns_empty() {
 // ── Ported from Python test_owners_view: multiple safes returned for owner ────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_owners_view_returns_all_safes_for_owner() {
     let pool = helpers::test_pool().await;
@@ -752,6 +778,7 @@ async fn test_owners_view_returns_all_safes_for_owner() {
 // ── Ported from Python test_owners_view: empty result for non-owner ──────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_owners_view_empty_for_non_owner() {
     let pool = helpers::test_pool().await;
@@ -775,6 +802,7 @@ async fn test_owners_view_empty_for_non_owner() {
 // ── Ported from Python test_modules_view: safes with module enabled ──────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_modules_view_with_enabled_module() {
     let pool = helpers::test_pool().await;
@@ -818,6 +846,7 @@ async fn test_modules_view_with_enabled_module() {
 // ── Ported from Python test_delegates_get: safe field present in response ────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_delegate_response_includes_safe_field() {
     let pool = helpers::test_pool().await;
@@ -848,6 +877,7 @@ async fn test_delegate_response_includes_safe_field() {
 // ── Ported from Python test_delegates_get: expiry_date is null for seeded delegate
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_delegate_expiry_date_null_for_seeded() {
     let pool = helpers::test_pool().await;
@@ -876,6 +906,7 @@ async fn test_delegate_expiry_date_null_for_seeded() {
 // ── Delegate filter parity tests ─────────────────────────────────────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_delegates_no_params_returns_400() {
     let pool = helpers::test_pool().await;
@@ -899,6 +930,7 @@ async fn test_list_delegates_no_params_returns_400() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_delegates_filter_by_delegator_address() {
     let pool = helpers::test_pool().await;
@@ -933,6 +965,7 @@ async fn test_list_delegates_filter_by_delegator_address() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_delegates_filter_by_label() {
     let pool = helpers::test_pool().await;
@@ -963,6 +996,7 @@ async fn test_list_delegates_filter_by_label() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_delegates_filter_by_label_no_match() {
     let pool = helpers::test_pool().await;
@@ -987,6 +1021,7 @@ async fn test_list_delegates_filter_by_label_no_match() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_list_delegates_filter_by_unknown_delegator_returns_empty() {
     let pool = helpers::test_pool().await;
@@ -1013,6 +1048,7 @@ async fn test_list_delegates_filter_by_unknown_delegator_returns_empty() {
 // ── Per-Safe delegate deletion (D-9) ─────────────────────────────────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_delete_safe_delegate_nonexistent_returns_404() {
     let pool = helpers::test_pool().await;
@@ -1053,6 +1089,7 @@ async fn test_delete_safe_delegate_nonexistent_returns_404() {
 }
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_delete_safe_delegate_invalid_address_returns_422() {
     let pool = helpers::test_pool().await;
@@ -1080,6 +1117,7 @@ async fn test_delete_safe_delegate_invalid_address_returns_422() {
 // ── Ported from Python test_about_view: health check endpoint ────────────────
 
 #[tokio::test]
+#[serial]
 #[ignore = "requires PostgreSQL"]
 async fn test_health_check_returns_200() {
     let pool = helpers::test_pool().await;

@@ -613,3 +613,77 @@ mod tests {
         assert!(f.ordering.is_none());
     }
 }
+
+// ── Standalone helpers ──────────────────────────────────────────────────────
+
+/// Resolves `confirmationsRequired` using the same 3-tier fallback as Django:
+///
+///   1. `SafeStatus.threshold` at the given nonce (newest internal_tx_id)
+///   2. `SafeLastStatus.threshold` (current state)
+///   3. `COUNT(confirmations)` for the given `safe_tx_hash` (last-resort)
+///
+/// Returns `None` only if all three tiers produce no rows (shouldn't happen
+/// for a persisted MultisigTransaction).
+pub async fn load_confirmations_required(
+    pool: &sqlx::PgPool,
+    safe: &[u8],
+    nonce: &BigDecimal,
+    safe_tx_hash: &[u8],
+) -> Option<i64> {
+    // Tier 1: SafeStatus at this nonce (ordered by internal_tx_id DESC to get
+    // the threshold *before* any threshold-changing tx at the same nonce)
+    let from_status: Option<(Option<i64>,)> = sqlx::query_as(
+        r#"
+        SELECT threshold::bigint
+        FROM history_safestatus
+        WHERE address = $1 AND nonce = $2
+        ORDER BY internal_tx_id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(safe)
+    .bind(nonce)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    if let Some((Some(t),)) = from_status {
+        return Some(t);
+    }
+
+    // Tier 2: SafeLastStatus (current threshold)
+    let from_last: Option<(Option<i64>,)> = sqlx::query_as(
+        r#"
+        SELECT threshold::bigint
+        FROM history_safelaststatus
+        WHERE address = $1
+        "#,
+    )
+    .bind(safe)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    if let Some((Some(t),)) = from_last {
+        return Some(t);
+    }
+
+    // Tier 3: COUNT of confirmations as last-resort fallback
+    // (matches Django's Coalesce(Subquery(Count(confirmations)), 0))
+    let from_confs: Option<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM history_multisigconfirmation
+        WHERE multisig_transaction_hash = $1
+        "#,
+    )
+    .bind(safe_tx_hash)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    from_confs.map(|(c,)| if c > 0 { c } else { 0 })
+}
