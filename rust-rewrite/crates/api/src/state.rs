@@ -7,6 +7,7 @@ use common::events::EventPublisher;
 use common::tx_decoder::TxDecoder;
 use common::view_cache::ViewCache;
 use common::AppConfig;
+use indexer::provider::RpcClient;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -16,6 +17,9 @@ pub struct AppState {
     pub event_publisher: Arc<EventPublisher>,
     pub view_cache: Option<Arc<ViewCache>>,
     pub metrics_handle: PrometheusHandle,
+    /// RPC client for on-chain queries (ERC-1271 validation, etc.).
+    /// `None` when `ETHEREUM_NODE_URL` is not set.
+    pub rpc: Option<Arc<RpcClient>>,
 }
 
 impl AppState {
@@ -27,6 +31,13 @@ impl AppState {
         metrics_handle: PrometheusHandle,
     ) -> Self {
         let decoder = common::tx_decoder::create_default_decoder();
+        let rpc = config.ethereum_node_url.as_deref().and_then(|url| {
+            if url.is_empty() {
+                None
+            } else {
+                Some(Arc::new(RpcClient::new(url)))
+            }
+        });
         Self {
             db: Arc::new(db),
             config: Arc::new(config),
@@ -34,6 +45,7 @@ impl AppState {
             event_publisher: Arc::new(event_publisher),
             view_cache: view_cache.map(Arc::new),
             metrics_handle,
+            rpc,
         }
     }
 }

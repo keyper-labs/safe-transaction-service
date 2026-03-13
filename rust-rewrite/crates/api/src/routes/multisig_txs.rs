@@ -655,20 +655,21 @@ pub async fn propose_multisig_tx(
         }
     };
 
-    // Validate signature if provided
+    // Validate signature if provided (supports EOA and ERC-1271 contract signatures)
     if let Some(ref sig_hex) = body.signature {
         if let Some(sig_bytes) = hex_decode(sig_hex) {
-            if sig_bytes.len() == 65 {
-                // Validate tx hash and signature
-                if let Some(hash_bytes) = parse_hash(&body.safe_tx_hash) {
-                    let mut hash_arr = [0u8; 32];
-                    hash_arr.copy_from_slice(&hash_bytes);
+            if let Some(hash_bytes) = parse_hash(&body.safe_tx_hash) {
+                let mut hash_arr = [0u8; 32];
+                hash_arr.copy_from_slice(&hash_bytes);
+
+                if sig_bytes.len() == 65 {
+                    // Standard EOA signature
                     match recover_signer(&hash_arr, &sig_bytes) {
                         Ok(recovered) if recovered != sender_bytes => {
                             return code_error(
                                 22,
                                 "Signature validation failed",
-                                vec![serde_json::Value::String(body.sender)],
+                                vec![serde_json::Value::String(body.sender.clone())],
                             )
                             .into_response();
                         }
@@ -682,6 +683,40 @@ pub async fn propose_multisig_tx(
                         }
                         Ok(_) => {}
                     }
+                } else if sig_bytes.len() > 65 {
+                    // Contract signature (ERC-1271) — validate via on-chain call
+                    if let Some(ref rpc) = state.rpc {
+                        let mut owner_arr = [0u8; 20];
+                        owner_arr.copy_from_slice(&sender_bytes);
+                        match crate::erc1271::validate_contract_signature(
+                            rpc,
+                            &owner_arr,
+                            &hash_arr,
+                            &sig_bytes,
+                        )
+                        .await
+                        {
+                            Ok(true) => {} // valid
+                            Ok(false) => {
+                                return code_error(
+                                    22,
+                                    "Contract signature validation failed (ERC-1271)",
+                                    vec![serde_json::Value::String(body.sender.clone())],
+                                )
+                                .into_response();
+                            }
+                            Err(e) => {
+                                return code_error(
+                                    22,
+                                    &format!("Contract signature validation error: {e}"),
+                                    vec![],
+                                )
+                                .into_response();
+                            }
+                        }
+                    }
+                    // If no RPC configured, skip validation (matches Django behavior
+                    // where ethereum_client may not be available)
                 }
             }
         }
@@ -844,24 +879,71 @@ pub async fn add_confirmation(
         }
     };
 
-    // Parse and validate signature
+    // Parse and validate signature (supports EOA 65-byte and contract >65-byte)
     let sig_bytes = match hex_decode(&body.signature) {
-        Some(b) if b.len() == 65 => b,
-        _ => return code_error(1, "Signature must be 65 bytes", vec![]).into_response(),
+        Some(b) if b.len() >= 65 => b,
+        _ => return code_error(1, "Signature must be at least 65 bytes", vec![]).into_response(),
     };
 
-    // Recover owner from signature
+    // Recover owner from signature or validate contract signature
     let mut hash_arr = [0u8; 32];
     hash_arr.copy_from_slice(&hash_bytes);
-    let owner_bytes = match recover_signer(&hash_arr, &sig_bytes) {
-        Ok(addr) => addr,
-        Err(e) => {
-            return code_error(
-                22,
-                &format!("Signature recovery failed: {}", e.1),
-                vec![],
-            )
-            .into_response()
+    let (owner_bytes, sig_type) = if sig_bytes.len() == 65 {
+        // Standard EOA signature
+        match recover_signer(&hash_arr, &sig_bytes) {
+            Ok(addr) => (addr, 2i16), // EOA = 2
+            Err(e) => {
+                return code_error(
+                    22,
+                    &format!("Signature recovery failed: {}", e.1),
+                    vec![],
+                )
+                .into_response()
+            }
+        }
+    } else {
+        // Contract signature (ERC-1271) — parse to extract owner from the signature blob
+        use alloy_primitives::B256;
+        let safe_tx_hash_b256 = B256::from_slice(&hash_bytes);
+        match safe_protocol::signatures::SafeSignature::parse_signatures(&sig_bytes, safe_tx_hash_b256) {
+            Ok(sigs) if !sigs.is_empty() => {
+                let sig = &sigs[0];
+                let mut owner = [0u8; 20];
+                owner.copy_from_slice(sig.owner.as_slice());
+
+                // Validate via ERC-1271 if RPC is available
+                if let Some(ref rpc) = state.rpc {
+                    let contract_sig = sig.contract_signature.as_ref().map(|b| b.as_ref()).unwrap_or(&[]);
+                    match crate::erc1271::validate_contract_signature(
+                        rpc, &owner, &hash_arr, contract_sig,
+                    ).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return code_error(
+                                22,
+                                "Contract signature validation failed (ERC-1271)",
+                                vec![],
+                            ).into_response();
+                        }
+                        Err(e) => {
+                            return code_error(
+                                22,
+                                &format!("Contract signature validation error: {e}"),
+                                vec![],
+                            ).into_response();
+                        }
+                    }
+                }
+
+                (owner, 0i16) // CONTRACT_SIGNATURE = 0
+            }
+            _ => {
+                return code_error(
+                    22,
+                    "Failed to parse contract signature",
+                    vec![],
+                ).into_response()
+            }
         }
     };
 
@@ -927,7 +1009,7 @@ pub async fn add_confirmation(
 
     let conf_repo = MultisigConfirmationRepo { pool: &state.db };
     match conf_repo
-        .insert(&owner_bytes, &hash_bytes, &sig_bytes, 2)
+        .insert(&owner_bytes, &hash_bytes, &sig_bytes, sig_type)
         .await
     {
         Ok(_) => {

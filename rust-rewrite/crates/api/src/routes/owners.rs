@@ -266,38 +266,58 @@ pub async fn create_delegate(
         .signature
         .strip_prefix("0x")
         .unwrap_or(&body.signature);
-    if sig_str.len() != 130 {
+    if sig_str.len() < 130 {
         return code_error(
             22,
-            "Signature must be 65 bytes (130 hex chars)",
+            "Signature must be at least 65 bytes (130 hex chars)",
             vec![],
         )
         .into_response();
     }
     {
-        let mut sig_bytes = vec![0u8; 65];
-        for (i, chunk) in sig_str.as_bytes().chunks(2).enumerate() {
-            if let Ok(b) =
-                u8::from_str_radix(std::str::from_utf8(chunk).unwrap_or("zz"), 16)
-            {
-                sig_bytes[i] = b;
-            }
+        let sig_bytes: Vec<u8> = (0..sig_str.len() / 2)
+            .filter_map(|i| u8::from_str_radix(&sig_str[i * 2..i * 2 + 2], 16).ok())
+            .collect();
+        if sig_bytes.len() < 65 {
+            return code_error(22, "Invalid hex in signature", vec![]).into_response();
         }
+
         let hash = personal_sign_hash(&delegate_bytes);
-        match recover_signer(&hash, &sig_bytes) {
-            Ok(recovered) if recovered != delegator_bytes => {
-                return code_error(22, "Signature validation failed", vec![])
+        if sig_bytes.len() == 65 {
+            match recover_signer(&hash, &sig_bytes) {
+                Ok(recovered) if recovered != delegator_bytes => {
+                    return code_error(22, "Signature validation failed", vec![])
+                        .into_response();
+                }
+                Err(e) => {
+                    return code_error(
+                        22,
+                        &format!("Signature validation failed: {}", e.1),
+                        vec![],
+                    )
                     .into_response();
+                }
+                Ok(_) => {}
             }
-            Err(e) => {
-                return code_error(
-                    22,
-                    &format!("Signature validation failed: {}", e.1),
-                    vec![],
-                )
-                .into_response();
+        } else {
+            // Contract signature (ERC-1271) — validate via on-chain call
+            if let Some(ref rpc) = state.rpc {
+                let mut owner_arr = [0u8; 20];
+                owner_arr.copy_from_slice(&delegator_bytes);
+                match crate::erc1271::validate_contract_signature(
+                    rpc, &owner_arr, &hash, &sig_bytes,
+                ).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return code_error(22, "Contract signature validation failed (ERC-1271)", vec![])
+                            .into_response();
+                    }
+                    Err(e) => {
+                        return code_error(22, &format!("Contract signature validation error: {e}"), vec![])
+                            .into_response();
+                    }
+                }
             }
-            Ok(_) => {}
         }
     }
 
@@ -425,38 +445,58 @@ pub async fn delete_delegate(
         .signature
         .strip_prefix("0x")
         .unwrap_or(&body.signature);
-    if sig_str.len() != 130 {
+    if sig_str.len() < 130 {
         return code_error(
             22,
-            "Signature must be 65 bytes (130 hex chars)",
+            "Signature must be at least 65 bytes (130 hex chars)",
             vec![],
         )
         .into_response();
     }
     {
-        let mut sig_bytes = vec![0u8; 65];
-        for (i, chunk) in sig_str.as_bytes().chunks(2).enumerate() {
-            if let Ok(b) =
-                u8::from_str_radix(std::str::from_utf8(chunk).unwrap_or("zz"), 16)
-            {
-                sig_bytes[i] = b;
-            }
+        let sig_bytes: Vec<u8> = (0..sig_str.len() / 2)
+            .filter_map(|i| u8::from_str_radix(&sig_str[i * 2..i * 2 + 2], 16).ok())
+            .collect();
+        if sig_bytes.len() < 65 {
+            return code_error(22, "Invalid hex in signature", vec![]).into_response();
         }
+
         let hash = personal_sign_hash(&delegate_bytes);
-        match recover_signer(&hash, &sig_bytes) {
-            Ok(recovered) if recovered != delegator_bytes => {
-                return code_error(22, "Signature validation failed", vec![])
+        if sig_bytes.len() == 65 {
+            match recover_signer(&hash, &sig_bytes) {
+                Ok(recovered) if recovered != delegator_bytes => {
+                    return code_error(22, "Signature validation failed", vec![])
+                        .into_response();
+                }
+                Err(e) => {
+                    return code_error(
+                        22,
+                        &format!("Signature validation failed: {}", e.1),
+                        vec![],
+                    )
                     .into_response();
+                }
+                Ok(_) => {}
             }
-            Err(e) => {
-                return code_error(
-                    22,
-                    &format!("Signature validation failed: {}", e.1),
-                    vec![],
-                )
-                .into_response();
+        } else {
+            // Contract signature (ERC-1271) — validate via on-chain call
+            if let Some(ref rpc) = state.rpc {
+                let mut owner_arr = [0u8; 20];
+                owner_arr.copy_from_slice(&delegator_bytes);
+                match crate::erc1271::validate_contract_signature(
+                    rpc, &owner_arr, &hash, &sig_bytes,
+                ).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return code_error(22, "Contract signature validation failed (ERC-1271)", vec![])
+                            .into_response();
+                    }
+                    Err(e) => {
+                        return code_error(22, &format!("Contract signature validation error: {e}"), vec![])
+                            .into_response();
+                    }
+                }
             }
-            Ok(_) => {}
         }
     }
 
@@ -550,38 +590,58 @@ pub async fn delete_safe_delegate(
         .signature
         .strip_prefix("0x")
         .unwrap_or(&body.signature);
-    if sig_str.len() != 130 {
+    if sig_str.len() < 130 {
         return code_error(
             22,
-            "Signature must be 65 bytes (130 hex chars)",
+            "Signature must be at least 65 bytes (130 hex chars)",
             vec![],
         )
         .into_response();
     }
     {
-        let mut sig_bytes = vec![0u8; 65];
-        for (i, chunk) in sig_str.as_bytes().chunks(2).enumerate() {
-            if let Ok(b) =
-                u8::from_str_radix(std::str::from_utf8(chunk).unwrap_or("zz"), 16)
-            {
-                sig_bytes[i] = b;
-            }
+        let sig_bytes: Vec<u8> = (0..sig_str.len() / 2)
+            .filter_map(|i| u8::from_str_radix(&sig_str[i * 2..i * 2 + 2], 16).ok())
+            .collect();
+        if sig_bytes.len() < 65 {
+            return code_error(22, "Invalid hex in signature", vec![]).into_response();
         }
+
         let hash = personal_sign_hash(&delegate_bytes);
-        match recover_signer(&hash, &sig_bytes) {
-            Ok(recovered) if recovered != delegator_bytes => {
-                return code_error(22, "Signature validation failed", vec![])
+        if sig_bytes.len() == 65 {
+            match recover_signer(&hash, &sig_bytes) {
+                Ok(recovered) if recovered != delegator_bytes => {
+                    return code_error(22, "Signature validation failed", vec![])
+                        .into_response();
+                }
+                Err(e) => {
+                    return code_error(
+                        22,
+                        &format!("Signature validation failed: {}", e.1),
+                        vec![],
+                    )
                     .into_response();
+                }
+                Ok(_) => {}
             }
-            Err(e) => {
-                return code_error(
-                    22,
-                    &format!("Signature validation failed: {}", e.1),
-                    vec![],
-                )
-                .into_response();
+        } else {
+            // Contract signature (ERC-1271) — validate via on-chain call
+            if let Some(ref rpc) = state.rpc {
+                let mut owner_arr = [0u8; 20];
+                owner_arr.copy_from_slice(&delegator_bytes);
+                match crate::erc1271::validate_contract_signature(
+                    rpc, &owner_arr, &hash, &sig_bytes,
+                ).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return code_error(22, "Contract signature validation failed (ERC-1271)", vec![])
+                            .into_response();
+                    }
+                    Err(e) => {
+                        return code_error(22, &format!("Contract signature validation error: {e}"), vec![])
+                            .into_response();
+                    }
+                }
             }
-            Ok(_) => {}
         }
     }
 

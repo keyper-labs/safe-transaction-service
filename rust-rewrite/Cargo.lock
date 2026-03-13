@@ -307,6 +307,7 @@ dependencies = [
  "md-5",
  "metrics",
  "metrics-exporter-prometheus",
+ "safe-protocol",
  "serde",
  "serde_json",
  "serde_urlencoded",

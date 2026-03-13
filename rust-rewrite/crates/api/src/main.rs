@@ -9,6 +9,7 @@ use tracing::info;
 
 mod address;
 mod auth;
+pub mod erc1271;
 mod errors;
 mod middleware;
 mod openapi;
