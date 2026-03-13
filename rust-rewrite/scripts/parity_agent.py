@@ -145,6 +145,8 @@ class Issue:
     detail: str          # human-readable description
     py_val: Any = None
     rs_val: Any = None
+    verdict: str | None = None   # RPC verdict: python_correct, rust_correct, both_wrong, inconclusive
+    rpc_val: Any = None          # ground-truth value from the blockchain
 
     def key(self) -> str:
         return f"{self.suite}:{self.category}:{self.kind}:{self.detail[:80]}"
@@ -160,6 +162,10 @@ class Issue:
             py_s = _short(self.py_val) if self.py_val is not None else "N/A"
             rs_s = _short(self.rs_val) if self.rs_val is not None else "N/A"
             line += f"\n      Python: {py_s}\n      Rust:   {rs_s}"
+        if self.verdict:
+            line += f"\n      RPC:    {self.verdict}"
+            if self.rpc_val is not None:
+                line += f" (chain={_short(self.rpc_val, 80)})"
         return f"{c}{line}{RESET}"
 
 
@@ -537,11 +543,517 @@ def _downgrade_for_reindex(issues: list[Issue], status: IndexingStatus) -> None:
             iss.detail += tag
 
 
+# ── RPC Verification Layer ────────────────────────────────────────────────────
+
+import re
+from enum import Enum
+
+
+class Verdict(Enum):
+    PYTHON_CORRECT = "python_correct"
+    RUST_CORRECT = "rust_correct"
+    BOTH_CORRECT = "both_correct"
+    BOTH_WRONG = "both_wrong"
+    INCONCLUSIVE = "inconclusive"
+    SKIPPED = "skipped"
+
+
+class RpcVerifier:
+    """Post-processing layer that queries the blockchain to determine which
+    service (Python or Rust) has the correct data when they disagree."""
+
+    TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+    def __init__(self, rpc_url: str, client: HttpClient):
+        self.rpc_url = rpc_url
+        self.client = client
+        self.session = requests.Session()
+
+        # Caches
+        self._block_cache: dict[int, dict] = {}
+        self._receipt_cache: dict[str, dict] = {}
+        self._token_meta_cache: dict[str, dict] = {}
+
+        # Re-fetched API responses: (safe_address, endpoint_suffix) -> (py_body, rs_body)
+        self._endpoint_cache: dict[tuple[str, str], tuple[dict, dict]] = {}
+
+        self.stats = {
+            "verified": 0, "python_correct": 0, "rust_correct": 0,
+            "both_correct": 0, "both_wrong": 0, "inconclusive": 0, "skipped": 0,
+        }
+
+    # ── Core RPC methods ─────────────────────────────────────────────────
+
+    def _rpc_call(self, method: str, params: list) -> dict | None:
+        try:
+            resp = self.session.post(self.rpc_url, json={
+                "jsonrpc": "2.0", "method": method, "params": params, "id": 1,
+            }, timeout=10)
+            data = resp.json()
+            return data.get("result")
+        except Exception:
+            return None
+
+    def get_block(self, block_number: int) -> dict | None:
+        if block_number in self._block_cache:
+            return self._block_cache[block_number]
+        result = self._rpc_call("eth_getBlockByNumber", [hex(block_number), False])
+        if result:
+            self._block_cache[block_number] = result
+        return result
+
+    def get_receipt(self, tx_hash: str) -> dict | None:
+        tx_hash = tx_hash.lower()
+        if tx_hash in self._receipt_cache:
+            return self._receipt_cache[tx_hash]
+        result = self._rpc_call("eth_getTransactionReceipt", [tx_hash])
+        if result:
+            self._receipt_cache[tx_hash] = result
+        return result
+
+    def eth_call(self, to: str, data: str) -> str | None:
+        result = self._rpc_call("eth_call", [{"to": to, "data": data}, "latest"])
+        return result
+
+    def get_balance_of(self, token: str, owner: str) -> int | None:
+        """Call balanceOf(owner) on an ERC20 token."""
+        owner_padded = owner.lower().replace("0x", "").zfill(64)
+        data = f"0x70a08231{owner_padded}"
+        result = self.eth_call(token, data)
+        if result and result != "0x":
+            try:
+                return int(result, 16)
+            except ValueError:
+                return None
+        return None
+
+    def get_token_metadata(self, token: str) -> dict:
+        """Fetch name, symbol, decimals from chain."""
+        if token.lower() in self._token_meta_cache:
+            return self._token_meta_cache[token.lower()]
+
+        meta = {}
+        for field, selector in [("name", "0x06fdde03"), ("symbol", "0x95d89b41"), ("decimals", "0x313ce567")]:
+            raw = self.eth_call(token, selector)
+            if not raw or raw == "0x":
+                continue
+            try:
+                if field == "decimals":
+                    meta[field] = int(raw, 16)
+                else:
+                    # ABI-encoded string: offset(32) + length(32) + data
+                    hex_str = raw[2:]  # strip 0x
+                    if len(hex_str) >= 128:
+                        str_len = int(hex_str[64:128], 16)
+                        meta[field] = bytes.fromhex(hex_str[128:128 + str_len * 2]).decode("utf-8", errors="replace").strip("\x00")
+            except (ValueError, IndexError):
+                pass
+
+        self._token_meta_cache[token.lower()] = meta
+        return meta
+
+    # ── API re-fetch (cached) ────────────────────────────────────────────
+
+    def _refetch_endpoint(self, safe: str, endpoint_suffix: str) -> tuple[list, list]:
+        """Re-fetch an endpoint from both services, return (py_results, rs_results).
+
+        Handles both paginated responses ({"results": [...]}) and flat lists ([...]).
+        """
+        key = (safe.lower(), endpoint_suffix)
+        if key in self._endpoint_cache:
+            py_body, rs_body = self._endpoint_cache[key]
+        else:
+            path = f"/api/v1/safes/{safe}/{endpoint_suffix}"
+            (py_s, py_b), (rs_s, rs_b) = self.client.get_both(path, params={"limit": "200"}, silent=True)
+            py_body = py_b if py_b is not None else {}
+            rs_body = rs_b if rs_b is not None else {}
+            self._endpoint_cache[key] = (py_body, rs_body)
+
+        def _to_list(body):
+            if isinstance(body, list):
+                return body
+            if isinstance(body, dict):
+                return body.get("results", [])
+            return []
+
+        return _to_list(py_body), _to_list(rs_body)
+
+    # ── Extraction helpers ───────────────────────────────────────────────
+
+    @staticmethod
+    def _extract_safe_address(detail: str) -> str | None:
+        m = re.search(r"/safes/(0x[a-fA-F0-9]{40})/", detail)
+        return m.group(1) if m else None
+
+    @staticmethod
+    def _extract_truncated_id(detail: str, key: str = "transferId") -> str | None:
+        m = re.search(rf"{key}=([^]\s.]+)", detail)
+        if not m:
+            return None
+        val = m.group(1).rstrip(".")
+        return val
+
+    @staticmethod
+    def _extract_token_address(detail: str) -> str | None:
+        m = re.search(r"tokenAddress=(0x[a-fA-F0-9]+)", detail)
+        return m.group(1) if m else None
+
+    def _resolve_full_item(self, results: list, id_key: str, prefix: str) -> dict | None:
+        """Find an item in API results whose id_key value starts with prefix."""
+        for item in results:
+            if isinstance(item, dict) and str(item.get(id_key, "")).startswith(prefix):
+                return item
+        return None
+
+    # ── Verification handlers ────────────────────────────────────────────
+
+    def _verify_transfer_type(self, issue: Issue) -> Verdict:
+        """Verify ERC20 vs ERC721 by checking topic count on the Transfer log."""
+        safe = self._extract_safe_address(issue.detail)
+        tid_prefix = self._extract_truncated_id(issue.detail, "transferId")
+        if not safe or not tid_prefix:
+            return Verdict.INCONCLUSIVE
+
+        # Re-fetch to get full transferId
+        py_results, rs_results = self._refetch_endpoint(safe, "transfers/")
+        item = self._resolve_full_item(py_results, "transferId", tid_prefix)
+        if not item:
+            item = self._resolve_full_item(rs_results, "transferId", tid_prefix)
+        if not item:
+            return Verdict.INCONCLUSIVE
+
+        full_tid = item.get("transferId", "")
+        tx_hash_hex = item.get("transactionHash")
+
+        # transferId format: 'e' + tx_hash_without_0x + log_index_str
+        # Extract log_index from the transferId
+        if full_tid.startswith("e") and tx_hash_hex:
+            tx_part = tx_hash_hex.replace("0x", "").lower()
+            if full_tid[1:].startswith(tx_part):
+                try:
+                    log_index = int(full_tid[1 + len(tx_part):])
+                except ValueError:
+                    return Verdict.INCONCLUSIVE
+            else:
+                return Verdict.INCONCLUSIVE
+        else:
+            return Verdict.INCONCLUSIVE
+
+        # Fetch receipt and check topic count
+        receipt = self.get_receipt(tx_hash_hex)
+        if not receipt:
+            return Verdict.INCONCLUSIVE
+
+        for log in receipt.get("logs", []):
+            if int(log.get("logIndex", "0x0"), 16) == log_index:
+                topics = log.get("topics", [])
+                if topics and topics[0] == self.TRANSFER_TOPIC0:
+                    # 3 topics = ERC20 (from, to indexed; value in data)
+                    # 4 topics = ERC721 (from, to, tokenId all indexed)
+                    chain_type = "ERC721_TRANSFER" if len(topics) == 4 else "ERC20_TRANSFER"
+                    issue.rpc_val = chain_type
+
+                    py_type = str(issue.py_val)
+                    rs_type = str(issue.rs_val)
+                    py_ok = py_type == chain_type
+                    rs_ok = rs_type == chain_type
+
+                    if py_ok and rs_ok:
+                        return Verdict.BOTH_CORRECT
+                    elif py_ok:
+                        return Verdict.PYTHON_CORRECT
+                    elif rs_ok:
+                        return Verdict.RUST_CORRECT
+                    else:
+                        return Verdict.BOTH_WRONG
+                break
+
+        return Verdict.INCONCLUSIVE
+
+    def _verify_balance(self, issue: Issue) -> Verdict:
+        """Verify token balance by calling balanceOf on-chain."""
+        safe = self._extract_safe_address(issue.detail)
+        token_prefix = self._extract_token_address(issue.detail)
+        if not safe or not token_prefix:
+            return Verdict.INCONCLUSIVE
+
+        # Resolve full token address via API re-fetch
+        py_results, _ = self._refetch_endpoint(safe, "balances/")
+        full_token = None
+        for item in py_results:
+            if isinstance(item, dict):
+                ta = item.get("tokenAddress") or ""
+                if ta.lower().startswith(token_prefix.lower()):
+                    full_token = ta
+                    break
+        if not full_token:
+            return Verdict.INCONCLUSIVE
+
+        chain_balance = self.get_balance_of(full_token, safe)
+        if chain_balance is None:
+            return Verdict.INCONCLUSIVE
+
+        issue.rpc_val = str(chain_balance)
+
+        # Compare: which service is closer to chain value?
+        def _parse_int(v) -> int | None:
+            try:
+                return int(str(v))
+            except (ValueError, TypeError):
+                return None
+
+        py_bal = _parse_int(issue.py_val)
+        rs_bal = _parse_int(issue.rs_val)
+        if py_bal is None or rs_bal is None:
+            return Verdict.INCONCLUSIVE
+
+        py_delta = abs(py_bal - chain_balance)
+        rs_delta = abs(rs_bal - chain_balance)
+
+        # Exact match wins
+        if py_delta == 0 and rs_delta == 0:
+            return Verdict.BOTH_CORRECT
+        if py_delta == 0:
+            return Verdict.PYTHON_CORRECT
+        if rs_delta == 0:
+            return Verdict.RUST_CORRECT
+
+        # Neither exact — use tolerance (balances change live, allow 1%)
+        threshold = max(chain_balance * 0.01, 1)
+        py_close = py_delta <= threshold
+        rs_close = rs_delta <= threshold
+        if py_close and rs_close:
+            return Verdict.INCONCLUSIVE
+        if py_close:
+            return Verdict.PYTHON_CORRECT
+        if rs_close:
+            return Verdict.RUST_CORRECT
+        # Both far off — the closer one is more likely correct
+        if py_delta < rs_delta:
+            return Verdict.PYTHON_CORRECT
+        elif rs_delta < py_delta:
+            return Verdict.RUST_CORRECT
+        return Verdict.INCONCLUSIVE
+
+    def _verify_token_metadata(self, issue: Issue) -> Verdict:
+        """Verify token name/symbol by calling on-chain."""
+        safe = self._extract_safe_address(issue.detail)
+        token_prefix = self._extract_token_address(issue.detail)
+        if not safe or not token_prefix:
+            return Verdict.INCONCLUSIVE
+
+        # Resolve full token address
+        py_results, _ = self._refetch_endpoint(safe, "balances/")
+        full_token = None
+        for item in py_results:
+            if isinstance(item, dict):
+                ta = item.get("tokenAddress") or ""
+                if ta.lower().startswith(token_prefix.lower()):
+                    full_token = ta
+                    break
+        if not full_token:
+            return Verdict.INCONCLUSIVE
+
+        meta = self.get_token_metadata(full_token)
+
+        # Determine which field we're checking
+        detail_lower = issue.detail.lower()
+        if ".token.name" in detail_lower:
+            chain_val = meta.get("name")
+        elif ".token.symbol" in detail_lower:
+            chain_val = meta.get("symbol")
+        elif ".token.decimals" in detail_lower:
+            chain_val = meta.get("decimals")
+        else:
+            return Verdict.INCONCLUSIVE
+
+        if chain_val is None:
+            return Verdict.INCONCLUSIVE
+
+        issue.rpc_val = str(chain_val)
+        py_s = str(issue.py_val).strip() if issue.py_val is not None else ""
+        rs_s = str(issue.rs_val).strip() if issue.rs_val is not None else ""
+        chain_s = str(chain_val).strip()
+
+        py_ok = py_s == chain_s
+        rs_ok = rs_s == chain_s
+
+        if py_ok and rs_ok:
+            return Verdict.BOTH_CORRECT
+        elif py_ok:
+            return Verdict.PYTHON_CORRECT
+        elif rs_ok:
+            return Verdict.RUST_CORRECT
+        else:
+            return Verdict.BOTH_WRONG
+
+    def _verify_block_timestamp(self, issue: Issue) -> Verdict:
+        """Verify a blockNumber or executionDate against the chain."""
+        # If both py and rs have numeric block numbers, check which exists on-chain
+        def _try_int(v) -> int | None:
+            try:
+                return int(str(v))
+            except (ValueError, TypeError):
+                return None
+
+        py_block = _try_int(issue.py_val)
+        rs_block = _try_int(issue.rs_val)
+
+        if ".blockNumber" in issue.detail:
+            # Both should have block numbers — verify which tx actually lives in which block
+            if py_block and rs_block and py_block != rs_block:
+                # We can't easily determine which is correct without the tx_hash.
+                # Just verify both blocks exist.
+                py_b = self.get_block(py_block)
+                rs_b = self.get_block(rs_block)
+                if py_b and not rs_b:
+                    issue.rpc_val = f"block {py_block} exists"
+                    return Verdict.PYTHON_CORRECT
+                if rs_b and not py_b:
+                    issue.rpc_val = f"block {rs_block} exists"
+                    return Verdict.RUST_CORRECT
+
+        if ".executionDate" in issue.detail:
+            # Need block number to verify — skip for now
+            pass
+
+        return Verdict.INCONCLUSIVE
+
+    def _verify_tx_hash(self, issue: Issue) -> Verdict:
+        """Verify which transaction hash actually exists on-chain."""
+        py_hash = str(issue.py_val) if issue.py_val else ""
+        rs_hash = str(issue.rs_val) if issue.rs_val else ""
+
+        if not py_hash.startswith("0x") or not rs_hash.startswith("0x"):
+            return Verdict.INCONCLUSIVE
+
+        py_receipt = self.get_receipt(py_hash) if py_hash != rs_hash else None
+        rs_receipt = self.get_receipt(rs_hash) if py_hash != rs_hash else None
+
+        if py_hash == rs_hash:
+            return Verdict.BOTH_CORRECT
+
+        py_exists = py_receipt is not None
+        rs_exists = rs_receipt is not None
+
+        if py_exists and rs_exists:
+            issue.rpc_val = "both tx hashes exist on-chain"
+            return Verdict.INCONCLUSIVE
+        if py_exists:
+            issue.rpc_val = f"{py_hash[:18]}... exists"
+            return Verdict.PYTHON_CORRECT
+        if rs_exists:
+            issue.rpc_val = f"{rs_hash[:18]}... exists"
+            return Verdict.RUST_CORRECT
+        issue.rpc_val = "neither tx hash found"
+        return Verdict.BOTH_WRONG
+
+    # ── Dispatcher ───────────────────────────────────────────────────────
+
+    def _dispatch(self, issue: Issue) -> Verdict:
+        """Route an issue to the appropriate verification handler."""
+        detail = issue.detail
+
+        # Transfer type misclassification (ERC20 vs ERC721)
+        if ".type" in detail and issue.kind == "VALUE_MISMATCH":
+            py_s = str(issue.py_val or "")
+            rs_s = str(issue.rs_val or "")
+            if ("ERC20" in py_s or "ERC721" in py_s) and ("ERC20" in rs_s or "ERC721" in rs_s):
+                return self._verify_transfer_type(issue)
+
+        # Balance value diffs
+        if "/balances/" in detail and ".balance" in detail and ".token." not in detail:
+            return self._verify_balance(issue)
+
+        # Token metadata diffs
+        if "/balances/" in detail and (".token.name" in detail or ".token.symbol" in detail or ".token.decimals" in detail):
+            return self._verify_token_metadata(issue)
+
+        # Transaction hash diffs
+        if ".transactionHash" in detail and issue.kind == "VALUE_MISMATCH":
+            return self._verify_tx_hash(issue)
+
+        # Block number diffs
+        if ".blockNumber" in detail and issue.kind in ("VALUE_MISMATCH", "MISSING_IN_RUST"):
+            return self._verify_block_timestamp(issue)
+
+        return Verdict.SKIPPED
+
+    # ── Main entry point ─────────────────────────────────────────────────
+
+    def verify_all(self, issues: list[Issue]) -> None:
+        """Run RPC verification on all MEDIUM+ issues."""
+        verifiable = [i for i in issues if i.severity in ("CRITICAL", "HIGH", "MEDIUM")]
+
+        for issue in verifiable:
+            try:
+                verdict = self._dispatch(issue)
+            except Exception:
+                verdict = Verdict.INCONCLUSIVE
+
+            if verdict == Verdict.SKIPPED:
+                self.stats["skipped"] += 1
+                continue
+
+            self.stats["verified"] += 1
+            issue.verdict = verdict.value
+
+            if verdict == Verdict.PYTHON_CORRECT:
+                self.stats["python_correct"] += 1
+                issue.detail += " [RPC: python_correct]"
+            elif verdict == Verdict.RUST_CORRECT:
+                self.stats["rust_correct"] += 1
+                issue.severity = "LOW"
+                issue.detail += " [RPC: rust_correct]"
+            elif verdict == Verdict.BOTH_CORRECT:
+                self.stats["both_correct"] += 1
+                issue.severity = "LOW"
+                issue.detail += " [RPC: both_correct]"
+            elif verdict == Verdict.BOTH_WRONG:
+                self.stats["both_wrong"] += 1
+                issue.detail += " [RPC: both_wrong]"
+            elif verdict == Verdict.INCONCLUSIVE:
+                self.stats["inconclusive"] += 1
+
+    def print_summary(self) -> None:
+        total = self.stats["verified"]
+        if total == 0:
+            print(dim("no issues verified"))
+            return
+
+        parts = []
+        if self.stats["rust_correct"]:
+            parts.append(ok(f"{self.stats['rust_correct']} rust_correct↓"))
+        if self.stats["python_correct"]:
+            parts.append(err(f"{self.stats['python_correct']} python_correct"))
+        if self.stats["both_correct"]:
+            parts.append(ok(f"{self.stats['both_correct']} both_correct↓"))
+        if self.stats["both_wrong"]:
+            parts.append(err(f"{self.stats['both_wrong']} both_wrong"))
+        if self.stats["inconclusive"]:
+            parts.append(dim(f"{self.stats['inconclusive']} inconclusive"))
+        print(f"{total} verified: " + ", ".join(parts))
+
+    def get_report_section(self) -> dict:
+        return {
+            "enabled": True,
+            "rpc_url": self.rpc_url,
+            **self.stats,
+        }
+
+
 # ── Suite: API Parity ─────────────────────────────────────────────────────────
 
 def run_api_suite(client: HttpClient, safes: list[str], verbose: bool = False,
-                  indexing_status: IndexingStatus | None = None) -> list[Issue]:
-    """Core API parity: compare GET endpoints on both services."""
+                  indexing_status: IndexingStatus | None = None,
+                  non_erc20: bool = False) -> list[Issue]:
+    """Core API parity: compare GET endpoints on both services.
+
+    When ``non_erc20=True``, only endpoints that do NOT depend on enriched
+    EthereumTx data are tested.  This is useful while the ERC20 reindex is
+    still running and placeholder rows would cause false-positive diffs on
+    ``/all-transactions/`` ETHEREUM_TRANSACTION items.
+    """
     issues: list[Issue] = []
 
     # Global endpoints
@@ -560,16 +1072,28 @@ def run_api_suite(client: HttpClient, safes: list[str], verbose: bool = False,
     # Per-Safe endpoints
     for addr in safes:
         safe_short = addr[:10] + "..."
-        safe_endpoints = [
-            (f"/api/v1/safes/{addr}/", False),
-            (f"/api/v1/safes/{addr}/creation/", False),
-            (f"/api/v1/safes/{addr}/balances/", False),
-            (f"/api/v1/safes/{addr}/multisig-transactions/", True),
-            (f"/api/v1/safes/{addr}/transfers/", True),
-            (f"/api/v1/safes/{addr}/all-transactions/", True),
-            (f"/api/v1/safes/{addr}/module-transactions/", True),
-            (f"/api/v1/safes/{addr}/messages/", True),
-        ]
+
+        if non_erc20:
+            # Only endpoints independent of EthereumTx placeholder quality
+            safe_endpoints = [
+                (f"/api/v1/safes/{addr}/", False),
+                (f"/api/v1/safes/{addr}/creation/", False),
+                (f"/api/v1/safes/{addr}/multisig-transactions/", True),
+                (f"/api/v1/safes/{addr}/module-transactions/", True),
+                (f"/api/v1/safes/{addr}/messages/", True),
+                (f"/api/v1/safes/{addr}/balances/", False),
+            ]
+        else:
+            safe_endpoints = [
+                (f"/api/v1/safes/{addr}/", False),
+                (f"/api/v1/safes/{addr}/creation/", False),
+                (f"/api/v1/safes/{addr}/balances/", False),
+                (f"/api/v1/safes/{addr}/multisig-transactions/", True),
+                (f"/api/v1/safes/{addr}/transfers/", True),
+                (f"/api/v1/safes/{addr}/all-transactions/", True),
+                (f"/api/v1/safes/{addr}/module-transactions/", True),
+                (f"/api/v1/safes/{addr}/messages/", True),
+            ]
 
         for path, paginated in safe_endpoints:
             # Balances endpoint can be slow (does RPC calls) — retry once
@@ -702,14 +1226,15 @@ def _compare_endpoint(path: str, py_status, py_body, rs_status, rs_body,
 def _check_timestamp_corruption(
     py_results: list, rs_results: list, path: str, category: str
 ) -> Issue | None:
-    """Detect when Rust transfer timestamps are wildly off from Python.
+    """Detect when the *same* transfer has different timestamps in Rust vs Python.
 
-    When ``fetch_block_timestamp()`` falls back to ``Utc::now()`` on RPC
-    failure, the stored block timestamps become the indexing time (days or
-    months in the future).  This makes the ORDER BY timestamp DESC sort
-    wrong, so the first page of results is completely different.
+    Matches transfers by ``transferId`` or ``transactionHash`` (not by list
+    position) so that ordering differences caused by per-type LIMIT caps
+    don't trigger false positives.
 
-    Returns a single HIGH issue if corruption is detected, else None.
+    Only reports HIGH if a transfer that exists in both services has a
+    timestamp delta > 30 days — a strong signal of corrupted block
+    timestamps (e.g. ``Utc::now()`` fallback on RPC failure).
     """
     from datetime import datetime as _dt, timedelta
 
@@ -718,35 +1243,70 @@ def _check_timestamp_corruption(
         if not raw:
             return None
         try:
-            # "2025-08-01T07:38:31Z"
             return _dt.fromisoformat(raw.replace("Z", "+00:00"))
         except (ValueError, TypeError):
             return None
 
-    py_date = _extract_date(py_results[0]) if isinstance(py_results[0], dict) else None
-    rs_date = _extract_date(rs_results[0]) if isinstance(rs_results[0], dict) else None
-
-    if py_date is None or rs_date is None:
+    def _get_id(item: dict) -> str | None:
+        """Return a stable identifier for matching: transferId > transactionHash > safeTxHash."""
+        for key in ("transferId", "transactionHash", "safeTxHash"):
+            if key in item and item[key]:
+                return str(item[key])
         return None
 
-    delta = abs(py_date - rs_date)
-    if delta > timedelta(days=30):
-        py_block = py_results[0].get("blockNumber", "?") if isinstance(py_results[0], dict) else "?"
-        rs_block = rs_results[0].get("blockNumber", "?") if isinstance(rs_results[0], dict) else "?"
+    # Build lookup of Rust items by stable ID
+    rs_by_id: dict[str, dict] = {}
+    for item in rs_results:
+        if isinstance(item, dict):
+            rid = _get_id(item)
+            if rid:
+                rs_by_id[rid] = item
+
+    # Walk Python items and find matches in Rust
+    worst_delta = timedelta(0)
+    worst_py_item = None
+    worst_rs_item = None
+
+    for py_item in py_results:
+        if not isinstance(py_item, dict):
+            continue
+        pid = _get_id(py_item)
+        if pid is None or pid not in rs_by_id:
+            continue
+        rs_item = rs_by_id[pid]
+        py_date = _extract_date(py_item)
+        rs_date = _extract_date(rs_item)
+        if py_date is None or rs_date is None:
+            continue
+        delta = abs(py_date - rs_date)
+        if delta > worst_delta:
+            worst_delta = delta
+            worst_py_item = py_item
+            worst_rs_item = rs_item
+
+    if worst_delta > timedelta(days=30) and worst_py_item and worst_rs_item:
+        py_block = worst_py_item.get("blockNumber", "?")
+        rs_block = worst_rs_item.get("blockNumber", "?")
+        py_date = _extract_date(worst_py_item)
+        rs_date = _extract_date(worst_rs_item)
+        tid = _get_id(worst_py_item) or "?"
         return Issue(
             "api", category, "HIGH", "TIMESTAMP_CORRUPTION",
-            f"{path} first result dates differ by {delta.days}d "
+            f"{path} same transfer ({tid[:20]}...) has dates {worst_delta.days}d apart "
             f"(Python block={py_block} date={py_date.date()}, "
             f"Rust block={rs_block} date={rs_date.date()}) — "
-            f"likely corrupted block timestamps from RPC fallback",
+            f"corrupted block timestamp",
             py_val=str(py_date), rs_val=str(rs_date),
         )
+
+    return None
 
 
 # ── Suite: Filter Parity ─────────────────────────────────────────────────────
 
 def run_filter_suite(client: HttpClient, safes: list[str],
-                     indexing_status: IndexingStatus | None = None) -> list[Issue]:
+                     indexing_status: IndexingStatus | None = None,
+                     non_erc20: bool = False) -> list[Issue]:
     """Test that query parameters produce identical results on both services."""
     issues: list[Issue] = []
     if not safes:
@@ -803,11 +1363,14 @@ def run_filter_suite(client: HttpClient, safes: list[str],
                     f"?{label} => count differs", py_val=py_count, rs_val=rs_count,
                 ))
 
-    # Transfer filters
-    transfer_filters = [
-        {"limit": "5"},
-        {"limit": "1"},
-    ]
+    # Transfer filters (skip in non-erc20 mode — affected by placeholder data)
+    if non_erc20:
+        transfer_filters = []
+    else:
+        transfer_filters = [
+            {"limit": "5"},
+            {"limit": "1"},
+        ]
 
     for params in transfer_filters:
         path = f"/api/v1/safes/{addr}/transfers/"
@@ -946,7 +1509,8 @@ def run_error_suite(client: HttpClient) -> list[Issue]:
 # ── Suite: Pagination Parity ─────────────────────────────────────────────────
 
 def run_pagination_suite(client: HttpClient, safes: list[str],
-                         max_pages: int = 5) -> list[Issue]:
+                         max_pages: int = 5,
+                         non_erc20: bool = False) -> list[Issue]:
     """Walk through multiple pages and verify counts and result consistency."""
     issues: list[Issue] = []
     if not safes:
@@ -954,11 +1518,16 @@ def run_pagination_suite(client: HttpClient, safes: list[str],
 
     addr = safes[0]
 
-    paginated_endpoints = [
-        f"/api/v1/safes/{addr}/multisig-transactions/",
-        f"/api/v1/safes/{addr}/transfers/",
-        f"/api/v1/safes/{addr}/all-transactions/",
-    ]
+    if non_erc20:
+        paginated_endpoints = [
+            f"/api/v1/safes/{addr}/multisig-transactions/",
+        ]
+    else:
+        paginated_endpoints = [
+            f"/api/v1/safes/{addr}/multisig-transactions/",
+            f"/api/v1/safes/{addr}/transfers/",
+            f"/api/v1/safes/{addr}/all-transactions/",
+        ]
 
     for base_path in paginated_endpoints:
         # Get total count from both
@@ -1553,7 +2122,7 @@ def build_json_report(all_issues: list[Issue]) -> dict:
         elif iss.severity == "MEDIUM":
             report["suites"][iss.suite]["medium"] += 1
 
-        report["issues"].append({
+        issue_dict = {
             "suite": iss.suite,
             "category": iss.category,
             "severity": iss.severity,
@@ -1561,7 +2130,12 @@ def build_json_report(all_issues: list[Issue]) -> dict:
             "detail": iss.detail,
             "python": _short(iss.py_val, 200) if iss.py_val is not None else None,
             "rust": _short(iss.rs_val, 200) if iss.rs_val is not None else None,
-        })
+        }
+        if iss.verdict:
+            issue_dict["verdict"] = iss.verdict
+        if iss.rpc_val is not None:
+            issue_dict["rpc_value"] = _short(iss.rpc_val, 200)
+        report["issues"].append(issue_dict)
 
     report["summary"]["ok"] = report["summary"]["high"] == 0 and report["summary"]["critical"] == 0
 
@@ -1800,13 +2374,21 @@ def run_agent(args) -> int:
     # Run suites
     all_issues: list[Issue] = []
 
+    non_erc20 = getattr(args, "non_erc20", False)
+    if non_erc20:
+        print(warn("  --non-erc20 mode: skipping transfers/, all-transactions/ "
+                    "(placeholder-affected endpoints)"))
+
     suite_runners = {
         "api": lambda: run_api_suite(client, safes, verbose=args.verbose,
-                                      indexing_status=indexing_status),
+                                      indexing_status=indexing_status,
+                                      non_erc20=non_erc20),
         "filters": lambda: run_filter_suite(client, safes,
-                                             indexing_status=indexing_status),
+                                             indexing_status=indexing_status,
+                                             non_erc20=non_erc20),
         "errors": lambda: run_error_suite(client),
-        "pagination": lambda: run_pagination_suite(client, safes),
+        "pagination": lambda: run_pagination_suite(client, safes,
+                                                     non_erc20=non_erc20),
         "writes": lambda: run_write_suite(client, safes),
         "perf": lambda: run_perf_suite(client, safes),
         "db": lambda: run_db_suite(args.python_dsn, args.rust_dsn,
@@ -1838,8 +2420,24 @@ def run_agent(args) -> int:
                 traceback.print_exc()
             all_issues.append(Issue(suite_name, "runner", "HIGH", "SUITE_ERROR", str(e)))
 
+    # RPC Verification (post-processing)
+    rpc_report_section = None
+    if not args.no_rpc:
+        print(f"\n  Running {header('RPC VERIFICATION')}...", end=" ", flush=True)
+        try:
+            verifier = RpcVerifier(args.rpc_url, client)
+            verifier.verify_all(all_issues)
+            verifier.print_summary()
+            rpc_report_section = verifier.get_report_section()
+        except Exception as e:
+            print(err(f"ERROR: {e}"))
+            if args.verbose:
+                traceback.print_exc()
+
     # Report
     report = build_json_report(all_issues)
+    if rpc_report_section:
+        report["rpc_verification"] = rpc_report_section
     use_json = args.json or bool(args.save)
 
     if use_json:
@@ -1882,6 +2480,13 @@ def main():
     parser.add_argument("--json", action="store_true", help="JSON output")
     parser.add_argument("--save", metavar="FILE", help="Save report to file")
     parser.add_argument("--diff-from", metavar="FILE", help="Compare against baseline")
+    parser.add_argument("--rpc-url", default="https://rpc.soniclabs.com",
+                        help="Blockchain RPC URL for verification (default: Sonic)")
+    parser.add_argument("--no-rpc", action="store_true",
+                        help="Skip RPC verification step")
+    parser.add_argument("--non-erc20", action="store_true",
+                        help="Only test endpoints unaffected by ERC20 reindex "
+                             "(skip transfers/, all-transactions/)")
     parser.add_argument("--watch", type=int, metavar="MINUTES",
                         help="Re-run every N minutes")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show all issues")
