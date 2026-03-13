@@ -483,7 +483,8 @@ impl Erc20EventsIndexer {
             .map(|h| hex_to_bytes_or_default(h, 32))
             .collect();
         let rows: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT tx_hash FROM history_ethereumtx WHERE tx_hash = ANY($1)",
+            "SELECT tx_hash FROM history_ethereumtx WHERE tx_hash = ANY($1) \
+             AND NOT (_from = '\\x0000000000000000000000000000000000000000' AND \"to\" IS NULL)",
         )
         .bind(&hash_bytes)
         .fetch_all(&self.pool)
