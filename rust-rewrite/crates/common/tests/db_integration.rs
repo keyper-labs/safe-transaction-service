@@ -297,7 +297,7 @@ async fn test_safe_last_status_upsert(pool: PgPool) {
         master_copy: addr(0xCC),
         fallback_handler: addr(0xDD),
         guard: None,
-        module_guard: None,
+
         enabled_modules: vec![],
     };
 
@@ -580,7 +580,7 @@ async fn test_safe_last_status_insert_fields(pool: PgPool) {
         master_copy: mc.clone(),
         fallback_handler: fh.clone(),
         guard: Some(guard.clone()),
-        module_guard: None,
+
         enabled_modules: vec![module.clone()],
     };
 
@@ -624,7 +624,7 @@ async fn test_safe_last_status_nonce_update_preserves_fields(pool: PgPool) {
         master_copy: addr(0xCC),
         fallback_handler: addr(0xDD),
         guard: None,
-        module_guard: None,
+
         enabled_modules: vec![],
     };
 
@@ -794,7 +794,7 @@ async fn test_safe_last_status_owners_ordering(pool: PgPool) {
         master_copy: addr(0x01),
         fallback_handler: addr(0x02),
         guard: None,
-        module_guard: None,
+
         enabled_modules: vec![],
     };
 
@@ -1772,7 +1772,7 @@ async fn test_addresses_for_module(pool: PgPool) {
         master_copy: addr(0xCC),
         fallback_handler: addr(0xDD),
         guard: None,
-        module_guard: None,
+
         enabled_modules: vec![module_addr.clone()],
     };
     repo.upsert(&status1).await.unwrap();
@@ -1791,7 +1791,7 @@ async fn test_addresses_for_module(pool: PgPool) {
         master_copy: addr(0xCC),
         fallback_handler: addr(0xDD),
         guard: None,
-        module_guard: None,
+
         enabled_modules: vec![module_addr.clone()],
     };
     repo.upsert(&status2).await.unwrap();
@@ -1855,7 +1855,7 @@ async fn test_addresses_for_owner(pool: PgPool) {
         master_copy: addr(0xCC),
         fallback_handler: addr(0xDD),
         guard: None,
-        module_guard: None,
+
         enabled_modules: vec![],
     };
     repo.upsert(&status1).await.unwrap();
@@ -1874,7 +1874,7 @@ async fn test_addresses_for_owner(pool: PgPool) {
         master_copy: addr(0xCC),
         fallback_handler: addr(0xDD),
         guard: None,
-        module_guard: None,
+
         enabled_modules: vec![],
     };
     repo.upsert(&status2).await.unwrap();
@@ -2642,7 +2642,7 @@ async fn test_confirmations_required_tier1_safe_status(pool: PgPool) {
         master_copy,
         fallback_handler: vec![0u8; 20],
         guard: None,
-        module_guard: None,
+
         enabled_modules: vec![],
     }).await.unwrap();
 
@@ -2678,7 +2678,7 @@ async fn test_confirmations_required_tier2_safe_last_status(pool: PgPool) {
         master_copy: addr(0xCC),
         fallback_handler: vec![0u8; 20],
         guard: None,
-        module_guard: None,
+
         enabled_modules: vec![],
     }).await.unwrap();
 
@@ -2756,7 +2756,7 @@ async fn test_get_or_generate_tier1_direct(pool: PgPool) {
         master_copy: addr(0xCC),
         fallback_handler: vec![0u8; 20],
         guard: None,
-        module_guard: None,
+
         enabled_modules: vec![],
     }).await.unwrap();
 
@@ -3374,7 +3374,7 @@ async fn test_safes_for_owner_paginated(pool: PgPool) {
             master_copy: addr(0xCC),
             fallback_handler: vec![0u8; 20],
             guard: None,
-            module_guard: None,
+    
             enabled_modules: vec![],
         }).await.unwrap();
     }
@@ -3420,7 +3420,7 @@ async fn test_safes_for_module_paginated(pool: PgPool) {
         master_copy: addr(0xCC),
         fallback_handler: vec![0u8; 20],
         guard: None,
-        module_guard: None,
+
         enabled_modules: vec![module.clone()],
     }).await.unwrap();
 
