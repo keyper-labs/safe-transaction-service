@@ -1133,3 +1133,120 @@ async fn test_health_check_returns_200() {
 
     assert_eq!(status, 200);
 }
+
+// ── Django parity: Deployments endpoint ──────────────────────────────────────
+// Ported from Python: test_safe_deployments_view
+
+/// GET /api/v1/about/deployments/ — returns list of deployments grouped by version.
+#[tokio::test]
+#[serial]
+#[ignore = "requires PostgreSQL"]
+async fn test_deployments_returns_list() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/about/deployments/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert!(body.is_array(), "deployments should be an array");
+    let arr = body.as_array().unwrap();
+    assert!(!arr.is_empty(), "should have at least one version group");
+
+    // Each item should have version and contracts
+    let first = &arr[0];
+    assert!(first["version"].is_string(), "should have version");
+    assert!(first["contracts"].is_array(), "should have contracts array");
+
+    let contracts = first["contracts"].as_array().unwrap();
+    if !contracts.is_empty() {
+        assert!(contracts[0]["contractName"].is_string(), "contract should have contractName (camelCase)");
+        assert!(contracts[0]["address"].is_string(), "contract should have address");
+    }
+}
+
+/// GET /api/v1/about/deployments/?version=1.3.0 — filter by version.
+#[tokio::test]
+#[serial]
+#[ignore = "requires PostgreSQL"]
+async fn test_deployments_filter_by_version() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/about/deployments/?version=1.3.0")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let arr = body.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "version filter should return exactly one group");
+    assert_eq!(arr[0]["version"].as_str().unwrap(), "1.3.0");
+}
+
+/// GET /api/v1/about/deployments/?version=nonexistent — returns 404.
+#[tokio::test]
+#[serial]
+#[ignore = "requires PostgreSQL"]
+async fn test_deployments_unknown_version_returns_404() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, _body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/about/deployments/?version=99.99.99")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 404);
+}
+
+/// GET /api/v1/about/deployments/?contract=SafeL2 — filter by contract name.
+#[tokio::test]
+#[serial]
+#[ignore = "requires PostgreSQL"]
+async fn test_deployments_filter_by_contract() {
+    let pool = helpers::test_pool().await;
+    helpers::clean_db(&pool).await;
+    helpers::seed_db(&pool).await;
+    let app = helpers::test_app(pool).await;
+
+    let (status, body) = helpers::response_json(
+        app,
+        Request::get("/api/v1/about/deployments/?contract=SafeL2")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    let arr = body.as_array().unwrap();
+    // Seeded master copy has l2=true → contractName=SafeL2
+    assert!(!arr.is_empty(), "should find SafeL2 deployments");
+    for version_group in arr {
+        let contracts = version_group["contracts"].as_array().unwrap();
+        for c in contracts {
+            assert_eq!(
+                c["contractName"].as_str().unwrap(),
+                "SafeL2",
+                "all contracts should be SafeL2"
+            );
+        }
+    }
+}
