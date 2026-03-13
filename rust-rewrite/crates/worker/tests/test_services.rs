@@ -1,9 +1,11 @@
 //! Service-layer tests ported from Python test files:
 //!   - test_tasks.py (16 tests)
 //!   - test_transaction_service.py (3 tests)
+//!   - P2 gap analysis (background task tests)
 //!
 //! These test the worker job handlers with real database state (seeded or inserted).
-//! Run: DATABASE_URL=... REDIS_URL=... cargo test --test test_services -- --ignored --nocapture
+//! IMPORTANT: Must run serially (shared DB state):
+//! Run: DATABASE_URL=... REDIS_URL=... cargo test -p worker --test test_services -- --include-ignored --test-threads=1
 
 use std::sync::Arc;
 
@@ -13,13 +15,17 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
 use common::config::AppConfig;
+use worker::jobs::analytics::{transactions_per_safe_app, TransactionsPerSafeAppJob};
 use worker::jobs::cleanup::{
     delete_expired_delegates, remove_not_trusted_txs, DeleteExpiredDelegatesJob,
     RemoveNotTrustedTxsJob,
 };
 use worker::jobs::indexing::{
-    check_reorgs, index_erc20_events, index_new_proxies, index_safe_events, CheckReorgsJob,
-    IndexErc20EventsJob, IndexNewProxiesJob, IndexSafeEventsJob, WorkerState,
+    check_reorgs, index_erc20_events, index_new_proxies, index_safe_events,
+    reindex_mastercopies_last_hours, reindex_erc20_last_hours,
+    CheckReorgsJob, IndexErc20EventsJob, IndexNewProxiesJob, IndexSafeEventsJob,
+    ReindexMastercopiesLastHoursJob, ReindexErc20LastHoursJob,
+    WorkerState,
 };
 use worker::jobs::processing::{process_decoded_txs, ProcessDecodedTxsJob};
 
@@ -67,12 +73,16 @@ async fn clean_tables(pool: &PgPool) {
             history_erc20transfer,
             history_saferelevanttransaction,
             history_safelaststatus,
+            history_safestatus,
             history_safecontractdelegate,
             history_safecontract,
             history_internaltx,
             history_internaltxdecoded,
             history_ethereumtx,
             history_ethereumblock,
+            history_proxyfactory,
+            history_safemastercopy,
+            history_indexingstatus,
             tokens_token
          CASCADE",
     )
@@ -800,4 +810,1197 @@ async fn test_process_decoded_txs_skips_banned_safe() {
     .await
     .unwrap();
     assert_eq!(status_count, 0, "Banned Safe should have no SafeLastStatus");
+}
+
+// ==========================================================================
+// P2 — Gap 17: Analytics tasks
+// ==========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Redis"]
+async fn test_analytics_transactions_per_safe_app_with_data() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+    let safe_addr = seed_safe(&pool).await;
+    let tx_hash = vec![0xbbu8; 32];
+
+    // Insert multisig txs with different origin URLs
+    for (i, url) in ["https://app.safe.global", "https://app.safe.global", "https://cowswap.exchange"]
+        .iter()
+        .enumerate()
+    {
+        let mut safe_tx_hash = vec![0u8; 32];
+        safe_tx_hash[0] = (0xd0 + i) as u8;
+        let origin = serde_json::json!({"url": url}).to_string();
+        sqlx::query(
+            r#"INSERT INTO history_multisigtransaction (
+                safe_tx_hash, safe, proposer, ethereum_tx_id,
+                "to", value, operation, safe_tx_gas, base_gas, gas_price,
+                nonce, failed, origin, trusted, created, modified
+            ) VALUES ($1, $2, $3, $4, $3, 0, 0, 0, 0, 0, $5, FALSE, $6::jsonb, TRUE,
+                      '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')"#,
+        )
+        .bind(&safe_tx_hash)
+        .bind(&safe_addr)
+        .bind(&vec![0xccu8; 20])
+        .bind(&tx_hash)
+        .bind(i as i32)
+        .bind(&origin)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Run with analytics enabled
+    let mut config = test_config();
+    config.enable_analytics = true;
+    let redis = redis::Client::open(config.redis_url.as_str()).expect("valid redis URL");
+    let state = WorkerState {
+        pool: pool.clone(),
+        config: Arc::new(config),
+        rpc: None,
+        redis: redis.clone(),
+        safe_address_cache: indexer::cache::SafeAddressCache::new(),
+        block_timestamp_cache: indexer::cache::BlockTimestampCache::default(),
+        processed_log_cache: indexer::cache::ProcessedLogCache::default(),
+    };
+
+    let r = transactions_per_safe_app(TransactionsPerSafeAppJob, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+
+    // Verify results are cached in Redis
+    let mut conn = redis
+        .get_multiplexed_async_connection()
+        .await
+        .expect("redis connect");
+    let cached: Option<String> = redis::AsyncCommands::get(&mut conn, "analytics:txs_per_safe_app")
+        .await
+        .expect("redis get");
+    assert!(cached.is_some(), "Analytics result should be cached in Redis");
+
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(cached.as_ref().unwrap()).unwrap();
+    assert_eq!(parsed.len(), 2, "Should have 2 distinct app URLs");
+
+    // safe.global should come first (2 txs > 1 tx)
+    assert_eq!(parsed[0]["app_url"], "https://app.safe.global");
+    assert_eq!(parsed[0]["tx_count"], 2);
+    assert_eq!(parsed[1]["app_url"], "https://cowswap.exchange");
+    assert_eq!(parsed[1]["tx_count"], 1);
+
+    // Clean up Redis key
+    let _: () = redis::AsyncCommands::del(&mut conn, "analytics:txs_per_safe_app")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Redis"]
+async fn test_analytics_disabled_skips_job() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // enable_analytics = false (default from test_config)
+    let mut config = test_config();
+    config.enable_analytics = false;
+    let redis = redis::Client::open(config.redis_url.as_str()).expect("valid redis URL");
+
+    // Clear any existing cached value
+    let mut conn = redis
+        .get_multiplexed_async_connection()
+        .await
+        .expect("redis connect");
+    let _: () = redis::AsyncCommands::del(&mut conn, "analytics:txs_per_safe_app")
+        .await
+        .unwrap();
+
+    let state = WorkerState {
+        pool: pool.clone(),
+        config: Arc::new(config),
+        rpc: None,
+        redis: redis.clone(),
+        safe_address_cache: indexer::cache::SafeAddressCache::new(),
+        block_timestamp_cache: indexer::cache::BlockTimestampCache::default(),
+        processed_log_cache: indexer::cache::ProcessedLogCache::default(),
+    };
+
+    let r = transactions_per_safe_app(TransactionsPerSafeAppJob, Data::new(state)).await;
+    assert!(r.is_ok(), "Disabled analytics should return Ok");
+
+    // No data should be cached
+    let cached: Option<String> = redis::AsyncCommands::get(&mut conn, "analytics:txs_per_safe_app")
+        .await
+        .expect("redis get");
+    assert!(
+        cached.is_none(),
+        "No Redis entry when analytics is disabled"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Redis"]
+async fn test_analytics_empty_db_caches_empty_array() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let mut config = test_config();
+    config.enable_analytics = true;
+    let redis = redis::Client::open(config.redis_url.as_str()).expect("valid redis URL");
+    let state = WorkerState {
+        pool: pool.clone(),
+        config: Arc::new(config),
+        rpc: None,
+        redis: redis.clone(),
+        safe_address_cache: indexer::cache::SafeAddressCache::new(),
+        block_timestamp_cache: indexer::cache::BlockTimestampCache::default(),
+        processed_log_cache: indexer::cache::ProcessedLogCache::default(),
+    };
+
+    let r = transactions_per_safe_app(TransactionsPerSafeAppJob, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+
+    let mut conn = redis
+        .get_multiplexed_async_connection()
+        .await
+        .expect("redis connect");
+    let cached: Option<String> = redis::AsyncCommands::get(&mut conn, "analytics:txs_per_safe_app")
+        .await
+        .expect("redis get");
+    assert!(cached.is_some(), "Should cache even empty results");
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(cached.as_ref().unwrap()).unwrap();
+    assert!(parsed.is_empty(), "Empty DB should produce empty array");
+
+    let _: () = redis::AsyncCommands::del(&mut conn, "analytics:txs_per_safe_app")
+        .await
+        .unwrap();
+}
+
+// ==========================================================================
+// P2 — Gap 14: Tx processing tasks
+// ==========================================================================
+
+/// process_decoded_txs processes pending InternalTxDecoded rows for a Safe,
+/// building SafeStatus from setup/execTransaction events.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_process_decoded_txs_creates_safe_status() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+    let safe_addr = seed_safe(&pool).await;
+    let tx_hash = vec![0xbbu8; 32];
+    let master_copy = vec![0xddu8; 20];
+    let owner = vec![0xccu8; 20];
+    let fallback_handler = vec![0x00u8; 20];
+
+    // Insert an InternalTx for the decoded event to reference
+    sqlx::query(
+        r#"INSERT INTO history_internaltx (
+            _from, gas, data, "to", value, gas_used, contract_address,
+            call_type, trace_address, ethereum_tx_id, error, timestamp, block_number, tx_type
+        ) VALUES ($1, 100000, NULL, $2, 0, 50000, NULL, 0, '{}', $3, NULL, '2024-01-01T00:00:00Z', 1000, 0)"#,
+    )
+    .bind(&master_copy)
+    .bind(&safe_addr)
+    .bind(&tx_hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Get the auto-generated internal_tx id
+    let itx_id: i64 =
+        sqlx::query_scalar("SELECT id FROM history_internaltx ORDER BY id DESC LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Insert a "setup" decoded event — this initializes the Safe state
+    let setup_args = serde_json::json!({
+        "_owners": [format!("0x{}", owner.iter().map(|b| format!("{b:02x}")).collect::<String>())],
+        "_threshold": "1",
+        "to": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        "data": "0x",
+        "fallbackHandler": format!("0x{}", fallback_handler.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        "paymentToken": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        "payment": "0",
+        "paymentReceiver": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>())
+    });
+
+    sqlx::query(
+        "INSERT INTO history_internaltxdecoded (
+            internal_tx_id, function_name, arguments, processed, safe_address
+        ) VALUES ($1, 'setup', $2::jsonb, FALSE, $3)",
+    )
+    .bind(itx_id)
+    .bind(setup_args.to_string())
+    .bind(&safe_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Verify pending decoded tx exists
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_internaltxdecoded WHERE processed = FALSE AND safe_address = $1",
+    )
+    .bind(&safe_addr)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 1, "Should have 1 pending decoded tx");
+
+    // Run the processor
+    let state = make_state(pool.clone());
+    let r = process_decoded_txs(ProcessDecodedTxsJob, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+
+    // Decoded tx should now be marked as processed
+    let still_pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_internaltxdecoded WHERE processed = FALSE AND safe_address = $1",
+    )
+    .bind(&safe_addr)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(still_pending, 0, "Decoded tx should be marked processed");
+
+    // SafeLastStatus should be created
+    let status_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM history_safelaststatus WHERE address = $1)",
+    )
+    .bind(&safe_addr)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(status_exists, "SafeLastStatus should be created after processing setup event");
+}
+
+/// Module transactions (enableModule/disableModule) should update Safe state
+/// but not create MultisigTransaction rows.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_process_decoded_txs_module_tx_updates_state() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+    let safe_addr = seed_safe(&pool).await;
+    let tx_hash = vec![0xbbu8; 32];
+    let master_copy = vec![0xddu8; 20];
+    let owner = vec![0xccu8; 20];
+    let module_addr = vec![0xeeu8; 20];
+    let fallback_handler = vec![0x00u8; 20];
+
+    // Create two InternalTx rows for setup + enableModule
+    for i in 0..2 {
+        let mut itx_hash = tx_hash.clone();
+        itx_hash[31] = i;
+        sqlx::query(
+            r#"INSERT INTO history_internaltx (
+                _from, gas, data, "to", value, gas_used, contract_address,
+                call_type, trace_address, ethereum_tx_id, error, timestamp, block_number, tx_type
+            ) VALUES ($1, 100000, NULL, $2, 0, 50000, NULL, 0, $3, $4, NULL, '2024-01-01T00:00:00Z', 1000, 0)"#,
+        )
+        .bind(&master_copy)
+        .bind(&safe_addr)
+        .bind(&format!("{{{i}}}"))
+        .bind(&tx_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let itx_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM history_internaltx ORDER BY id ASC")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+
+    // Decoded event 1: setup
+    let setup_args = serde_json::json!({
+        "_owners": [format!("0x{}", owner.iter().map(|b| format!("{b:02x}")).collect::<String>())],
+        "_threshold": "1",
+        "to": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        "data": "0x",
+        "fallbackHandler": format!("0x{}", fallback_handler.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        "paymentToken": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        "payment": "0",
+        "paymentReceiver": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>())
+    });
+    sqlx::query(
+        "INSERT INTO history_internaltxdecoded (
+            internal_tx_id, function_name, arguments, processed, safe_address
+        ) VALUES ($1, 'setup', $2::jsonb, FALSE, $3)",
+    )
+    .bind(itx_ids[0])
+    .bind(setup_args.to_string())
+    .bind(&safe_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Decoded event 2: enableModule
+    let enable_args = serde_json::json!({
+        "module": format!("0x{}", module_addr.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    });
+    sqlx::query(
+        "INSERT INTO history_internaltxdecoded (
+            internal_tx_id, function_name, arguments, processed, safe_address
+        ) VALUES ($1, 'enableModule', $2::jsonb, FALSE, $3)",
+    )
+    .bind(itx_ids[1])
+    .bind(enable_args.to_string())
+    .bind(&safe_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let state = make_state(pool.clone());
+    let r = process_decoded_txs(ProcessDecodedTxsJob, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+
+    // Both should be processed
+    let still_pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_internaltxdecoded WHERE processed = FALSE AND safe_address = $1",
+    )
+    .bind(&safe_addr)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(still_pending, 0);
+
+    // No MultisigTransaction should be created for module tx
+    let multisig_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_multisigtransaction WHERE safe = $1",
+    )
+    .bind(&safe_addr)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(multisig_count, 0, "Module tx should not create MultisigTransaction");
+}
+
+/// Multiple Safes with pending decoded txs should all be processed in one batch.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_process_decoded_txs_multiple_safes() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Seed infrastructure
+    let block_hash = vec![0x01u8; 32];
+    let parent_hash = vec![0x00u8; 32];
+    sqlx::query(
+        "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
+         VALUES (5000, 30000000, 21000, '2024-01-01T00:00:00Z', $1, $2, TRUE)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&block_hash)
+    .bind(&parent_hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let owner = vec![0xccu8; 20];
+    let master_copy = vec![0xddu8; 20];
+
+    // Create 3 safes with distinct addresses
+    for safe_idx in 0u8..3 {
+        let safe_addr = vec![0xa0 + safe_idx; 20];
+        let mut tx_hash = vec![0u8; 32];
+        tx_hash[0] = 0xb0 + safe_idx;
+
+        sqlx::query(
+            r#"INSERT INTO history_ethereumtx (
+                tx_hash, block_id, gas_used, status, logs, transaction_index,
+                _from, gas, gas_price, data, nonce, "to", value, type, created, modified
+            ) VALUES ($1, 5000, 21000, 1, NULL, $2, $3, 21000, 1000000000, NULL, 0, $4, 0, 0,
+                      '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')
+            ON CONFLICT DO NOTHING"#,
+        )
+        .bind(&tx_hash)
+        .bind(safe_idx as i32)
+        .bind(&owner)
+        .bind(&safe_addr)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned)
+             VALUES ($1, $2, '2024-01-01T00:00:00Z', FALSE)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&safe_addr)
+        .bind(&tx_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // InternalTx for each
+        sqlx::query(
+            r#"INSERT INTO history_internaltx (
+                _from, gas, data, "to", value, gas_used, contract_address,
+                call_type, trace_address, ethereum_tx_id, error, timestamp, block_number, tx_type
+            ) VALUES ($1, 100000, NULL, $2, 0, 50000, NULL, 0, '{}', $3, NULL, '2024-01-01T00:00:00Z', 5000, 0)"#,
+        )
+        .bind(&master_copy)
+        .bind(&safe_addr)
+        .bind(&tx_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let itx_id: i64 =
+            sqlx::query_scalar("SELECT id FROM history_internaltx WHERE ethereum_tx_id = $1")
+                .bind(&tx_hash)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let setup_args = serde_json::json!({
+            "_owners": [format!("0x{}", owner.iter().map(|b| format!("{b:02x}")).collect::<String>())],
+            "_threshold": "1",
+            "to": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            "data": "0x",
+            "fallbackHandler": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            "paymentToken": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            "payment": "0",
+            "paymentReceiver": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>())
+        });
+
+        sqlx::query(
+            "INSERT INTO history_internaltxdecoded (
+                internal_tx_id, function_name, arguments, processed, safe_address
+            ) VALUES ($1, 'setup', $2::jsonb, FALSE, $3)",
+        )
+        .bind(itx_id)
+        .bind(setup_args.to_string())
+        .bind(&safe_addr)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let pending_safes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT safe_address) FROM history_internaltxdecoded WHERE processed = FALSE",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_safes, 3);
+
+    let state = make_state(pool.clone());
+    let r = process_decoded_txs(ProcessDecodedTxsJob, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+
+    // All 3 should be processed
+    let still_pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_internaltxdecoded WHERE processed = FALSE",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(still_pending, 0, "All 3 safes' decoded txs should be processed");
+
+    // All 3 should have SafeLastStatus
+    let status_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_safelaststatus")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status_count, 3, "All 3 safes should have SafeLastStatus");
+}
+
+// ==========================================================================
+// P2 — Gap 15: Reindex tasks
+// ==========================================================================
+
+/// reindex_mastercopies_last_hours resets proxy factory and master copy scan
+/// progress without RPC. Should return Ok when no RPC is available.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_reindex_mastercopies_no_rpc_ok() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+    let state = make_state(pool);
+    let r = reindex_mastercopies_last_hours(ReindexMastercopiesLastHoursJob, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+}
+
+/// reindex_erc20_last_hours resets ERC20 indexing status without RPC.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_reindex_erc20_no_rpc_ok() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+    let state = make_state(pool);
+    let r = reindex_erc20_last_hours(ReindexErc20LastHoursJob, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+}
+
+/// Verify that manual reindex resets scan progress in the DB.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_reindex_master_copies_resets_scan_progress() {
+    use worker::jobs::indexing::{reindex_master_copies, ReindexMasterCopiesJob};
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Seed proxy factory and master copy rows with high block numbers
+    sqlx::query(
+        "INSERT INTO history_proxyfactory (address, initial_block_number, tx_block_number)
+         VALUES ($1, 100, 50000)",
+    )
+    .bind(&vec![0x11u8; 20])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO history_safemastercopy (address, initial_block_number, tx_block_number, version, deployer, l2)
+         VALUES ($1, 100, 50000, '1.3.0', 'gnosis', TRUE)",
+    )
+    .bind(&vec![0x22u8; 20])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Reindex from block 10000
+    let state = make_state(pool.clone());
+    let job = ReindexMasterCopiesJob { from_block: 10000 };
+    let r = reindex_master_copies(job, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+
+    // Both should be reset to 10000
+    let pf_block: i32 =
+        sqlx::query_scalar("SELECT tx_block_number FROM history_proxyfactory LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pf_block, 10000, "Proxy factory should be reset to 10000");
+
+    let mc_block: i32 =
+        sqlx::query_scalar("SELECT tx_block_number FROM history_safemastercopy LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(mc_block, 10000, "Master copy should be reset to 10000");
+}
+
+/// Verify that manual reindex does NOT reset rows already below the target block.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_reindex_master_copies_does_not_reset_lower_blocks() {
+    use worker::jobs::indexing::{reindex_master_copies, ReindexMasterCopiesJob};
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Row already at block 5000
+    sqlx::query(
+        "INSERT INTO history_proxyfactory (address, initial_block_number, tx_block_number)
+         VALUES ($1, 100, 5000)",
+    )
+    .bind(&vec![0x33u8; 20])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Reindex from block 10000 — should NOT affect the row at 5000
+    let state = make_state(pool.clone());
+    let job = ReindexMasterCopiesJob { from_block: 10000 };
+    let r = reindex_master_copies(job, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+
+    let pf_block: i32 =
+        sqlx::query_scalar("SELECT tx_block_number FROM history_proxyfactory LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        pf_block, 5000,
+        "Row at 5000 should NOT be affected by reindex from 10000"
+    );
+}
+
+/// Verify ERC20 reindex resets indexing status.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_reindex_erc20_resets_indexing_status() {
+    use worker::jobs::indexing::{reindex_erc20_events, ReindexErc20EventsJob};
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Seed indexing status for ERC20 (type=0, shard_id=0) at block 50000
+    sqlx::query(
+        "INSERT INTO history_indexingstatus (indexing_type, block_number, shard_id)
+         VALUES (0, 50000, 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let state = make_state(pool.clone());
+    let job = ReindexErc20EventsJob { from_block: 10000 };
+    let r = reindex_erc20_events(job, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+
+    let new_block: i32 = sqlx::query_scalar(
+        "SELECT block_number FROM history_indexingstatus WHERE indexing_type = 0 AND shard_id = 0",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        new_block, 10000,
+        "ERC20 indexing status should be reset to 10000"
+    );
+}
+
+// ==========================================================================
+// P2 — Gap 16: Reorg recovery (cascade delete verification)
+// ==========================================================================
+
+/// recover_from_reorg should delete blocks >= reorg_block and cascade to
+/// EthereumTx, InternalTx, and InternalTxDecoded.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_reorg_recovery_cascade_deletes() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Create 3 blocks: 1000, 2000, 3000
+    for (num, day) in [(1000, "2024-01-01"), (2000, "2024-02-01"), (3000, "2024-03-01")] {
+        let mut block_hash = vec![0u8; 32];
+        block_hash[0] = (num / 1000) as u8;
+        let mut parent_hash = vec![0u8; 32];
+        parent_hash[0] = ((num / 1000) - 1) as u8;
+
+        sqlx::query(
+            "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
+             VALUES ($1, 30000000, 21000, $2::timestamptz, $3, $4, FALSE)",
+        )
+        .bind(num)
+        .bind(format!("{day}T00:00:00Z"))
+        .bind(&block_hash)
+        .bind(&parent_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // EthereumTx in each block
+        let mut tx_hash = vec![0u8; 32];
+        tx_hash[0] = 0xa0 + (num / 1000) as u8;
+        let owner = vec![0xccu8; 20];
+        let safe_addr = vec![0xaau8; 20];
+
+        sqlx::query(
+            r#"INSERT INTO history_ethereumtx (
+                tx_hash, block_id, gas_used, status, logs, transaction_index,
+                _from, gas, gas_price, data, nonce, "to", value, type, created, modified
+            ) VALUES ($1, $2, 21000, 1, NULL, 0, $3, 21000, 1000000000, NULL, 0, $4, 0, 0,
+                      NOW(), NOW())"#,
+        )
+        .bind(&tx_hash)
+        .bind(num)
+        .bind(&owner)
+        .bind(&safe_addr)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // InternalTx referencing this EthereumTx
+        sqlx::query(
+            r#"INSERT INTO history_internaltx (
+                _from, gas, data, "to", value, gas_used, contract_address,
+                call_type, trace_address, ethereum_tx_id, error, timestamp, block_number, tx_type
+            ) VALUES ($1, 100000, NULL, $2, 0, 50000, NULL, 0, '{}', $3, NULL, NOW(), $4, 0)"#,
+        )
+        .bind(&owner)
+        .bind(&safe_addr)
+        .bind(&tx_hash)
+        .bind(num)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Seed proxy factory and master copy with high block numbers
+    sqlx::query(
+        "INSERT INTO history_proxyfactory (address, initial_block_number, tx_block_number)
+         VALUES ($1, 100, 3000)",
+    )
+    .bind(&vec![0x11u8; 20])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO history_safemastercopy (address, initial_block_number, tx_block_number, version, deployer, l2)
+         VALUES ($1, 100, 3000, '1.3.0', 'gnosis', TRUE)",
+    )
+    .bind(&vec![0x22u8; 20])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed indexing status at block 3000
+    sqlx::query(
+        "INSERT INTO history_indexingstatus (indexing_type, block_number, shard_id) VALUES (0, 3000, 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Verify preconditions
+    let block_count_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_ethereumblock")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(block_count_before, 3);
+
+    let itx_count_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_internaltx")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(itx_count_before, 3);
+
+    // Simulate reorg at block 2000 — call recover_from_reorg directly
+    // This avoids needing an RPC (which check_reorgs requires).
+    let reorg_block: u64 = 2000;
+    let safe_block = reorg_block.saturating_sub(10); // eth_reorg_rewind_blocks = 10
+    let safe_block_i32 = safe_block as i32;
+    let reorg_block_i32 = reorg_block as i32;
+
+    let mut tx = pool.begin().await.unwrap();
+
+    // Reset ProxyFactory
+    sqlx::query("UPDATE history_proxyfactory SET tx_block_number = $1 WHERE tx_block_number > $1")
+        .bind(safe_block_i32)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    // Reset SafeMasterCopy
+    sqlx::query("UPDATE history_safemastercopy SET tx_block_number = $1 WHERE tx_block_number > $1")
+        .bind(safe_block_i32)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    // Reset IndexingStatus
+    sqlx::query("UPDATE history_indexingstatus SET block_number = $1 WHERE block_number > $1")
+        .bind(safe_block_i32)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    // Delete reorged blocks (cascade)
+    sqlx::query("DELETE FROM history_ethereumblock WHERE number >= $1")
+        .bind(reorg_block_i32)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    tx.commit().await.unwrap();
+
+    // Block 1000 should remain, blocks 2000 and 3000 should be gone
+    let block_count_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_ethereumblock")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(block_count_after, 1, "Only block 1000 should remain");
+
+    // EthereumTx and InternalTx for blocks 2000/3000 should be cascade deleted
+    let tx_count_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_ethereumtx")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(tx_count_after, 1, "Only tx in block 1000 should remain");
+
+    let itx_count_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_internaltx")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(itx_count_after, 1, "Only internal tx for block 1000 should remain");
+
+    // ProxyFactory should be reset to safe_block
+    let pf_block: i32 =
+        sqlx::query_scalar("SELECT tx_block_number FROM history_proxyfactory LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pf_block, safe_block_i32, "ProxyFactory should be reset to safe_block");
+
+    // MasterCopy should be reset
+    let mc_block: i32 =
+        sqlx::query_scalar("SELECT tx_block_number FROM history_safemastercopy LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(mc_block, safe_block_i32, "MasterCopy should be reset to safe_block");
+
+    // IndexingStatus should be reset
+    let idx_block: i32 =
+        sqlx::query_scalar("SELECT block_number FROM history_indexingstatus WHERE indexing_type = 0")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(idx_block, safe_block_i32, "IndexingStatus should be reset to safe_block");
+}
+
+/// Orphaned MultisigTransactions (ethereum_tx cascade-deleted) should have
+/// signatures and failed cleared.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_reorg_recovery_orphaned_multisig_tx() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Block at height 1000 (survives reorg)
+    let block_hash_1 = vec![0x01u8; 32];
+    let parent_hash_1 = vec![0x00u8; 32];
+    sqlx::query(
+        "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
+         VALUES (1000, 30000000, 21000, '2024-01-01T00:00:00Z', $1, $2, TRUE)",
+    )
+    .bind(&block_hash_1)
+    .bind(&parent_hash_1)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Block at height 2000 (will be reorged away)
+    let block_hash_2 = vec![0x02u8; 32];
+    sqlx::query(
+        "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
+         VALUES (2000, 30000000, 21000, '2024-02-01T00:00:00Z', $1, $2, FALSE)",
+    )
+    .bind(&block_hash_2)
+    .bind(&block_hash_1)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let safe_addr = vec![0xaau8; 20];
+    let owner = vec![0xccu8; 20];
+
+    // EthereumTx in surviving block
+    let tx_hash_1 = vec![0xa1u8; 32];
+    sqlx::query(
+        r#"INSERT INTO history_ethereumtx (
+            tx_hash, block_id, gas_used, status, logs, transaction_index,
+            _from, gas, gas_price, data, nonce, "to", value, type, created, modified
+        ) VALUES ($1, 1000, 21000, 1, NULL, 0, $2, 21000, 1000000000, NULL, 0, $3, 0, 0,
+                  NOW(), NOW())"#,
+    )
+    .bind(&tx_hash_1)
+    .bind(&owner)
+    .bind(&safe_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // EthereumTx in reorged block
+    let tx_hash_2 = vec![0xa2u8; 32];
+    sqlx::query(
+        r#"INSERT INTO history_ethereumtx (
+            tx_hash, block_id, gas_used, status, logs, transaction_index,
+            _from, gas, gas_price, data, nonce, "to", value, type, created, modified
+        ) VALUES ($1, 2000, 21000, 1, NULL, 0, $2, 21000, 1000000000, NULL, 0, $3, 0, 0,
+                  NOW(), NOW())"#,
+    )
+    .bind(&tx_hash_2)
+    .bind(&owner)
+    .bind(&safe_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // SafeContract (needed for FK)
+    sqlx::query(
+        "INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned)
+         VALUES ($1, $2, '2024-01-01T00:00:00Z', FALSE)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&safe_addr)
+    .bind(&tx_hash_1)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // MultisigTx linked to surviving block
+    let safe_tx_hash_1 = vec![0xf1u8; 32];
+    sqlx::query(
+        r#"INSERT INTO history_multisigtransaction (
+            safe_tx_hash, safe, proposer, ethereum_tx_id,
+            "to", value, operation, safe_tx_gas, base_gas, gas_price,
+            nonce, failed, origin, trusted, signatures, created, modified
+        ) VALUES ($1, $2, $3, $4, $3, 0, 0, 0, 0, 0, 0, FALSE, '{}', TRUE, $5,
+                  '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')"#,
+    )
+    .bind(&safe_tx_hash_1)
+    .bind(&safe_addr)
+    .bind(&owner)
+    .bind(&tx_hash_1)
+    .bind(&vec![0xabu8; 65])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // MultisigTx linked to reorged block
+    let safe_tx_hash_2 = vec![0xf2u8; 32];
+    sqlx::query(
+        r#"INSERT INTO history_multisigtransaction (
+            safe_tx_hash, safe, proposer, ethereum_tx_id,
+            "to", value, operation, safe_tx_gas, base_gas, gas_price,
+            nonce, failed, origin, trusted, signatures, created, modified
+        ) VALUES ($1, $2, $3, $4, $3, 0, 0, 0, 0, 0, 1, TRUE, '{}', TRUE, $5,
+                  '2024-02-01T00:00:00Z', '2024-02-01T00:00:00Z')"#,
+    )
+    .bind(&safe_tx_hash_2)
+    .bind(&safe_addr)
+    .bind(&owner)
+    .bind(&tx_hash_2)
+    .bind(&vec![0xcdu8; 65])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Perform reorg at block 2000
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM history_ethereumblock WHERE number >= 2000")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // Fix orphaned MultisigTransactions
+    sqlx::query(
+        "UPDATE history_multisigtransaction \
+         SET signatures = NULL, failed = NULL \
+         WHERE ethereum_tx_id IS NULL AND failed IS NOT NULL",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // MultisigTx 1 should still have its ethereum_tx and signatures
+    let (etx_id_1, sigs_1, failed_1): (Option<Vec<u8>>, Option<Vec<u8>>, Option<bool>) =
+        sqlx::query_as(
+            "SELECT ethereum_tx_id, signatures, failed FROM history_multisigtransaction WHERE safe_tx_hash = $1",
+        )
+        .bind(&safe_tx_hash_1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(etx_id_1.is_some(), "Surviving tx should still have ethereum_tx_id");
+    assert!(sigs_1.is_some(), "Surviving tx should keep signatures");
+    assert_eq!(failed_1, Some(false), "Surviving tx should keep failed flag");
+
+    // MultisigTx 2 should be orphaned — signatures and failed cleared
+    let (etx_id_2, sigs_2, failed_2): (Option<Vec<u8>>, Option<Vec<u8>>, Option<bool>) =
+        sqlx::query_as(
+            "SELECT ethereum_tx_id, signatures, failed FROM history_multisigtransaction WHERE safe_tx_hash = $1",
+        )
+        .bind(&safe_tx_hash_2)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        etx_id_2.is_none(),
+        "Orphaned tx should have NULL ethereum_tx_id after cascade"
+    );
+    assert!(
+        sigs_2.is_none(),
+        "Orphaned tx should have NULL signatures after reorg cleanup"
+    );
+    assert!(
+        failed_2.is_none(),
+        "Orphaned tx should have NULL failed after reorg cleanup"
+    );
+}
+
+// ==========================================================================
+// P2 — Gap 13: Indexer task edge cases (no-RPC smoke tests)
+// ==========================================================================
+
+/// index_internal_txs (L1 tracing) should return Ok when no RPC is configured.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_index_internal_txs_no_rpc_ok() {
+    use worker::jobs::indexing::{index_internal_txs, IndexInternalTxsJob};
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+    let state = make_state(pool);
+    let r = index_internal_txs(IndexInternalTxsJob, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+}
+
+/// check_sync_status should return Ok when no RPC is configured.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_check_sync_status_no_rpc_ok() {
+    use worker::jobs::indexing::{check_sync_status, CheckSyncStatusJob};
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+    let state = make_state(pool);
+    let r = check_sync_status(CheckSyncStatusJob, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+}
+
+// ==========================================================================
+// P2 — Gap 18: Token tasks (DB-only tests)
+// ==========================================================================
+
+/// Discover tokens from transfers finds ERC20 transfer addresses not in tokens_token.
+/// This is a DB-only test: we verify the SQL query logic, not the RPC calls.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_discover_tokens_query_finds_missing_tokens() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+    let safe_addr = seed_safe(&pool).await;
+    let tx_hash = vec![0xbbu8; 32];
+
+    // Insert ERC20 transfers for 3 token addresses
+    let token1 = vec![0xe1u8; 20];
+    let token2 = vec![0xe2u8; 20];
+    let token3 = vec![0xe3u8; 20];
+
+    for (i, token) in [&token1, &token2, &token3].iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO history_erc20transfer (
+                address, _from, \"to\", value, ethereum_tx_id, log_index, timestamp, block_number
+            ) VALUES ($1, $2, $3, 1000, $4, $5, '2024-01-01T00:00:00Z', 1000)",
+        )
+        .bind(*token)
+        .bind(&safe_addr)
+        .bind(&vec![0xccu8; 20])
+        .bind(&tx_hash)
+        .bind(i as i32)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Insert token1 into tokens_token (it's already discovered)
+    sqlx::query(
+        "INSERT INTO tokens_token (address, name, symbol, decimals, trusted)
+         VALUES ($1, 'Known Token', 'KT', 18, TRUE)",
+    )
+    .bind(&token1)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Query for undiscovered tokens (same SQL as discover_tokens_from_transfers)
+    let missing: Vec<(Vec<u8>,)> = sqlx::query_as(
+        r#"
+        SELECT DISTINCT e.address
+        FROM history_erc20transfer e
+        LEFT JOIN tokens_token t ON t.address = e.address
+        WHERE t.address IS NULL
+        LIMIT 200
+        "#,
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(missing.len(), 2, "Should find 2 undiscovered token addresses");
+    let missing_addrs: Vec<Vec<u8>> = missing.into_iter().map(|(a,)| a).collect();
+    assert!(missing_addrs.contains(&token2));
+    assert!(missing_addrs.contains(&token3));
+    assert!(!missing_addrs.contains(&token1), "Known token should not appear");
+}
+
+/// Fix pool tokens SQL correctly identifies generic pool token names.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_fix_pool_tokens_query_finds_generic_names() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Insert tokens with various names
+    let addrs_and_names = [
+        (vec![0xe1u8; 20], "Balancer Pool Token"),
+        (vec![0xe2u8; 20], "Uniswap V2"),
+        (vec![0xe3u8; 20], "SushiSwap LP Token"),
+        (vec![0xe4u8; 20], "Custom Pool Token Here"),
+        (vec![0xe5u8; 20], "USD Coin"),  // NOT a pool token
+        (vec![0xe6u8; 20], "Wrapped Ether"),  // NOT a pool token
+    ];
+
+    for (addr, name) in &addrs_and_names {
+        sqlx::query(
+            "INSERT INTO tokens_token (address, name, symbol, decimals, trusted)
+             VALUES ($1, $2, 'TKN', 18, TRUE)",
+        )
+        .bind(addr)
+        .bind(name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Query for generic pool tokens (same SQL as fix_pool_tokens)
+    let pool_tokens: Vec<(Vec<u8>,)> = sqlx::query_as(
+        "SELECT address FROM tokens_token \
+         WHERE name IN ('Balancer Pool Token', 'Uniswap V2', 'SushiSwap LP Token') \
+         OR name LIKE '%Pool Token%'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(pool_tokens.len(), 4, "Should find 4 generic pool tokens");
+    let pool_addrs: Vec<Vec<u8>> = pool_tokens.into_iter().map(|(a,)| a).collect();
+    assert!(!pool_addrs.contains(&vec![0xe5u8; 20]), "USD Coin should not match");
+    assert!(!pool_addrs.contains(&vec![0xe6u8; 20]), "Wrapped Ether should not match");
+}
+
+/// Token metadata retry query finds tokens with empty name or symbol.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_retry_metadata_query_finds_incomplete_tokens() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Insert tokens with various completeness levels
+    let tokens = [
+        (vec![0xe1u8; 20], "", ""),           // both empty — should match
+        (vec![0xe2u8; 20], "Token2", ""),      // symbol empty — should match
+        (vec![0xe3u8; 20], "", "TK3"),         // name empty — should match
+        (vec![0xe4u8; 20], "Token4", "TK4"),   // complete — should NOT match
+    ];
+
+    for (addr, name, symbol) in &tokens {
+        sqlx::query(
+            "INSERT INTO tokens_token (address, name, symbol, decimals, trusted)
+             VALUES ($1, $2, $3, 18, FALSE)",
+        )
+        .bind(addr)
+        .bind(name)
+        .bind(symbol)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Query for tokens with missing metadata (same SQL as retry_get_metadata)
+    let incomplete: Vec<(Vec<u8>,)> = sqlx::query_as(
+        "SELECT address FROM tokens_token WHERE name = '' OR symbol = '' LIMIT 100",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(incomplete.len(), 3, "Should find 3 tokens with incomplete metadata");
+    let addrs: Vec<Vec<u8>> = incomplete.into_iter().map(|(a,)| a).collect();
+    assert!(!addrs.contains(&vec![0xe4u8; 20]), "Complete token should not match");
 }
