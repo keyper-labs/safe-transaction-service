@@ -83,6 +83,23 @@ SKIP_FIELDS = {
 
 ALL_SUITES = ["api", "db", "filters", "errors", "pagination", "writes", "perf"]
 
+# Debug categories: map category name → (endpoint_suffix, fields_to_compare)
+# None for fields means compare the whole response.
+DEBUG_CATEGORIES = {
+    "owners":    ("/", ["owners"]),
+    "modules":   ("/", ["modules"]),
+    "threshold": ("/", ["threshold"]),
+    "nonce":     ("/", ["nonce"]),
+    "guard":     ("/", ["guard", "moduleGuard"]),
+    "safe-info": ("/", None),  # full safe info
+    "balances":  ("/balances/", None),
+    "multisig":  ("/multisig-transactions/", None),
+    "transfers": ("/transfers/", None),
+    "creation":  ("/creation/", None),
+    "messages":  ("/messages/", None),
+    "module-txs": ("/module-transactions/", None),
+}
+
 HISTORY_DIR = Path(__file__).parent / "parity_history"
 
 # ── ANSI colours ──────────────────────────────────────────────────────────────
@@ -1743,6 +1760,146 @@ def run_write_suite(client: HttpClient, safes: list[str]) -> list[Issue]:
     return issues
 
 
+# ── Suite: Debug (targeted field comparison across many Safes) ───────────────
+
+def run_debug_suite(client: HttpClient, safes: list[str],
+                    categories: list[str]) -> list[Issue]:
+    """Targeted parity check: compare specific fields across many Safes.
+
+    Each category maps to an endpoint and optional field filter (see
+    DEBUG_CATEGORIES).  For list fields like ``owners`` and ``modules``,
+    reports set differences, ordering mismatches, and duplicates separately.
+    """
+    issues: list[Issue] = []
+
+    for cat_name in categories:
+        if cat_name not in DEBUG_CATEGORIES:
+            issues.append(Issue("debug", cat_name, "INFO", "UNKNOWN_CATEGORY",
+                                f"Unknown debug category '{cat_name}'. "
+                                f"Available: {', '.join(DEBUG_CATEGORIES)}"))
+            continue
+
+        endpoint_suffix, fields = DEBUG_CATEGORIES[cat_name]
+
+        for addr in safes:
+            safe_short = addr[:10] + "..."
+            path = f"/api/v1/safes/{addr}{endpoint_suffix}"
+            retries = 1 if "/balances/" in path else 0
+            (py_s, py_b), (rs_s, rs_b) = client.get_both(
+                path, silent=True, retries=retries)
+
+            if py_s is None or rs_s is None:
+                continue
+            if py_s == 404 and rs_s == 404:
+                continue
+            if py_s != rs_s:
+                issues.append(Issue(
+                    "debug", f"{cat_name}:{safe_short}", "HIGH",
+                    "STATUS_CODE_MISMATCH",
+                    f"{path} => Python {py_s}, Rust {rs_s}",
+                    py_val=py_s, rs_val=rs_s))
+                continue
+
+            if not isinstance(py_b, dict) or not isinstance(rs_b, dict):
+                continue
+
+            # For paginated endpoints, compare results list
+            if "results" in py_b and "results" in rs_b:
+                py_count = py_b.get("count", 0)
+                rs_count = rs_b.get("count", 0)
+                if py_count != rs_count:
+                    issues.append(Issue(
+                        "debug", f"{cat_name}:{safe_short}", "MEDIUM",
+                        "COUNT_MISMATCH",
+                        f"{path} count", py_val=py_count, rs_val=rs_count))
+                continue
+
+            # Field-specific comparison
+            check_fields = fields or list(set(list(py_b.keys()) + list(rs_b.keys())))
+
+            for field in check_fields:
+                py_val = py_b.get(field)
+                rs_val = rs_b.get(field)
+
+                if py_val is None and rs_val is None:
+                    continue
+
+                # List fields: detailed set/order/duplicate analysis
+                if isinstance(py_val, list) and isinstance(rs_val, list):
+                    _debug_compare_list(
+                        issues, cat_name, safe_short, addr, field,
+                        py_val, rs_val)
+                elif py_val != rs_val:
+                    issues.append(Issue(
+                        "debug", f"{cat_name}:{safe_short}", "MEDIUM",
+                        "VALUE_MISMATCH",
+                        f"{field}", py_val=py_val, rs_val=rs_val))
+
+    return issues
+
+
+def _debug_compare_list(issues: list[Issue], cat: str, safe_short: str,
+                        addr: str, field: str,
+                        py_list: list, rs_list: list) -> None:
+    """Deep comparison of two lists: set diff, ordering, duplicates."""
+    # Normalize to strings for comparison
+    py_strs = [str(x) for x in py_list]
+    rs_strs = [str(x) for x in rs_list]
+    py_set = set(py_strs)
+    rs_set = set(rs_strs)
+
+    label = f"{cat}:{safe_short}"
+
+    # Check duplicates in Rust
+    rs_dupes = len(rs_strs) - len(rs_set)
+    if rs_dupes > 0:
+        from collections import Counter
+        dupe_addrs = [k for k, v in Counter(rs_strs).items() if v > 1]
+        issues.append(Issue(
+            "debug", label, "HIGH", "DUPLICATES_IN_RUST",
+            f"{field}: {rs_dupes} duplicates in Rust "
+            f"({len(rs_strs)} total, {len(rs_set)} unique). "
+            f"First dupes: {', '.join(d[:12]+'...' for d in dupe_addrs[:3])}",
+            py_val=len(py_strs), rs_val=len(rs_strs)))
+
+    # Check duplicates in Python
+    py_dupes = len(py_strs) - len(py_set)
+    if py_dupes > 0:
+        issues.append(Issue(
+            "debug", label, "MEDIUM", "DUPLICATES_IN_PYTHON",
+            f"{field}: {py_dupes} duplicates in Python",
+            py_val=len(py_strs), rs_val=len(rs_strs)))
+
+    # Set differences
+    missing = py_set - rs_set
+    extra = rs_set - py_set
+    if missing:
+        issues.append(Issue(
+            "debug", label, "HIGH", "MISSING_IN_RUST",
+            f"{field}: {len(missing)} in Python but not Rust. "
+            f"e.g. {', '.join(list(missing)[:3])}",
+            py_val=len(py_strs), rs_val=len(rs_strs)))
+    if extra:
+        issues.append(Issue(
+            "debug", label, "MEDIUM", "EXTRA_IN_RUST",
+            f"{field}: {len(extra)} in Rust but not Python. "
+            f"e.g. {', '.join(list(extra)[:3])}",
+            py_val=len(py_strs), rs_val=len(rs_strs)))
+
+    # Ordering (only if same set)
+    if py_set == rs_set and py_strs != rs_strs and rs_dupes == 0:
+        # Find first divergence index
+        first_diff = next(
+            (i for i in range(min(len(py_strs), len(rs_strs)))
+             if py_strs[i] != rs_strs[i]), None)
+        issues.append(Issue(
+            "debug", label, "LOW", "ORDERING_MISMATCH",
+            f"{field}: same {len(py_set)} items, different order "
+            f"(first diff at index {first_diff})",
+            py_val=py_strs[first_diff][:20] + "..." if first_diff is not None else None,
+            rs_val=rs_strs[first_diff][:20] + "..." if first_diff is not None else None))
+
+
 # ── Suite: Performance Comparison ────────────────────────────────────────────
 
 def run_perf_suite(client: HttpClient, safes: list[str],
@@ -1870,6 +2027,51 @@ def discover_safes(client: HttpClient, candidates: list[str]) -> list[str]:
     return verified
 
 
+def _discover_many_safes(client: HttpClient, candidates: list[str],
+                         rust_dsn: str | None, target: int = 40) -> list[str]:
+    """Discover up to ``target`` Safes known to both services.
+
+    Starts with the hardcoded CANDIDATE_SAFES, then queries the Rust DB for
+    additional Safes with the most SafeRelevantTransaction rows.
+    """
+    # Start with hardcoded candidates
+    verified = discover_safes(client, candidates)
+
+    if len(verified) >= target or not rust_dsn:
+        return verified[:target]
+
+    # Query Rust DB for more Safes
+    try:
+        import psycopg2
+        conn = psycopg2.connect(rust_dsn)
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT encode(safe, 'hex'), COUNT(*) "
+            "FROM history_saferelevanttransaction "
+            "GROUP BY safe ORDER BY count DESC LIMIT %s",
+            (target * 3,)  # fetch extra to account for probing failures
+        )
+        rows = cur.fetchall()
+        conn.close()
+
+        # Convert to checksummed addresses
+        extra_addrs = []
+        for hex_safe, _ in rows:
+            addr = "0x" + hex_safe
+            # Basic checksum (uppercase first char if needed)
+            if addr not in [v.lower() for v in verified]:
+                extra_addrs.append(addr)
+
+        if extra_addrs:
+            needed = target - len(verified)
+            extra_verified = discover_safes(client, extra_addrs[:needed * 2])
+            verified.extend(extra_verified)
+    except Exception as e:
+        print(dim(f"    (DB discovery skipped: {e})"))
+
+    return list(dict.fromkeys(verified))[:target]
+
+
 # ── Reporting ─────────────────────────────────────────────────────────────────
 
 def print_report(all_issues: list[Issue], verbose: bool = False) -> int:
@@ -1902,7 +2104,7 @@ def print_report(all_issues: list[Issue], verbose: bool = False) -> int:
 
     print()
 
-    for suite_name in ALL_SUITES:
+    for suite_name in ALL_SUITES + ["debug"]:
         suite_issues = by_suite.get(suite_name, [])
         # Schema issues shown in dedicated section above
         if suite_name == "db":
@@ -2269,6 +2471,8 @@ def run_agent(args) -> int:
     print(f"  Python:  {args.python_url}")
     print(f"  Rust:    {args.rust_url}")
     print(f"  Suites:  {', '.join(suites)}")
+    if getattr(args, "debug", None):
+        print(f"  Debug:   {args.debug} (40 Safes)")
 
     # Connectivity check + indexing status
     py_s, py_about = client.get("python", "/api/v1/about/", silent=True)
@@ -2361,10 +2565,16 @@ def run_agent(args) -> int:
                    f"count/missing issues auto-downgraded to LOW"))
 
     # Discover test Safes
+    debug_categories = args.debug.split(",") if getattr(args, "debug", None) else []
     safes = list(args.safes) if args.safes else []
     if not args.no_discover:
-        print(dim(f"\n  Discovering Safes known to both services..."))
-        discovered = discover_safes(client, CANDIDATE_SAFES)
+        if debug_categories:
+            # Debug mode: discover up to 40 Safes for broader coverage
+            print(dim(f"\n  Debug mode: discovering Safes (up to 40)..."))
+            discovered = _discover_many_safes(client, CANDIDATE_SAFES, args.rust_dsn, target=40)
+        else:
+            print(dim(f"\n  Discovering Safes known to both services..."))
+            discovered = discover_safes(client, CANDIDATE_SAFES)
         safes = list(dict.fromkeys(safes + discovered))
         print(f"  Found {len(safes)} Safes in both services")
 
@@ -2419,6 +2629,30 @@ def run_agent(args) -> int:
             if args.verbose:
                 traceback.print_exc()
             all_issues.append(Issue(suite_name, "runner", "HIGH", "SUITE_ERROR", str(e)))
+
+    # Debug suite (runs instead of or in addition to regular suites)
+    if debug_categories:
+        print(f"\n  Running {header('DEBUG')} suite "
+              f"({', '.join(debug_categories)}, {len(safes)} safes)...",
+              end=" ", flush=True)
+        try:
+            debug_issues = run_debug_suite(client, safes, debug_categories)
+            all_issues.extend(debug_issues)
+            n_high = sum(1 for i in debug_issues if i.severity in ("CRITICAL", "HIGH"))
+            n_med = sum(1 for i in debug_issues if i.severity == "MEDIUM")
+            n_low = sum(1 for i in debug_issues if i.severity in ("LOW", "INFO"))
+            if n_high > 0:
+                print(err(f"{n_high} high, {n_med} medium, {n_low} low"))
+            elif n_med > 0:
+                print(warn(f"{n_med} medium, {n_low} low"))
+            elif debug_issues:
+                print(dim(f"{len(debug_issues)} low/info"))
+            else:
+                print(ok("clean"))
+        except Exception as e:
+            print(err(f"ERROR: {e}"))
+            if args.verbose:
+                traceback.print_exc()
 
     # RPC Verification (post-processing)
     rpc_report_section = None
@@ -2487,6 +2721,10 @@ def main():
     parser.add_argument("--non-erc20", action="store_true",
                         help="Only test endpoints unaffected by ERC20 reindex "
                              "(skip transfers/, all-transactions/)")
+    parser.add_argument("--debug", metavar="CATEGORIES",
+                        help="Targeted debug mode: compare specific field categories "
+                             "across 40 Safes. Comma-separated list of: "
+                             + ", ".join(DEBUG_CATEGORIES.keys()))
     parser.add_argument("--watch", type=int, metavar="MINUTES",
                         help="Re-run every N minutes")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show all issues")

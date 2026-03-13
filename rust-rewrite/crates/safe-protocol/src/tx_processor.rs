@@ -146,7 +146,9 @@ impl SafeProcessor {
                 new_state.guard = guard;
             }
             SafeFunction::EnableModule { module } => {
-                new_state.enabled_modules.push(module);
+                if !new_state.enabled_modules.contains(&module) {
+                    new_state.enabled_modules.push(module);
+                }
             }
             SafeFunction::DisableModule { module, .. } => {
                 if !new_state.enabled_modules.contains(&module) {
@@ -526,6 +528,21 @@ mod tests {
         assert_eq!(s2.enabled_modules.len(), 2);
         assert!(s2.enabled_modules.contains(&module_1));
         assert!(s2.enabled_modules.contains(&module_2));
+    }
+
+    #[test]
+    fn enable_module_dedup() {
+        // Enabling the same module twice should not create a duplicate.
+        let state = test_state();
+        let module = address!("7777777777777777777777777777777777777777");
+
+        let s1 = SafeProcessor::apply(&state, SafeFunction::EnableModule { module }).unwrap();
+        assert_eq!(s1.enabled_modules.len(), 1);
+
+        // Enable the same module again — should be a no-op.
+        let s2 = SafeProcessor::apply(&s1, SafeFunction::EnableModule { module }).unwrap();
+        assert_eq!(s2.enabled_modules.len(), 1);
+        assert!(s2.enabled_modules.contains(&module));
     }
 
     #[test]
