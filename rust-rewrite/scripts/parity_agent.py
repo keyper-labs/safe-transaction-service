@@ -350,6 +350,8 @@ KNOWN_BUG_FIELDS = {
     "dataDecoded":            "BUG-23: no ABI fetcher",
     "executor":               "BUG-23: missing receipt data",
     "confirmationsRequired":  "BUG-21: SafeStatus gap",
+    "owners":                 "Ordering diff: Python DB regenerated from chain for some Safes",
+    "modules":                "Ordering diff: Python DB regenerated from chain for some Safes",
 }
 
 # Fields inside tokenInfo that differ due to different token-list sources,
