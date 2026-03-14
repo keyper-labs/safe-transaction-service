@@ -35,7 +35,12 @@ impl AppState {
             if url.is_empty() {
                 None
             } else {
-                Some(Arc::new(RpcClient::new(url)))
+                let urls: Vec<String> = url.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                if urls.len() > 1 {
+                    Some(Arc::new(RpcClient::new_multi(urls)))
+                } else {
+                    Some(Arc::new(RpcClient::new(url)))
+                }
             }
         });
         Self {
