@@ -759,24 +759,43 @@ pub async fn propose_multisig_tx(
         }
     }
 
-    // Nonce collision check
-    {
-        let nonce_bd = BigDecimal::from(body.nonce);
-        let tx_repo_check = MultisigTransactionRepo { pool: &state.db };
-        if let Ok(true) = tx_repo_check.exists_with_nonce(&addr_bytes, &nonce_bd).await {
-            return code_error(
-                1,
-                "Transaction with this nonce already exists",
-                vec![serde_json::Value::Number(serde_json::Number::from(body.nonce))],
-            ).into_response();
-        }
-    }
-
-    // Parse safe_tx_hash
+    // Parse safe_tx_hash (needed for nonce collision check)
     let safe_tx_hash_bytes = match parse_hash(&body.safe_tx_hash) {
         Some(b) => b,
         None => return code_error(1, "Invalid safe_tx_hash", vec![]).into_response(),
     };
+
+    // Nonce collision check — Django allows re-propose if same safeTxHash
+    // (to add new signatures) but blocks different safeTxHash with same nonce.
+    {
+        let nonce_bd = BigDecimal::from(body.nonce);
+        let existing: Option<(Vec<u8>,)> = sqlx::query_as(
+            r#"
+            SELECT safe_tx_hash FROM history_multisigtransaction
+            WHERE safe = $1 AND nonce = $2
+            LIMIT 1
+            "#,
+        )
+        .bind(addr_bytes.as_slice())
+        .bind(&nonce_bd)
+        .fetch_optional(state.db.as_ref())
+        .await
+        .ok()
+        .flatten();
+
+        if let Some((existing_hash,)) = existing {
+            if existing_hash != safe_tx_hash_bytes {
+                // Different tx with same nonce — reject
+                return code_error(
+                    1,
+                    "Transaction with this nonce already exists",
+                    vec![serde_json::Value::Number(serde_json::Number::from(body.nonce))],
+                ).into_response();
+            }
+            // Same safeTxHash — allow re-propose (will DO NOTHING on insert,
+            // but we still create confirmations below)
+        }
+    }
 
     let to_bytes = body
         .to
@@ -816,22 +835,71 @@ pub async fn propose_multisig_tx(
         nonce: BigDecimal::from(body.nonce),
         failed: None,
         origin: body.origin.unwrap_or(serde_json::Value::Null),
-        trusted: sender_is_owner,
+        trusted: body.signature.is_some() || sender_is_owner,
         created: now,
         modified: now,
     };
 
     let repo = MultisigTransactionRepo { pool: &state.db };
     match repo.insert(&tx).await {
-        Ok(_) => {
-            // Invalidate cached multisig tx views for this Safe address
-            if let Some(ref vc) = state.view_cache {
-                invalidate_multisig_cache(vc, &address).await;
-            }
-            StatusCode::CREATED.into_response()
-        }
-        Err(e) => ApiError::internal(&e.to_string()).into_response(),
+        Ok(_) => {}
+        Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     }
+
+    // ── Create MultisigConfirmation for the proposer's signature ──
+    // Django: iterates parsed_signatures and creates a MultisigConfirmation for
+    // each owner. We validated the signature above, so the sender is the signer.
+    if let Some(ref sig_raw) = body.signature {
+        if let Some(sig_bytes) = hex_decode(sig_raw) {
+            // Determine signature type (matches Django's SafeSignatureType values)
+            let signature_type: i16 = if sig_bytes.len() == 65 {
+                let v = sig_bytes[64];
+                if v > 30 {
+                    3 // ETH_SIGN
+                } else {
+                    2 // EOA
+                }
+            } else if sig_bytes.len() > 65 {
+                0 // CONTRACT_SIGNATURE
+            } else {
+                2 // Default to EOA
+            };
+
+            let conf_repo = MultisigConfirmationRepo { pool: &state.db };
+            if let Err(e) = conf_repo
+                .insert(&sender_bytes, &tx.safe_tx_hash, &sig_bytes, signature_type)
+                .await
+            {
+                tracing::warn!(
+                    error = %e,
+                    "failed to create MultisigConfirmation for proposer"
+                );
+            }
+        }
+    }
+
+    // ── Handle re-propose: update trusted flag if signature now provided ──
+    // Django: if not created and trusted and not multisig_transaction.trusted,
+    // update origin and trusted. We do this with an UPDATE that's a no-op if
+    // the tx was just created (already has the right values).
+    if body.signature.is_some() {
+        let _ = sqlx::query(
+            r#"
+            UPDATE history_multisigtransaction
+            SET trusted = true, modified = NOW()
+            WHERE safe_tx_hash = $1 AND trusted = false
+            "#,
+        )
+        .bind(&tx.safe_tx_hash)
+        .execute(state.db.as_ref())
+        .await;
+    }
+
+    // Invalidate cached multisig tx views for this Safe address
+    if let Some(ref vc) = state.view_cache {
+        invalidate_multisig_cache(vc, &address).await;
+    }
+    StatusCode::CREATED.into_response()
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
