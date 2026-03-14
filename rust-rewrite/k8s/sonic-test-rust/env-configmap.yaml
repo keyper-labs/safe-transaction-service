@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rust-tx-api-config
+  namespace: sonic-test-rust
+data:
+  CHAIN_ID: "146"
+  DATABASE_URL: "postgres://postgres:1BHpJj3wBoDJxDx5UietSYr5lpPfUWtX@10.73.176.189:5432/postgres_sonic-test-rust"
+  DB_MAX_CONNECTIONS: "50"
+  DB_MIN_CONNECTIONS: "4"
+  DB_STATEMENT_TIMEOUT_MS: "60000"
+  DEBUG: "0"
+  DISABLE_SERVICE_EVENTS: "true"
+  ETH_ERC20_BLOCK_PROCESS_LIMIT: "200"
+  ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX: "10000"
+  ETH_EVENTS_BLOCK_PROCESS_LIMIT: "3000"
+  ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX: "50000"
+  ETH_L2_NETWORK: "true"
+  ETH_PROXY_BLOCK_PROCESS_LIMIT: "200000"
+  ETH_REORG_BLOCKS: "200"
+  ETHEREUM_NODE_URL: "https://rpc.sentio.xyz/sonic-mainnet,https://rpc.soniclabs.com"
+  ETHEREUM_TRACING_NODE_URL: ""
+  PORT: "8000"
+  REDIS_URL: "redis://redis:6379/0"
+  RUST_LOG: "debug,sqlx=warn,hyper=warn,tower=warn,h2=warn,rustls=warn"
+  SHARD_ADAPTIVE_DOUBLE_MS: "5000"
+  SHARD_ADAPTIVE_GROW_MS: "15000"
+  SHARD_ADAPTIVE_HALVE_MS: "120000"
+  SHARD_ADAPTIVE_SHRINK_MS: "90000"
+  SHARD_INITIAL_BATCH: "5000"
+  TOKENS_LOGO_BASE_URI: "https://safe-transaction-assets.safe.global/"
+  TX_SERVICE_ALL_TXS_ENDPOINT_LIMIT_TRANSFERS: "1000"

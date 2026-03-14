@@ -1,3 +1,5 @@
+use chrono::{DateTime, Utc};
+
 use crate::errors::AppError;
 
 /// Indexing status summary for the `/about/indexing` endpoint.
@@ -7,9 +9,12 @@ use crate::errors::AppError;
 #[derive(Debug, Clone)]
 pub struct IndexingStatus {
     pub current_block_number: Option<i64>,
+    pub current_block_timestamp: Option<DateTime<Utc>>,
     pub erc20_block_number: Option<i64>,
+    pub erc20_block_timestamp: Option<DateTime<Utc>>,
     pub erc20_synced: bool,
     pub master_copies_block_number: Option<i64>,
+    pub master_copies_block_timestamp: Option<DateTime<Utc>>,
     pub master_copies_synced: bool,
     pub synced: bool,
 }
@@ -40,17 +45,17 @@ impl<'a> IndexingRepo<'a> {
     /// - `synced`: both ERC20 and master copies are within `eth_reorg_blocks`
     ///   of the chain head.
     pub async fn get_status(&self, eth_reorg_blocks: u64) -> Result<IndexingStatus, AppError> {
-        // Chain head proxy: highest block number we've seen.
-        let (current_block_number,): (Option<i64>,) = sqlx::query_as(
-            "SELECT MAX(number::bigint) FROM history_ethereumblock",
-        )
-        .fetch_one(self.pool)
-        .await?;
+        // Chain head proxy: highest block number + its timestamp.
+        let (current_block_number, current_block_timestamp): (Option<i64>, Option<DateTime<Utc>>) =
+            sqlx::query_as(
+                "SELECT number::bigint, timestamp \
+                 FROM history_ethereumblock ORDER BY number DESC LIMIT 1",
+            )
+            .fetch_optional(self.pool)
+            .await?
+            .unwrap_or((None, None));
 
         // ERC20/721 indexing progress: MIN across all shards (furthest-behind shard).
-        // indexing_type 0 = ERC20/721 transfer events.
-        // NOTE: when changing shard topology (e.g. 4→1), stale shard rows must
-        // be deleted from history_indexingstatus to avoid MIN picking up old cursors.
         let (erc20_block,): (Option<i64>,) = sqlx::query_as(
             "SELECT MIN(block_number::bigint) FROM history_indexingstatus \
              WHERE indexing_type = 0",
@@ -58,12 +63,37 @@ impl<'a> IndexingRepo<'a> {
         .fetch_one(self.pool)
         .await?;
 
+        // Timestamp for the ERC20 progress block.
+        let erc20_block_timestamp: Option<DateTime<Utc>> = if let Some(bn) = erc20_block {
+            sqlx::query_scalar(
+                "SELECT timestamp FROM history_ethereumblock WHERE number = $1",
+            )
+            .bind(bn as i32)
+            .fetch_optional(self.pool)
+            .await?
+        } else {
+            None
+        };
+
         // Master copies scanner progress: MIN tx_block_number (matches Python).
         let (master_copies_block,): (Option<i64>,) = sqlx::query_as(
             "SELECT MIN(tx_block_number::bigint) FROM history_safemastercopy",
         )
         .fetch_one(self.pool)
         .await?;
+
+        // Timestamp for the master copies progress block.
+        let master_copies_block_timestamp: Option<DateTime<Utc>> =
+            if let Some(bn) = master_copies_block {
+                sqlx::query_scalar(
+                    "SELECT timestamp FROM history_ethereumblock WHERE number = $1",
+                )
+                .bind(bn as i32)
+                .fetch_optional(self.pool)
+                .await?
+            } else {
+                None
+            };
 
         let reorg = eth_reorg_blocks as i64;
 
@@ -79,9 +109,12 @@ impl<'a> IndexingRepo<'a> {
 
         Ok(IndexingStatus {
             current_block_number,
+            current_block_timestamp,
             erc20_block_number: erc20_block,
+            erc20_block_timestamp,
             erc20_synced,
             master_copies_block_number: master_copies_block,
+            master_copies_block_timestamp,
             master_copies_synced,
             synced: erc20_synced && master_copies_synced,
         })
@@ -99,9 +132,12 @@ mod tests {
     fn test_indexing_status_struct() {
         let status = super::IndexingStatus {
             current_block_number: Some(1000),
+            current_block_timestamp: None,
             erc20_block_number: Some(999),
+            erc20_block_timestamp: None,
             erc20_synced: true,
             master_copies_block_number: Some(1000),
+            master_copies_block_timestamp: None,
             master_copies_synced: true,
             synced: true,
         };
@@ -114,9 +150,12 @@ mod tests {
         // Not synced: erc20 is 500 blocks behind, reorg window is 200
         let status = super::IndexingStatus {
             current_block_number: Some(10000),
+            current_block_timestamp: None,
             erc20_block_number: Some(9500),
+            erc20_block_timestamp: None,
             erc20_synced: false,
             master_copies_block_number: Some(9900),
+            master_copies_block_timestamp: None,
             master_copies_synced: true,
             synced: false,
         };

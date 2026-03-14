@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rust-api
+  namespace: sonic-test-rust
+  labels:
+    app: rust-api
+    component: rust-tx-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rust-api
+  template:
+    metadata:
+      labels:
+        app: rust-api
+        component: rust-tx-service
+    spec:
+      containers:
+        - name: rust-api
+          image: registry.digitalocean.com/palmera/safe-tx-service-rust:0.5.0
+          command: ["api"]
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: rust-tx-api-config
+          readinessProbe:
+            httpGet:
+              path: /check/
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      imagePullSecrets:
+        - name: do-registry
+      restartPolicy: Always

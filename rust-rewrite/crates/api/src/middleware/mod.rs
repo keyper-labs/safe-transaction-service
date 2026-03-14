@@ -1,5 +1,6 @@
 pub mod caching;
 pub mod metrics;
+pub mod trailing_slash;
 
 use std::time::Duration;
 

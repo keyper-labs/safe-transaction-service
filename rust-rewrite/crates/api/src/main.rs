@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 
+use axum::extract::Request;
 use common::events::EventPublisher;
 use common::logging::init_logging;
 use common::view_cache::ViewCache;
@@ -86,7 +87,22 @@ async fn main() -> anyhow::Result<()> {
 
     let app_state = state::AppState::new(db, config, event_publisher, view_cache, metrics_handle);
 
+    // NormalizePathLayer::trim_trailing_slash() strips trailing slashes so
+    // both `/api/v1/safes/0x.../` and `/api/v1/safes/0x...` hit the same
+    // handler.  This mirrors Django's APPEND_SLASH that the client-gateway
+    // relies on.  Must be applied as an outer tower Service (not an Axum
+    // layer) so it runs BEFORE Axum's route matching.
     let app = routes::router().with_state(app_state);
+
+    // Wrap with NormalizePath to trim trailing slashes so both
+    // `/api/v1/safes/0x.../` and `/api/v1/safes/0x...` resolve.
+    // This mirrors Django's APPEND_SLASH that the client-gateway relies on.
+    // NormalizePath trims trailing slashes so both `/safes/0x.../` and
+    // `/safes/0x...` resolve. Mirrors Django APPEND_SLASH for the
+    // client-gateway.
+    let app = tower::ServiceBuilder::new()
+        .layer(tower_http::normalize_path::NormalizePathLayer::trim_trailing_slash())
+        .service(app);
 
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "8000".to_string())
@@ -96,7 +112,7 @@ async fn main() -> anyhow::Result<()> {
 
     info!("Starting safe-transaction-service-rs on {addr}");
     let listener = TcpListener::bind(addr).await?;
-    axum::serve(listener, app)
+    axum::serve(listener, tower::make::Shared::new(app))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 

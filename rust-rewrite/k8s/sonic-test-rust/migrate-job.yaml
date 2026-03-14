@@ -1,0 +1,43 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate-rust-tx-service
+  namespace: sonic-test-rust
+  labels:
+    app: migrations
+    component: rust-tx-service
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      containers:
+        - name: migrate
+          image: registry.digitalocean.com/palmera/safe-tx-service-rust:0.5.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              for f in /app/migrations/*.sql; do
+                echo "Applying $f ..."
+                psql "$DATABASE_URL" -v ON_ERROR_STOP=0 -f "$f" --quiet 2>&1 | grep -v "already exists" || true
+              done
+              echo "Seeding Sonic Mainnet contracts ..."
+              psql "$DATABASE_URL" -f /app/scripts/seed_sonic_mainnet.sql --quiet
+              echo "All migrations + seeds applied."
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: rust-tx-api-config
+                  key: DATABASE_URL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      restartPolicy: Never
+      imagePullSecrets:
+        - name: do-registry

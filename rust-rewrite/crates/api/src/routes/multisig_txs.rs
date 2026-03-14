@@ -386,17 +386,8 @@ pub async fn list_multisig_txs(
     let limit = filters.limit.unwrap_or(100).min(200).max(1);
     let offset = filters.offset.unwrap_or(0).max(0);
 
-    // Validate ordering early so we can return 400 before hitting the DB.
-    if let Some(ref ordering) = filters.ordering {
-        if let Err(msg) = validate_ordering(ordering) {
-            return code_error(
-                1,
-                &msg,
-                vec![serde_json::Value::String(ordering.clone())],
-            )
-            .into_response();
-        }
-    }
+    // Ordering is lenient: unknown fields are silently dropped (Django DRF behaviour).
+    // No validation error — build_order_clause handles comma-separated + unknown fields.
 
     // Python behavior: ?trusted=true filters to trusted-only, ?trusted=false means no filter (show all).
     // Default (no param) = trusted-only. So only pass Some(true) to the repo when trusted=true.
@@ -1444,7 +1435,7 @@ mod tests {
     #[test]
     fn test_ordering_whitelist_invalid() {
         use common::repositories::multisig_transaction::validate_ordering;
-        // Invalid ordering values must be rejected
+        // Invalid ordering values are rejected by validate_ordering
         assert!(validate_ordering("value").is_err());
         assert!(validate_ordering("-value").is_err());
         assert!(validate_ordering("safe").is_err());
@@ -1459,6 +1450,30 @@ mod tests {
         // When no ordering is specified, default is nonce DESC, created DESC
         let clause = build_order_clause(None).unwrap();
         assert_eq!(clause, "mt.nonce DESC, mt.created DESC");
+    }
+
+    #[test]
+    fn test_comma_separated_ordering() {
+        use common::repositories::multisig_transaction::build_order_clause;
+        // Comma-separated: valid fields kept, unknown fields dropped (Django DRF behaviour)
+        assert_eq!(
+            build_order_clause(Some("nonce,submissionDate")).unwrap(),
+            "mt.nonce ASC"
+        );
+        assert_eq!(
+            build_order_clause(Some("-nonce,created")).unwrap(),
+            "mt.nonce DESC, mt.created ASC"
+        );
+        // All unknown → fall back to default
+        assert_eq!(
+            build_order_clause(Some("submissionDate,bogus")).unwrap(),
+            "mt.nonce DESC, mt.created DESC"
+        );
+        // Single unknown → fall back to default
+        assert_eq!(
+            build_order_clause(Some("bogus")).unwrap(),
+            "mt.nonce DESC, mt.created DESC"
+        );
     }
 
     #[test]

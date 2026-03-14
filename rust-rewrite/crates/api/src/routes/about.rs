@@ -52,9 +52,15 @@ pub async fn about(State(state): State<AppState>) -> Json<AboutResponse> {
 #[serde(rename_all = "camelCase")]
 pub struct IndexingStatusResponse {
     pub current_block_number: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_block_timestamp: Option<String>,
     pub erc20_block_number: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub erc20_block_timestamp: Option<String>,
     pub erc20_synced: bool,
     pub master_copies_block_number: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub master_copies_block_timestamp: Option<String>,
     pub master_copies_synced: bool,
     pub synced: bool,
 }
@@ -71,11 +77,19 @@ pub async fn indexing_status(State(state): State<AppState>) -> impl IntoResponse
     let repo = IndexingRepo { pool: &state.db };
     match repo.get_status(state.config.eth_reorg_blocks).await {
         Ok(status) => {
+            // Format timestamps as ISO 8601 UTC (e.g. "2026-03-14T12:51:15Z")
+            // matching Django's DateTimeField serialization.
+            let fmt = |dt: Option<chrono::DateTime<chrono::Utc>>| -> Option<String> {
+                dt.map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            };
             let response = IndexingStatusResponse {
                 current_block_number: status.current_block_number,
+                current_block_timestamp: fmt(status.current_block_timestamp),
                 erc20_block_number: status.erc20_block_number,
+                erc20_block_timestamp: fmt(status.erc20_block_timestamp),
                 erc20_synced: status.erc20_synced,
                 master_copies_block_number: status.master_copies_block_number,
+                master_copies_block_timestamp: fmt(status.master_copies_block_timestamp),
                 master_copies_synced: status.master_copies_synced,
                 synced: status.synced,
             };

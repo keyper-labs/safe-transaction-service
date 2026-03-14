@@ -347,17 +347,7 @@ pub async fn list_multisig_txs_v2(
     let limit = filters.limit.unwrap_or(100).min(200).max(1);
     let offset = filters.offset.unwrap_or(0).max(0);
 
-    // Validate ordering early
-    if let Some(ref ordering) = filters.ordering {
-        if let Err(msg) = validate_ordering(ordering) {
-            return code_error(
-                1,
-                &msg,
-                vec![serde_json::Value::String(ordering.clone())],
-            )
-            .into_response();
-        }
-    }
+    // Ordering is lenient: unknown fields are silently dropped (Django DRF behaviour).
 
     let query_filter = parse_query_filter(&filters);
 

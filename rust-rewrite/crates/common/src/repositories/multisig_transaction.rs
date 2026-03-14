@@ -6,39 +6,58 @@ use crate::models::multisig_transaction::MultisigTransaction;
 
 // ── Ordering helpers ─────────────────────────────────────────────────────────
 
-/// Allowed ordering fields for multisig transaction listing.
+/// Allowed base ordering fields (without direction prefix).
 /// Matches Django's `ordering_fields = ["nonce", "created", "modified"]`.
-const ALLOWED_ORDERING_FIELDS: &[&str] = &[
-    "nonce", "-nonce", "created", "-created", "modified", "-modified",
-];
+const ALLOWED_BASE_FIELDS: &[&str] = &["nonce", "created", "modified"];
 
-/// Validate an ordering string against the whitelist.
-/// Returns `Ok(sql_fragment)` or `Err(message)`.
-pub fn validate_ordering(ordering: &str) -> Result<String, String> {
-    if !ALLOWED_ORDERING_FIELDS.contains(&ordering) {
-        return Err(format!(
-            "Ordering field is not valid, only {:?} are allowed",
-            ALLOWED_ORDERING_FIELDS
-        ));
-    }
-    let (field, dir) = if let Some(f) = ordering.strip_prefix('-') {
+const DEFAULT_ORDER: &str = "mt.nonce DESC, mt.created DESC";
+
+/// Try to convert a single ordering token to an SQL fragment.
+/// Returns `Some("mt.field ASC/DESC")` for valid fields, `None` otherwise.
+/// Silently ignores unknown fields — matches Django DRF `OrderingFilter` behaviour.
+fn ordering_to_sql(token: &str) -> Option<String> {
+    let (field, dir) = if let Some(f) = token.strip_prefix('-') {
         (f, "DESC")
     } else {
-        (ordering, "ASC")
+        (token, "ASC")
     };
-    // Map to SQL column name (all match directly)
-    Ok(format!("mt.{} {}", field, dir))
+    if ALLOWED_BASE_FIELDS.contains(&field) {
+        Some(format!("mt.{} {}", field, dir))
+    } else {
+        None // silently ignore unknown fields
+    }
+}
+
+/// Validate an ordering string against the whitelist.
+/// Kept for backwards compatibility — returns Ok for valid single fields.
+pub fn validate_ordering(ordering: &str) -> Result<String, String> {
+    ordering_to_sql(ordering).ok_or_else(|| {
+        format!(
+            "Ordering field is not valid, only {:?} are allowed",
+            ALLOWED_BASE_FIELDS
+        )
+    })
 }
 
 /// Build the ORDER BY clause from an optional ordering param.
+/// Supports comma-separated values (e.g. `nonce,submissionDate`).
+/// Unknown fields are silently dropped — matches Django DRF behaviour.
 /// Default ordering: nonce DESC, created DESC (matches Django's `-nonce, -created`).
 pub fn build_order_clause(ordering: Option<&str>) -> Result<String, String> {
     match ordering {
-        Some(o) => {
-            let clause = validate_ordering(o)?;
-            Ok(clause)
+        Some(o) if !o.is_empty() => {
+            let clauses: Vec<String> = o
+                .split(',')
+                .filter_map(|token| ordering_to_sql(token.trim()))
+                .collect();
+            if clauses.is_empty() {
+                // All fields were unknown — fall back to default (Django behaviour)
+                Ok(DEFAULT_ORDER.to_string())
+            } else {
+                Ok(clauses.join(", "))
+            }
         }
-        None => Ok("mt.nonce DESC, mt.created DESC".to_string()),
+        _ => Ok(DEFAULT_ORDER.to_string()),
     }
 }
 
