@@ -395,6 +395,19 @@ impl ProxyFactoryIndexer {
                 Ok(r) if r.rows_affected() > 0 => {
                     info!(proxy = proxy_addr_hex, tx = %log.transaction_hash, "new Safe proxy discovered");
                     processed += 1;
+
+                    // Immediately fetch and process Safe events (SafeSetup, etc.)
+                    // from the deploy block. This ensures new Safes get their initial
+                    // state indexed without waiting for the SafeEvents indexer to
+                    // re-scan this block range. Mirrors Django's behavior where
+                    // SafeEventsIndexer handles ProxyCreation + SafeSetup together.
+                    self.fetch_and_store_safe_events(
+                        &proxy_addr_hex,
+                        block_num,
+                        created_ts,
+                        &tx_hash_bytes,
+                    )
+                    .await;
                 }
                 Ok(_) => {
                     debug!(proxy = proxy_addr_hex, "proxy already known, skipping");
@@ -406,6 +419,101 @@ impl ProxyFactoryIndexer {
         }
 
         Ok(processed)
+    }
+
+    /// After discovering a new Safe via ProxyCreation, fetch all Safe events
+    /// (SafeSetup, AddedOwner, ChangedThreshold, etc.) from the deploy block
+    /// and store them as InternalTx + InternalTxDecoded rows so the TxProcessor
+    /// can build the initial SafeStatus/SafeLastStatus.
+    async fn fetch_and_store_safe_events(
+        &self,
+        proxy_hex: &str,
+        block_number: u64,
+        block_timestamp: chrono::DateTime<chrono::Utc>,
+        tx_hash_bytes: &[u8],
+    ) {
+        use crate::indexers::events::safe_and_proxy_event_topics;
+        use crate::indexers::safe_events::SafeEventsIndexer;
+
+        // Build a temporary SafeEventsIndexer to reuse its process_log() logic
+        let safe_events_indexer = SafeEventsIndexer {
+            client: self.client.clone(),
+            pool: self.pool.clone(),
+            config: BlockRangeConfig::default(),
+        };
+
+        // Fetch all Safe events from this address at the deploy block
+        let topic_strings: Vec<serde_json::Value> = safe_and_proxy_event_topics()
+            .iter()
+            .map(|t| {
+                serde_json::Value::String(format!(
+                    "0x{}",
+                    t.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                ))
+            })
+            .collect();
+
+        let block_hex = block_to_hex(block_number);
+        let filter = LogFilter {
+            from_block: block_hex.clone(),
+            to_block: block_hex,
+            address: vec![proxy_hex.to_string()],
+            topics: vec![serde_json::Value::Array(topic_strings)],
+        };
+
+        match self.client.get_logs(&filter).await {
+            Ok(logs) if !logs.is_empty() => {
+                info!(
+                    proxy = proxy_hex,
+                    block = block_number,
+                    count = logs.len(),
+                    "fetched Safe events for newly discovered proxy"
+                );
+
+                // Process each event within a transaction for atomicity
+                let mut tx = match self.pool.begin().await {
+                    Ok(tx) => tx,
+                    Err(e) => {
+                        warn!(error = %e, "failed to begin transaction for Safe events");
+                        return;
+                    }
+                };
+
+                for event_log in &logs {
+                    if let Err(e) = safe_events_indexer
+                        .process_log(event_log, block_timestamp, &mut *tx)
+                        .await
+                    {
+                        warn!(
+                            proxy = proxy_hex,
+                            error = %e,
+                            "failed to process Safe event for new proxy"
+                        );
+                    }
+                }
+
+                if let Err(e) = tx.commit().await {
+                    warn!(error = %e, "failed to commit Safe events for new proxy");
+                } else {
+                    info!(
+                        proxy = proxy_hex,
+                        block = block_number,
+                        "Safe events stored for newly discovered proxy"
+                    );
+                }
+            }
+            Ok(_) => {
+                debug!(proxy = proxy_hex, block = block_number, "no Safe events at deploy block");
+            }
+            Err(e) => {
+                warn!(
+                    proxy = proxy_hex,
+                    block = block_number,
+                    error = %e,
+                    "failed to fetch Safe events for new proxy"
+                );
+            }
+        }
     }
 }
 
