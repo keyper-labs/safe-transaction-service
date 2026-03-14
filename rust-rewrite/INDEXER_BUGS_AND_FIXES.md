@@ -1518,6 +1518,182 @@ The Rust fix takes a **targeted approach**: include factory addresses alongside 
 
 ---
 
+## Bug 30: Balances Endpoint Returns 0 for All ERC20 Tokens (**FIXED**)
+
+**Severity:** P0
+**Affected files:** `crates/api/src/routes/safes.rs`, `crates/api/src/routes/v2.rs`, `crates/indexer/src/eth_call.rs`, `crates/common/src/config.rs`
+**Date fixed:** 2026-03-14
+**Commit:** `54345b4e`, `db59ce0f`
+
+### Symptom
+
+Safe `0x554C008d1deD24dF15f0050F28c894FD5846764E` showed 0 balance in the Rust API while Django showed 1.46 S native + 0.099 wS (Wrapped Sonic) token balance.
+
+### Root Cause
+
+The Rust `/balances/` endpoint computed ERC20 balances by summing indexed `history_erc20transfer` rows:
+
+```sql
+SELECT COALESCE(SUM(value) WHERE "to" = safe) - COALESCE(SUM(value) WHERE _from = safe)
+```
+
+Django calls **`balanceOf()` RPC** on the actual token contract via `ethereum_client.erc20.get_balances()`, which uses JSON-RPC batch requests (multicall or batch `eth_call`).
+
+If the Rust ERC20 indexer hadn't fully synced all transfer history for a Safe, the SQL-sum returned 0 or incorrect values. The RPC approach always returns the correct on-chain balance.
+
+### Additional Issues Found
+
+1. **Comma-separated `ETHEREUM_NODE_URL`:** `AppState` passed the full comma-separated string `"https://rpc.sentio.xyz/sonic-mainnet,https://rpc.soniclabs.com"` as a single URL to `RpcClient::new()`. Every API RPC call was hitting an invalid URL, returning "error decoding response body". The worker already handled this correctly with `new_multi()`.
+
+2. **Missing query params:** Django supports `?trusted=true` and `?exclude_spam=true` to filter tokens by trust/spam flags, including special `events_bugged` token handling. Rust had neither.
+
+3. **v2 endpoint had same bugs:** `v2.rs` had both the SQL-sum approach and the raw comma-separated URL issue.
+
+### Fix (4 files, +497/-221 lines)
+
+**`eth_call.rs` — Batch `get_balances()` method:**
+```rust
+pub async fn get_balances(&self, owner: &str, token_addresses: &[String])
+    -> Vec<(Option<String>, BigDecimal)>
+```
+Sends `eth_getBalance` + N `balanceOf()` calls in a single JSON-RPC batch via `call_raw_batch()`. Returns native balance at index 0, ERC20 balances at indices 1..N. Auto-split into sub-batches of 40 by `call_raw_batch` (RPC rate-limit safe).
+
+**`state.rs` — Split comma-separated URLs:**
+```rust
+let urls: Vec<String> = url.split(',').map(|s| s.trim().to_string()).collect();
+if urls.len() > 1 {
+    Some(Arc::new(RpcClient::new_multi(urls)))
+} else {
+    Some(Arc::new(RpcClient::new(url)))
+}
+```
+
+**`safes.rs` (v1) — Full rewrite of `safe_balances()`:**
+- Added `trusted` and `exclude_spam` query params
+- `filter_token_addresses()` function matching Django's `_filter_tokens()`:
+  - `trusted=true`: only trusted ERC20 tokens
+  - `exclude_spam=true`: non-spam ERC20 + unknown addresses
+  - Default: all ERC20 + unknown + `events_bugged` tokens
+- Batch RPC `balanceOf()` chunked by `TOKENS_ERC20_GET_BALANCES_BATCH` (default 2000)
+- Zero-balance filtering + metadata filtering
+- Reuses `state.rpc` (properly split) instead of creating new RpcClient per request
+
+**`v2.rs` — Same fix applied to v2 paginated balances endpoint.**
+
+**`config.rs` — New setting:**
+`TOKENS_ERC20_GET_BALANCES_BATCH` (env var, default 2000) — matches Django's `TOKENS_ERC20_GET_BALANCES_BATCH`.
+
+### Django vs Rust Comparison (After Fix)
+
+| Feature | Django | Rust (fixed) |
+|---------|--------|-------------|
+| ERC20 balance source | `balanceOf()` RPC (multicall/batch) | `balanceOf()` RPC (JSON-RPC batch) |
+| Native balance | `eth_getBalance` RPC | `eth_getBalance` RPC |
+| `trusted` param | ✅ | ✅ |
+| `exclude_spam` param | ✅ | ✅ |
+| `events_bugged` tokens | ✅ | ✅ |
+| Zero-balance filtering | ✅ | ✅ |
+| Chunk size | 2000 (configurable) | 2000 (configurable) |
+| Caching | 10-min Django cache | Not yet (future) |
+
+---
+
+## Bug 31: Propose Endpoint Missing MultisigConfirmation for Proposer (**FIXED**)
+
+**Severity:** P0
+**Affected file:** `crates/api/src/routes/multisig_txs.rs`
+**Date fixed:** 2026-03-14
+**Commit:** `9638be0d`
+
+### Symptom
+
+After proposing a multisig transaction with a signature via the UI, the transaction showed `confirmations: []` (empty) in the API response. The second signer's co-signing attempt failed because the client gateway saw 0 confirmations and tried to re-propose instead of adding a confirmation.
+
+### Root Cause (Three Issues)
+
+**1. Missing MultisigConfirmation creation:**
+
+Django's `SafeMultisigTransactionSerializer.save()` (lines 373-391 of `serializers.py`) iterates over all parsed signatures and creates a `MultisigConfirmation` row for each owner:
+
+```python
+for safe_signature in self.validated_data.get("parsed_signatures"):
+    if safe_signature.owner in self.validated_data["safe_owners"]:
+        MultisigConfirmation.objects.get_or_create(
+            multisig_transaction_hash=safe_tx_hash,
+            owner=safe_signature.owner,
+            defaults={
+                "signature": safe_signature.export_signature(),
+                "signature_type": safe_signature.signature_type.value,
+            }
+        )
+```
+
+The Rust endpoint validated the signature but only stored it in the `MultisigTransaction.signatures` column — it never created a `MultisigConfirmation` row. The confirmation is what the API returns in the `confirmations` array, so it was always empty.
+
+**2. Incorrect `trusted` flag logic:**
+
+Django sets `trusted = bool(parsed_signatures)` — any valid signature makes the tx trusted. Rust set `trusted = sender_is_owner` — only if the sender was an owner (delegates with valid signatures weren't treated as trusted).
+
+**3. Re-propose blocked by nonce collision:**
+
+Django allows re-proposing the same `safeTxHash` to add new signatures (`get_or_create()` on `safe_tx_hash`). Rust used `exists_with_nonce()` which rejected ALL nonce collisions, even when the `safeTxHash` matched. This prevented the second signer from adding their signature via the propose endpoint.
+
+### Fix (1 file, +89/-21 lines)
+
+**MultisigConfirmation creation after insert:**
+```rust
+if let Some(ref sig_raw) = body.signature {
+    if let Some(sig_bytes) = hex_decode(sig_raw) {
+        let signature_type: i16 = if sig_bytes.len() == 65 {
+            let v = sig_bytes[64];
+            if v > 30 { 3 } else { 2 }  // ETH_SIGN=3, EOA=2
+        } else if sig_bytes.len() > 65 {
+            0  // CONTRACT_SIGNATURE
+        } else { 2 };
+
+        conf_repo.insert(&sender_bytes, &tx.safe_tx_hash, &sig_bytes, signature_type).await;
+    }
+}
+```
+
+**Trusted flag fix:**
+```rust
+trusted: body.signature.is_some() || sender_is_owner,
+```
+
+**Nonce collision fix — allow same safeTxHash:**
+```rust
+let existing: Option<(Vec<u8>,)> = sqlx::query_as(
+    "SELECT safe_tx_hash FROM history_multisigtransaction WHERE safe = $1 AND nonce = $2 LIMIT 1"
+).bind(...).fetch_optional(...).await;
+
+if let Some((existing_hash,)) = existing {
+    if existing_hash != safe_tx_hash_bytes {
+        return error("Transaction with this nonce already exists");
+    }
+    // Same safeTxHash — allow re-propose (DO NOTHING on insert, create confirmation below)
+}
+```
+
+**Re-propose trusted update:**
+```rust
+if body.signature.is_some() {
+    sqlx::query("UPDATE history_multisigtransaction SET trusted = true, modified = NOW() WHERE safe_tx_hash = $1 AND trusted = false")
+        .bind(&tx.safe_tx_hash).execute(...).await;
+}
+```
+
+### Impact
+
+| Operation | Before | After |
+|-----------|--------|-------|
+| Propose with signature | Tx created, 0 confirmations | Tx + 1 confirmation |
+| Re-propose same safeTxHash | 422 "nonce exists" | 201, new confirmation added |
+| Second signer co-sign | Fails (CGW re-proposes) | Works (CGW sees existing confirmation) |
+| Delegate propose | `trusted=false` | `trusted=true` if signature valid |
+
+---
+
 ### Summary of Action Items
 
 | Priority | Issue | Bug # | Status |
@@ -1532,4 +1708,6 @@ The Rust fix takes a **targeted approach**: include factory addresses alongside 
 | **P2** | SafeLastStatus master_copy pattern 2 | 24 | Investigation |
 | **P2** | enabled_modules divergence | 25 | Likely resolves with Bug 21 fix |
 | **—** | Indexing lag | — | Will resolve as indexer catches up |
+| **P0** | Balances returns 0 — SQL-sum instead of balanceOf() RPC | 30 | **FIXED** |
+| **P0** | Propose missing MultisigConfirmation for proposer | 31 | **FIXED** |
 | **—** | Extra ERC20/blocks/tokens | — | Rust is more thorough, acceptable |

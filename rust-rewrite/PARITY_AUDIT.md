@@ -1229,3 +1229,15 @@ Same root cause as RC-10. The total counts differ because:
 | **moduleGuard** field missing | 3 | ✅ FIXED | Added field to SafeInfoResponse |
 | **masterCopy** corruption | 9 Safes | ✅ FIXED | Retry + data backfill |
 | **submissionDate** noise | 560 | ✅ Classified | Clock-source diff (LOW) |
+| **BAL-1** Balances all 0 | ALL | ✅ FIXED (v0.5.5) | Switched from SQL-sum to `balanceOf()` RPC |
+
+### 16.5 BUG-BAL1 — Balances endpoint returns 0 for all ERC20 tokens (v0.5.5)
+
+**Discovered**: 2026-03-14, Safe `0x554C008d1deD24dF15f0050F28c894FD5846764E` (Sonic)
+
+**Root cause**: Rust computed ERC20 balances from indexed `history_erc20transfer` rows (`SUM(incoming) - SUM(outgoing)`) while Django calls `balanceOf()` RPC on the actual contract. If the indexer hadn't fully synced, balances showed as 0.
+
+**Fix** (commit `54345b4e`, 3 files, +371/-104 lines):
+- `eth_call.rs`: Added batch `get_balances()` — `eth_getBalance` + N `balanceOf()` in one JSON-RPC batch
+- `safes.rs`: Full rewrite matching Django `BalanceService`: `trusted`/`exclude_spam` query params, token filtering by trusted/spam/events_bugged, chunked batch RPC, zero-balance + metadata filtering
+- `config.rs`: Added `TOKENS_ERC20_GET_BALANCES_BATCH` env var (default 2000)
