@@ -1694,6 +1694,142 @@ if body.signature.is_some() {
 
 ---
 
+## Bug 32: Signature Types ETH_SIGN, CONTRACT, APPROVED_HASH Rejected (**FIXED**)
+
+**Severity:** P0
+**Affected files:** `crates/api/src/auth.rs`, `crates/api/src/routes/multisig_txs.rs`
+**Date fixed:** 2026-03-14
+**Commit:** `97581f2b`
+
+### Symptom
+
+Users could not sign transactions from the Safe UI. The client gateway received 422 errors when proposing or adding confirmations: `"Signature validation failed: Invalid signature v value: 31"`.
+
+### Root Cause
+
+`recover_signer()` in `auth.rs` only accepted `v` values `0, 1, 27, 28`. The Safe ecosystem uses four signature types with different `v` values:
+
+| Type | v value | Django handling | Rust (before fix) |
+|------|---------|----------------|-------------------|
+| CONTRACT_SIGNATURE | 0 | Owner from `r` field, ERC-1271 validation | Accepted (mapped to recovery_id 0) |
+| APPROVED_HASH | 1 | Owner from `r` field, `approvedHashes()` call | Accepted (mapped to recovery_id 1) |
+| EOA | 27, 28 | Standard ECDSA recovery | Accepted |
+| **ETH_SIGN** | **31, 32** | `personal_sign_hash(safeTxHash)` then recover with `v-4` | **REJECTED** |
+
+The Safe UI/MetaMask generates ETH_SIGN signatures by default. These hash the message as `keccak256("\x19Ethereum Signed Message:\n32" + safeTxHash)` and encode `v = recovery_id + 27 + 4` (31 or 32).
+
+### Fix
+
+**`auth.rs`**: Added v=31→recovery_id=0, v=32→recovery_id=1 to `recover_signer()`.
+
+**`multisig_txs.rs` propose handler**: Routes by v value before ECDSA recovery:
+- v=0 (CONTRACT_SIGNATURE): Skip recovery, owner from `sig_bytes[12..32]`
+- v=1 (APPROVED_HASH): Skip recovery, owner from `sig_bytes[12..32]`
+- v>30 (ETH_SIGN): Hash through `personal_sign_hash()` before recovery
+- v=27,28 (EOA): Direct recovery on raw safeTxHash
+
+**`multisig_txs.rs` add_confirmation handler**: Same v-value routing + correct `signature_type` enum values (0=CONTRACT, 1=APPROVED_HASH, 2=EOA, 3=ETH_SIGN).
+
+---
+
+## Bug 33: New Safes Not Indexed — ProxyFactory Doesn't Fetch SafeSetup (**FIXED**)
+
+**Severity:** P0
+**Affected file:** `crates/indexer/src/indexers/proxy_factory.rs`
+**Date fixed:** 2026-03-14
+**Commit:** `2ad02d9f`
+
+### Symptom
+
+Newly deployed Safes showed `nonce=0, threshold=0, owners=[]` in the API — no initial state was indexed. The Safe appeared in `history_safecontract` (proxy discovery worked) but had no `SafeStatus` or `SafeLastStatus` rows. Transfers and all-transactions were empty.
+
+### Root Cause
+
+**Django** uses `IGNORE_ADDRESSES_ON_LOG_FILTER = True` in `SafeEventsIndexer` — it scans ALL events matching Safe topic signatures without any address filter. New Safes are automatically caught because every event on-chain is checked.
+
+**Rust** had two independent indexer loops:
+1. **ProxyFactoryIndexer**: Discovered new Safes via `ProxyCreation` → created `SafeContract` row but did NOT fetch SafeSetup events
+2. **SafeEventsIndexer**: Scanned events only for known Safe addresses from `SafeAddressCache`
+
+The gap: By the time SafeEventsIndexer's cache refreshed to include the new Safe, the block range containing the SafeSetup had already been "processed" and wouldn't be re-scanned until the next periodic reindex (2 hours).
+
+### Fix
+
+Added `fetch_and_store_safe_events()` to `ProxyFactoryIndexer`. After discovering a new Safe via ProxyCreation:
+
+1. Builds a `SafeEventsIndexer` instance to reuse `process_log()` logic
+2. Calls `eth_getLogs` for the new Safe address at the deploy block with all Safe event topics
+3. Processes each event (SafeSetup, AddedOwner, etc.) within an atomic transaction
+4. Creates `InternalTx` + `InternalTxDecoded` rows immediately
+5. TxProcessor picks them up on next cycle (~10s) → creates `SafeStatus`/`SafeLastStatus`
+
+Result: New Safes go from deployment to fully indexed state (owners, threshold, version) in under 5 seconds.
+
+---
+
+## Bug 34: Safe Events Indexer Stuck — Duplicate Check vs Reindex Rewind (**FIXED**)
+
+**Severity:** P0
+**Affected file:** `crates/worker/src/jobs/indexing.rs`
+**Date fixed:** 2026-03-14
+**Commit:** `1292f56c`
+
+### Symptom
+
+The Safe Events indexer was permanently stuck, logging `"range already processed, skipping duplicate"` every 5 seconds. It never advanced past block 65,319,805 despite the chain being at 65,368,000+. This meant:
+- No new Safe events were processed (ExecutionSuccess, AddedOwner, etc.)
+- No transfers appeared for any Safe
+- Safe nonces/owners never updated from on-chain transactions
+
+### Root Cause
+
+Interaction between two features: **reorg reindex rewind** and **duplicate detection**.
+
+**`next_range()` in `block_range.rs` (lines 221-225):**
+```rust
+// When near chain head, rewind `from` backwards for reorg safety
+let from = if self.blocks_to_reindex_again > 0 && to >= safe_head {
+    from.saturating_sub(reindex)  // e.g. 65,319,806 - 2 = 65,319,804
+} else { from };
+```
+
+**Duplicate check in `indexing.rs` (line 250):**
+```rust
+if db_block >= from {  // 65,319,805 >= 65,319,804 → TRUE → SKIP
+    return Ok(());     // ← stuck forever
+}
+```
+
+**Exact sequence each cycle:**
+1. DB progress: `block_number = 65,319,805` (stored as `to + 1` from last successful scan)
+2. `next_range(65,319,805, chain_head)` → initial `from = 65,319,806`
+3. Rewind: `from = 65,319,806 - 2 = 65,319,804` (blocks_to_reindex_again = 2)
+4. FOR UPDATE check: `65,319,805 >= 65,319,804` → **true → skip**
+5. Next cycle: same calculation → same skip → **infinite loop**
+
+### Fix
+
+Changed the duplicate check from `db_block >= from` to `db_block >= to`:
+
+```rust
+// Before: compared against rewound from (broken)
+if db_block >= from { skip }
+
+// After: compare against to (correct)
+if db_block >= to { skip }
+```
+
+The correct question is "has the entire range endpoint been committed?" not "has the startpoint been reached?" The rewind only affects `from` (for reorg safety), not `to`. Two concurrent scans would have the same `to`, so the check still prevents true duplicates.
+
+### Impact
+
+- Safe Events indexer immediately unstuck after deploy
+- ~48K blocks of pending events began processing
+- All Safe state changes (execTransaction, addOwner, etc.) started appearing
+- Transfers populated for Safes with on-chain activity
+
+---
+
 ### Summary of Action Items
 
 | Priority | Issue | Bug # | Status |
@@ -1710,4 +1846,7 @@ if body.signature.is_some() {
 | **—** | Indexing lag | — | Will resolve as indexer catches up |
 | **P0** | Balances returns 0 — SQL-sum instead of balanceOf() RPC | 30 | **FIXED** |
 | **P0** | Propose missing MultisigConfirmation for proposer | 31 | **FIXED** |
+| **P0** | Signature types ETH_SIGN/CONTRACT/APPROVED_HASH rejected | 32 | **FIXED** |
+| **P0** | New Safes not indexed — ProxyFactory doesn't fetch SafeSetup | 33 | **FIXED** |
+| **P0** | Safe Events indexer stuck — duplicate check vs reindex rewind | 34 | **FIXED** |
 | **—** | Extra ERC20/blocks/tokens | — | Rust is more thorough, acceptable |
