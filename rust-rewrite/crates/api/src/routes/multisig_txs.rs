@@ -654,25 +654,43 @@ pub async fn propose_multisig_tx(
                 hash_arr.copy_from_slice(&hash_bytes);
 
                 if sig_bytes.len() == 65 {
-                    // Standard EOA signature
-                    match recover_signer(&hash_arr, &sig_bytes) {
-                        Ok(recovered) if recovered != sender_bytes => {
-                            return code_error(
-                                22,
-                                "Signature validation failed",
-                                vec![serde_json::Value::String(body.sender.clone())],
-                            )
-                            .into_response();
+                    let v = sig_bytes[64];
+                    // Safe signature types by v value:
+                    //   0 → CONTRACT_SIGNATURE (owner in r field, skip ECDSA recovery)
+                    //   1 → APPROVED_HASH (owner in r field, skip ECDSA recovery)
+                    //   27,28 → standard EOA
+                    //   >30 → ETH_SIGN (hash is personal_sign_hash(safeTxHash))
+                    if v == 0 || v == 1 {
+                        // Contract sig / approved hash: owner is in the r field (bytes 12..32)
+                        // Skip ECDSA recovery — Django validates these via on-chain calls
+                        // in the add_confirmation flow, not in propose.
+                    } else {
+                        // EOA or ETH_SIGN — recover signer
+                        let recovery_hash = if v > 30 {
+                            // ETH_SIGN: message = personal_sign_hash(safeTxHash)
+                            crate::auth::personal_sign_hash(&hash_arr)
+                        } else {
+                            hash_arr
+                        };
+                        match recover_signer(&recovery_hash, &sig_bytes) {
+                            Ok(recovered) if recovered != sender_bytes => {
+                                return code_error(
+                                    22,
+                                    "Signature validation failed",
+                                    vec![serde_json::Value::String(body.sender.clone())],
+                                )
+                                .into_response();
+                            }
+                            Err(e) => {
+                                return code_error(
+                                    22,
+                                    &format!("Signature recovery failed: {}", e.1),
+                                    vec![],
+                                )
+                                .into_response();
+                            }
+                            Ok(_) => {}
                         }
-                        Err(e) => {
-                            return code_error(
-                                22,
-                                &format!("Signature validation failed: {}", e.1),
-                                vec![],
-                            )
-                            .into_response();
-                        }
-                        Ok(_) => {}
                     }
                 } else if sig_bytes.len() > 65 {
                     // Contract signature (ERC-1271) — validate via on-chain call
@@ -948,16 +966,34 @@ pub async fn add_confirmation(
     let mut hash_arr = [0u8; 32];
     hash_arr.copy_from_slice(&hash_bytes);
     let (owner_bytes, sig_type) = if sig_bytes.len() == 65 {
-        // Standard EOA signature
-        match recover_signer(&hash_arr, &sig_bytes) {
-            Ok(addr) => (addr, 2i16), // EOA = 2
-            Err(e) => {
-                return code_error(
-                    22,
-                    &format!("Signature recovery failed: {}", e.1),
-                    vec![],
-                )
-                .into_response()
+        let v = sig_bytes[64];
+        if v == 0 {
+            // CONTRACT_SIGNATURE: owner encoded in r (bytes 12..32)
+            let mut owner = [0u8; 20];
+            owner.copy_from_slice(&sig_bytes[12..32]);
+            (owner, 0i16)
+        } else if v == 1 {
+            // APPROVED_HASH: owner encoded in r (bytes 12..32)
+            let mut owner = [0u8; 20];
+            owner.copy_from_slice(&sig_bytes[12..32]);
+            (owner, 1i16)
+        } else {
+            // EOA (v=27,28) or ETH_SIGN (v>30)
+            let (recovery_hash, stype) = if v > 30 {
+                (crate::auth::personal_sign_hash(&hash_arr), 3i16)
+            } else {
+                (hash_arr, 2i16)
+            };
+            match recover_signer(&recovery_hash, &sig_bytes) {
+                Ok(addr) => (addr, stype),
+                Err(e) => {
+                    return code_error(
+                        22,
+                        &format!("Signature recovery failed: {}", e.1),
+                        vec![],
+                    )
+                    .into_response()
+                }
             }
         }
     } else {

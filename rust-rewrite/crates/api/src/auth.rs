@@ -24,10 +24,19 @@ pub fn recover_signer(message_hash: &[u8; 32], signature: &[u8]) -> Result<[u8; 
     })?;
 
     let v = signature[64];
-    // Ethereum uses v = 27 or 28 (or 0 or 1 for raw)
+    // Safe signature v values:
+    //   0     → CONTRACT_SIGNATURE (owner encoded in r, not ECDSA-recoverable)
+    //   1     → APPROVED_HASH (owner encoded in r, not ECDSA-recoverable)
+    //   27,28 → standard EOA ECDSA
+    //   0,1   → raw recovery id (some signers use 0/1 instead of 27/28)
+    //   >30   → ETH_SIGN (v-4 gives the real recovery id: 31→27, 32→28)
     let recovery_id_byte = match v {
-        27 | 0 => 0u8,
-        28 | 1 => 1u8,
+        27 => 0u8,
+        28 => 1u8,
+        31 => 0u8, // ETH_SIGN: v-4 = 27 → recovery_id 0
+        32 => 1u8, // ETH_SIGN: v-4 = 28 → recovery_id 1
+        0 => 0u8,
+        1 => 1u8,
         _ => {
             return Err(ApiError(
                 StatusCode::UNPROCESSABLE_ENTITY,
