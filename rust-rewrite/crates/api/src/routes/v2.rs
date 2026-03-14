@@ -245,13 +245,11 @@ pub async fn safe_balances_v2(
     }
 
     let paging = LimitOffset::new(params.limit, params.offset);
-
-    // Build the token filter clause based on trusted/exclude_spam
-    let trusted = params.trusted.unwrap_or(false);
+    let only_trusted = params.trusted.unwrap_or(false);
     let exclude_spam = params.exclude_spam.unwrap_or(false);
 
-    // Get unique token addresses from ERC20 transfers for this Safe
-    let token_addresses: Vec<Vec<u8>> = match sqlx::query_as::<_, (Vec<u8>,)>(
+    // ── Step 1: Get all token addresses from ERC20 transfers ──
+    let all_token_addresses: Vec<Vec<u8>> = match sqlx::query_as::<_, (Vec<u8>,)>(
         r#"
         SELECT DISTINCT address
         FROM history_erc20transfer
@@ -266,51 +264,50 @@ pub async fn safe_balances_v2(
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
 
-    // Load token metadata for known tokens
+    // ── Step 2: Load token metadata + on-demand discovery ──
     let token_repo = TokenRepo { pool: &state.db };
-    let mut tokens = match token_repo.find_by_addresses(&token_addresses).await {
+    let mut db_tokens = match sqlx::query_as::<_, common::models::token::Token>(
+        r#"
+        SELECT address, name, symbol, decimals, logo, logo_uri,
+               events_bugged, trusted, spam, copy_price
+        FROM tokens_token
+        WHERE address = ANY($1) OR events_bugged = true
+        ORDER BY name
+        "#,
+    )
+    .bind(&all_token_addresses)
+    .fetch_all(state.db.as_ref())
+    .await
+    {
         Ok(t) => t,
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
 
-    // On-demand token discovery (mirrors v1 behavior)
-    if tokens.len() < token_addresses.len() {
-        if let Some(ref url) = state.config.ethereum_node_url {
-            let known: std::collections::HashSet<Vec<u8>> =
-                tokens.iter().map(|t| t.address.clone()).collect();
-            let missing: Vec<&Vec<u8>> = token_addresses
-                .iter()
-                .filter(|a| !known.contains(a.as_slice()))
-                .collect();
+    // On-demand token discovery
+    let known_addrs: std::collections::HashSet<Vec<u8>> =
+        db_tokens.iter().map(|t| t.address.clone()).collect();
+    let missing: Vec<&Vec<u8>> = all_token_addresses
+        .iter()
+        .filter(|a| !known_addrs.contains(a.as_slice()))
+        .collect();
 
-            if !missing.is_empty() {
-                let rpc = std::sync::Arc::new(indexer::provider::RpcClient::new(url.clone()));
-                let eth_client = indexer::eth_call::EthCallClient::new(rpc);
+    if !missing.is_empty() {
+        if let Some(ref rpc) = state.rpc {
+            let eth_client = indexer::eth_call::EthCallClient::new(rpc.clone());
+            for addr in missing {
+                let addr_hex = to_checksum_hex(addr);
+                let name = eth_client.token_name(&addr_hex).await.unwrap_or_default();
+                let symbol = eth_client.token_symbol(&addr_hex).await.unwrap_or_default();
+                let decimals = eth_client.token_decimals(&addr_hex).await;
 
-                for addr in missing {
-                    let addr_hex = to_checksum_hex(addr);
-                    let name = eth_client.token_name(&addr_hex).await.unwrap_or_default();
-                    let symbol = eth_client.token_symbol(&addr_hex).await.unwrap_or_default();
-                    let decimals = eth_client.token_decimals(&addr_hex).await;
-
-                    if !name.is_empty() || !symbol.is_empty() || decimals.is_some() {
-                        match token_repo.upsert(addr, &name, &symbol, decimals, None).await {
-                            Ok(token) => {
-                                tracing::info!(
-                                    address = %addr_hex,
-                                    name = %name,
-                                    symbol = %symbol,
-                                    "discovered new token from blockchain"
-                                );
-                                tokens.push(token);
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    address = %addr_hex,
-                                    error = %e,
-                                    "failed to upsert discovered token"
-                                );
-                            }
+                if !name.is_empty() || !symbol.is_empty() || decimals.is_some() {
+                    match token_repo.upsert(addr, &name, &symbol, decimals, None).await {
+                        Ok(token) => {
+                            tracing::info!(address = %addr_hex, "discovered new token from blockchain");
+                            db_tokens.push(token);
+                        }
+                        Err(e) => {
+                            tracing::warn!(address = %addr_hex, error = %e, "failed to upsert discovered token");
                         }
                     }
                 }
@@ -318,86 +315,97 @@ pub async fn safe_balances_v2(
         }
     }
 
-    let token_map: HashMap<Vec<u8>, _> =
-        tokens.into_iter().map(|t| (t.address.clone(), t)).collect();
+    // ── Step 3: Build token map and filter ──
+    let token_map: HashMap<Vec<u8>, common::models::token::Token> =
+        db_tokens.into_iter().map(|t| (t.address.clone(), t)).collect();
 
-    // Build all balance results (ETH first, then ERC20)
-    let mut all_results = Vec::with_capacity(token_addresses.len() + 1);
+    let filtered_addresses = crate::routes::safes::filter_token_addresses(
+        &all_token_addresses,
+        &token_map,
+        only_trusted,
+        exclude_spam,
+    );
 
-    // Native ETH balance
-    let eth_balance = if let Some(ref url) = state.config.ethereum_node_url {
-        let rpc = std::sync::Arc::new(indexer::provider::RpcClient::new(url.clone()));
-        let client = indexer::eth_call::EthCallClient::new(rpc);
-        let checksum_addr = to_checksum_hex(&addr_bytes);
-        client
-            .eth_balance(&checksum_addr)
-            .await
-            .map(|b| b.to_plain_string())
-            .unwrap_or_else(|| "0".to_string())
-    } else {
-        "0".to_string()
+    // ── Step 4: Batch-fetch balances via RPC balanceOf() ──
+    let rpc = match state.rpc {
+        Some(ref r) => r.clone(),
+        None => {
+            let empty_results = vec![BalanceResponse {
+                token_address: None,
+                token: None,
+                balance: "0".to_string(),
+            }];
+            let base_url = format!("/api/v2/safes/{}/balances/", to_checksum_hex(&addr_bytes));
+            let page = Page::new(1, empty_results, paging.limit, paging.offset, &base_url);
+            return (StatusCode::OK, Json(page)).into_response();
+        }
     };
-    all_results.push(BalanceResponse {
-        token_address: None,
-        token: None,
-        balance: eth_balance,
-    });
 
-    // ERC20 token balances
-    for addr in &token_addresses {
-        let balance_str = match sqlx::query_as::<_, (sqlx::types::BigDecimal,)>(
-            r#"
-            SELECT COALESCE(
-                (SELECT COALESCE(SUM(value), 0) FROM history_erc20transfer
-                 WHERE "to" = $1 AND address = $2)
-                -
-                (SELECT COALESCE(SUM(value), 0) FROM history_erc20transfer
-                 WHERE _from = $1 AND address = $2)
-            , 0)
-            "#,
-        )
-        .bind(addr_bytes.as_slice())
-        .bind(addr.as_slice())
-        .fetch_one(state.db.as_ref())
-        .await
-        {
-            Ok((val,)) => val.to_plain_string(),
-            Err(_) => "0".to_string(),
-        };
+    let eth_client = indexer::eth_call::EthCallClient::new(rpc);
+    let checksum_addr = to_checksum_hex(&addr_bytes);
+    let batch_size = state.config.tokens_erc20_get_balances_batch;
+    let logo_base = state.config.tokens_logo_base_uri.as_str();
 
-        let logo_base = state.config.tokens_logo_base_uri.as_str();
-        let token_info = token_map.get(addr).map(|t| BalanceTokenInfo {
-            name: t.name.clone(),
-            symbol: t.symbol.clone(),
-            decimals: t.decimals,
-            logo_uri: t.get_full_logo_uri(Some(logo_base)),
-        });
+    let token_hex_addresses: Vec<String> = filtered_addresses
+        .iter()
+        .map(|a| to_checksum_hex(a))
+        .collect();
 
-        // Apply trusted/exclude_spam filters
-        if trusted || exclude_spam {
-            if let Some(t) = token_map.get(addr) {
-                if trusted && !t.trusted {
-                    continue;
-                }
-                if exclude_spam && t.spam {
-                    continue;
-                }
+    let mut raw_balances: Vec<(Option<String>, sqlx::types::BigDecimal)> = Vec::new();
+
+    if token_hex_addresses.is_empty() {
+        let batch = eth_client.get_balances(&checksum_addr, &[]).await;
+        raw_balances.extend(batch);
+    } else {
+        for chunk in token_hex_addresses.chunks(batch_size) {
+            let batch = eth_client.get_balances(&checksum_addr, chunk).await;
+            if raw_balances.is_empty() {
+                raw_balances.extend(batch);
             } else {
-                // Token not in DB — if trusted filter is on, skip unknown tokens
-                if trusted {
-                    continue;
-                }
+                raw_balances.extend(batch.into_iter().skip(1));
             }
         }
-
-        all_results.push(BalanceResponse {
-            token_address: Some(to_checksum_hex(addr)),
-            token: token_info,
-            balance: balance_str,
-        });
     }
 
-    // Paginate the results
+    // ── Step 5: Build response, filtering zero balances ──
+    let mut all_results = Vec::with_capacity(raw_balances.len());
+    let zero = sqlx::types::BigDecimal::from(0);
+
+    for (token_addr_opt, balance) in raw_balances {
+        match token_addr_opt {
+            None => {
+                all_results.push(BalanceResponse {
+                    token_address: None,
+                    token: None,
+                    balance: balance.to_plain_string(),
+                });
+            }
+            Some(ref token_hex) => {
+                if balance <= zero {
+                    continue;
+                }
+                let token_bytes_opt = filtered_addresses.iter().find(|a| to_checksum_hex(a) == *token_hex);
+                let token_info = token_bytes_opt
+                    .and_then(|bytes| token_map.get(bytes))
+                    .map(|t| BalanceTokenInfo {
+                        name: t.name.clone(),
+                        symbol: t.symbol.clone(),
+                        decimals: t.decimals,
+                        logo_uri: t.get_full_logo_uri(Some(logo_base)),
+                    });
+                if token_info.is_none() {
+                    continue;
+                }
+                all_results.push(BalanceResponse {
+                    token_address: Some(token_hex.clone()),
+                    token: token_info,
+                    balance: balance.to_plain_string(),
+                });
+            }
+        }
+    }
+
+    // ── Step 6: Paginate ──
     let total_count = all_results.len() as i64;
     let start = (paging.offset as usize).min(all_results.len());
     let end = (start + paging.limit as usize).min(all_results.len());

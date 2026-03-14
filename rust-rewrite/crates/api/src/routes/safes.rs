@@ -350,7 +350,7 @@ fn parse_bool_param(val: &Option<String>) -> bool {
 /// - Default: return all ERC20 tokens from the DB + any unknown addresses
 ///   (addresses not in DB are included since they might be valid ERC20s).
 ///   Also includes `events_bugged=True` tokens that have decimals.
-fn filter_token_addresses(
+pub fn filter_token_addresses(
     all_addresses: &[Vec<u8>],
     token_map: &HashMap<Vec<u8>, common::models::token::Token>,
     only_trusted: bool,
