@@ -243,11 +243,17 @@ pub async fn index_safe_events(
                 // Defensive: re-check progress inside the transaction with a row lock
                 // to prevent duplicate processing if two cron ticks race.
                 // Skip for work-stealing since we don't touch the DB cursor.
+                //
+                // Compare against `to` (not `from`) because `from` may be rewound
+                // by `blocks_to_reindex_again` for reorg safety. The rewind means
+                // `from` can be LESS than `db_block` even for valid new scans.
+                // What we actually need to check is: "has this entire range already
+                // been committed?" — which is `db_block >= to`.
                 let db_block = IndexingStatusRepo::get_block_number_for_update(&mut *tx, 1, shard_id)
                     .await
                     .map_err(|e| format!("failed to re-check safe events block: {e}"))?
                     .unwrap_or(0) as u64;
-                if db_block >= from {
+                if db_block >= to {
                     tracing::warn!(from, to, db_block, "index_safe_events: range already processed, skipping duplicate");
                     return Ok(());
                 }
