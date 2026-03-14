@@ -65,6 +65,79 @@ impl EthCallClient {
         Some(BigDecimal::new(num_bigint::BigInt::from(value), 0))
     }
 
+    /// Batch-fetch native ETH balance + ERC20 `balanceOf()` for multiple tokens
+    /// in a single JSON-RPC batch request. Mirrors Django's
+    /// `ethereum_client.erc20.get_balances(safe_address, token_addresses)`.
+    ///
+    /// Returns a Vec where:
+    /// - `results[0]` = `(None, native_balance)` (ETH/native token)
+    /// - `results[1..]` = `(Some(token_address), balance)` for each token
+    ///
+    /// Tokens with RPC errors return balance = 0.
+    pub async fn get_balances(
+        &self,
+        owner: &str,
+        token_addresses: &[String],
+    ) -> Vec<(Option<String>, BigDecimal)> {
+        // Build batch: eth_getBalance(owner) + balanceOf(owner) for each token
+        let owner_hex = owner.strip_prefix("0x").unwrap_or(owner);
+        let padded_owner = format!("{:0>64}", owner_hex);
+        let balance_of_data = format!(
+            "0x{}{}",
+            hex::encode(SELECTOR_BALANCE_OF),
+            padded_owner
+        );
+
+        let mut calls: Vec<(&str, serde_json::Value)> = Vec::with_capacity(token_addresses.len() + 1);
+
+        // First call: eth_getBalance for native balance
+        let eth_balance_params = serde_json::json!([owner, "latest"]);
+        calls.push(("eth_getBalance", eth_balance_params));
+
+        // Remaining calls: eth_call balanceOf(owner) for each token
+        let token_params: Vec<serde_json::Value> = token_addresses
+            .iter()
+            .map(|token| serde_json::json!([{"to": token, "data": &balance_of_data}, "latest"]))
+            .collect();
+        for params in &token_params {
+            calls.push(("eth_call", params.clone()));
+        }
+
+        let rpc_results = match self.rpc.call_raw_batch(&calls).await {
+            Ok(results) => results,
+            Err(e) => {
+                tracing::warn!(error = %e, "get_balances batch RPC failed");
+                return vec![(None, BigDecimal::from(0))];
+            }
+        };
+
+        let mut balances = Vec::with_capacity(rpc_results.len());
+
+        // Parse native balance (first result)
+        let native_balance = rpc_results
+            .first()
+            .and_then(|v| v.as_str())
+            .and_then(|hex_str| {
+                let hex = hex_str.strip_prefix("0x").unwrap_or(hex_str);
+                let value = num_bigint::BigUint::parse_bytes(hex.as_bytes(), 16)?;
+                Some(BigDecimal::new(num_bigint::BigInt::from(value), 0))
+            })
+            .unwrap_or_else(|| BigDecimal::from(0));
+        balances.push((None, native_balance));
+
+        // Parse ERC20 balances (remaining results)
+        for (i, result) in rpc_results.iter().skip(1).enumerate() {
+            let balance = result
+                .as_str()
+                .and_then(|s| decode_uint256_as_bigdecimal(s))
+                .unwrap_or_else(|| BigDecimal::from(0));
+            let token_addr = token_addresses.get(i).cloned();
+            balances.push((token_addr, balance));
+        }
+
+        balances
+    }
+
     async fn eth_call(&self, to: &str, data: &str) -> Result<String, IndexerError> {
         let result = self
             .rpc

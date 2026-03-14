@@ -86,6 +86,10 @@ pub struct AppConfig {
 
     // ── Token metadata ───────────────────────────────────────────────────
     pub tokens_logo_base_uri: String,
+    /// Number of tokens to fetch balances for in a single batch RPC request.
+    /// Django: `TOKENS_ERC20_GET_BALANCES_BATCH` (default 2000).
+    /// From ~2500 some nodes raise HTTP 413.
+    pub tokens_erc20_get_balances_batch: usize,
 
     // ── Feature flags ────────────────────────────────────────────────────
     pub debug: bool,
@@ -230,6 +234,8 @@ impl AppConfig {
         let tokens_logo_base_uri = env::var("TOKENS_LOGO_BASE_URI")
             .unwrap_or_else(|_| "https://tokens-logo.localhost/".to_string());
 
+        let tokens_erc20_get_balances_batch = parse_env_u64("TOKENS_ERC20_GET_BALANCES_BATCH", 2_000) as usize;
+
         let chain_id = env::var("CHAIN_ID")
             .unwrap_or_else(|_| "1".to_string());
 
@@ -332,6 +338,7 @@ impl AppConfig {
             events_queue_exchange_name,
             disable_service_events,
             tokens_logo_base_uri,
+            tokens_erc20_get_balances_batch,
             debug,
             enable_analytics,
             banned_eoas,
@@ -385,6 +392,7 @@ impl AppConfig {
             events_queue_exchange_name: "amq.fanout".to_string(),
             disable_service_events: false,
             tokens_logo_base_uri: "https://tokens-logo.localhost/".to_string(),
+            tokens_erc20_get_balances_batch: 2_000,
             debug: false,
             enable_analytics: false,
             banned_eoas: vec![],
