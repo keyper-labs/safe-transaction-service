@@ -557,13 +557,19 @@ pub async fn list_user_operations(
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSafeOperationBody {
+    #[serde(deserialize_with = "crate::routes::multisig_txs::deserialize_u64_or_string")]
     pub nonce: u64,
     pub init_code: Option<String>,
     pub call_data: Option<String>,
+    #[serde(deserialize_with = "crate::routes::multisig_txs::deserialize_u64_or_string")]
     pub call_gas_limit: u64,
+    #[serde(deserialize_with = "crate::routes::multisig_txs::deserialize_u64_or_string")]
     pub verification_gas_limit: u64,
+    #[serde(deserialize_with = "crate::routes::multisig_txs::deserialize_u64_or_string")]
     pub pre_verification_gas: u64,
+    #[serde(deserialize_with = "crate::routes::multisig_txs::deserialize_u64_or_string")]
     pub max_fee_per_gas: u64,
+    #[serde(deserialize_with = "crate::routes::multisig_txs::deserialize_u64_or_string")]
     pub max_priority_fee_per_gas: u64,
     pub paymaster_and_data: Option<String>,
     pub signature: String,

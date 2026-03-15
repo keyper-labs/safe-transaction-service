@@ -587,7 +587,7 @@ pub async fn list_confirmations(
 
 /// Deserialize a u64 from either a JSON number or a string (e.g. `6` or `"6"`).
 /// Django/DRF accepts both; the client gateway sends nonce as a string.
-fn deserialize_u64_or_string<'de, D>(deserializer: D) -> Result<u64, D::Error>
+pub fn deserialize_u64_or_string<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -613,7 +613,9 @@ pub struct ProposeMultisigTxBody {
     pub refund_receiver: Option<String>,
     #[serde(deserialize_with = "deserialize_u64_or_string")]
     pub nonce: u64,
-    pub safe_tx_hash: String,
+    /// Django uses `contract_transaction_hash`; accept both field names.
+    #[serde(alias = "safeTxHash")]
+    pub contract_transaction_hash: String,
     pub sender: String,
     pub signature: Option<String>,
     #[schema(value_type = Object)]
@@ -664,7 +666,7 @@ pub async fn propose_multisig_tx(
     // Validate signature if provided (supports EOA and ERC-1271 contract signatures)
     if let Some(ref sig_hex) = body.signature {
         if let Some(sig_bytes) = hex_decode(sig_hex) {
-            if let Some(hash_bytes) = parse_hash(&body.safe_tx_hash) {
+            if let Some(hash_bytes) = parse_hash(&body.contract_transaction_hash) {
                 let mut hash_arr = [0u8; 32];
                 hash_arr.copy_from_slice(&hash_bytes);
 
@@ -793,7 +795,7 @@ pub async fn propose_multisig_tx(
     }
 
     // Parse safe_tx_hash (needed for nonce collision check)
-    let safe_tx_hash_bytes = match parse_hash(&body.safe_tx_hash) {
+    let safe_tx_hash_bytes = match parse_hash(&body.contract_transaction_hash) {
         Some(b) => b,
         None => return code_error(1, "Invalid safe_tx_hash", vec![]).into_response(),
     };
