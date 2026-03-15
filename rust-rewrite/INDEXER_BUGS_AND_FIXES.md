@@ -1830,6 +1830,111 @@ The correct question is "has the entire range endpoint been committed?" not "has
 
 ---
 
+## Bug 35: Propose Endpoint Rejects Nonce as String (**FIXED**)
+
+**Severity:** P0
+**Affected file:** `crates/api/src/routes/multisig_txs.rs`
+**Date fixed:** 2026-03-15
+**Commit:** `6c31d6c2`
+
+### Symptom
+
+Every transaction propose from the Safe UI returned 422 with: `"invalid type: string \"6\", expected u64"`.
+
+### Root Cause
+
+The client gateway (CGW) sends `nonce` as a JSON **string** (`"6"`), not an integer (`6`). Django/DRF auto-coerces strings to integers. Rust's `ProposeMultisigTxBody` had `nonce: u64` which only deserializes JSON numbers.
+
+### Fix
+
+Added `deserialize_u64_or_string()` custom serde deserializer that accepts both `"6"` and `6`. Applied to `ProposeMultisigTxBody.nonce` and `CreateSafeOperationBody` fields.
+
+---
+
+## Bug 36: Propose Uses Wrong Field Name for SafeTxHash (**FIXED**)
+
+**Severity:** P0
+**Affected file:** `crates/api/src/routes/multisig_txs.rs`
+**Date fixed:** 2026-03-15
+**Commit:** `e84a6d91`
+
+### Symptom
+
+Propose returned 422 with `"missing field safeTxHash"` even though the CGW was sending the hash.
+
+### Root Cause
+
+Django's POST serializer uses the field name `contract_transaction_hash` (camelCase: `contractTransactionHash`). The CGW sends `contractTransactionHash`. Rust had `safe_tx_hash` (camelCase: `safeTxHash`) — different field name, so serde couldn't find it.
+
+### Fix
+
+Renamed field to `contract_transaction_hash` with `#[serde(alias = "safeTxHash")]` so both field names are accepted.
+
+---
+
+## Bug 37: Packed Multi-Signatures Treated as ERC-1271 Contract Signature (**FIXED**)
+
+**Severity:** P0
+**Affected files:** `crates/api/src/routes/multisig_txs.rs`, `crates/api/Cargo.toml`
+**Date fixed:** 2026-03-15
+**Commit:** `41a9013b`
+
+### Symptom
+
+Second signer's confirmation via the Safe UI returned 422: `"Contract signature validation failed (ERC-1271)"`.
+
+### Root Cause
+
+When the CGW re-proposes with both signers' confirmations, it sends **packed signatures** — both owners' 65-byte signatures concatenated (130 bytes total). The Rust code had:
+```rust
+if sig_bytes.len() == 65 { /* EOA */ }
+else if sig_bytes.len() > 65 { /* ERC-1271 contract sig */ }
+```
+
+130 bytes > 65, so it was treated as a contract signature and validated via ERC-1271 `isValidSignature()` — which fails because the blob isn't a contract signature at all.
+
+### Root Cause (Deeper)
+
+The API layer was **reimplementing signature parsing ad-hoc** instead of using the existing `safe-protocol` crate which already has a correct, tested implementation of Django's `SafeSignature.parse_signature()` algorithm.
+
+Safe packed signatures are NOT simply N×65 bytes. The format supports:
+- **v=0 (CONTRACT_SIGNATURE):** 65-byte header where `s` is an **offset pointer** to variable-length contract signature data appended after all headers
+- **v=1 (APPROVED_HASH):** 65-byte header, owner in `r` field
+- **v=27/28 (EOA):** Standard 65-byte ECDSA
+- **v>30 (ETH_SIGN):** 65-byte, hash through `personal_sign_hash()` before recovery
+
+The parser needs `data_position` tracking to know where headers end and contract signature data begins.
+
+### Fix
+
+**Replaced all ad-hoc signature parsing with `safe_protocol::signatures::SafeSignature::parse_signatures()`** — the same algorithm as Django's safe-eth-py, already implemented and tested in our `safe-protocol` crate (14 unit tests, handles all edge cases).
+
+```rust
+// Before: 94 lines of ad-hoc signature parsing
+if sig_bytes.len() == 65 { ... }
+else if sig_bytes.len() % 65 == 0 { ... }
+else if sig_bytes.len() > 65 { ... }
+
+// After: 10 lines using safe-protocol
+match SafeSignature::parse_signatures(&sig_bytes, hash_b256) {
+    Ok(sigs) => {
+        if !sigs.iter().any(|s| s.owner == sender_addr) {
+            return error("Signature does not match sender");
+        }
+        parsed_signatures = sigs;
+    }
+    Err(e) => return error(e),
+}
+```
+
+Confirmation creation also simplified — iterates `parsed_signatures` with correct `sig_type` from the enum.
+
+### Lesson Learned
+
+**Don't reimplement library logic in the API layer.** The `safe-protocol` crate existed specifically for this purpose. Every time signature handling was patched ad-hoc (bugs 31, 32, 37), it introduced new edge cases. Using the library eliminates the entire class of bugs.
+
+---
+
 ### Summary of Action Items
 
 | Priority | Issue | Bug # | Status |
@@ -1849,4 +1954,7 @@ The correct question is "has the entire range endpoint been committed?" not "has
 | **P0** | Signature types ETH_SIGN/CONTRACT/APPROVED_HASH rejected | 32 | **FIXED** |
 | **P0** | New Safes not indexed — ProxyFactory doesn't fetch SafeSetup | 33 | **FIXED** |
 | **P0** | Safe Events indexer stuck — duplicate check vs reindex rewind | 34 | **FIXED** |
+| **P0** | Propose: nonce as string rejected | 35 | **FIXED** |
+| **P0** | Propose: contractTransactionHash field name mismatch | 36 | **FIXED** |
+| **P0** | Propose: packed multi-signatures treated as ERC-1271 | 37 | **FIXED** |
 | **—** | Extra ERC20/blocks/tokens | — | Rust is more thorough, acceptable |
