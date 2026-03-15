@@ -663,86 +663,38 @@ pub async fn propose_multisig_tx(
         }
     };
 
-    // Validate signature if provided (supports EOA and ERC-1271 contract signatures)
+    // Validate signature if provided — use safe-protocol's parse_signatures()
+    // which correctly handles all Safe signature types (EOA, ETH_SIGN,
+    // APPROVED_HASH, CONTRACT) and packed multi-signature blobs with
+    // variable-length contract signature data.
+    // This matches Django's SafeSignature.parse_signature() from safe-eth-py.
+    let mut parsed_signatures: Vec<safe_protocol::signatures::SafeSignature> = Vec::new();
     if let Some(ref sig_hex) = body.signature {
         if let Some(sig_bytes) = hex_decode(sig_hex) {
             if let Some(hash_bytes) = parse_hash(&body.contract_transaction_hash) {
-                let mut hash_arr = [0u8; 32];
-                hash_arr.copy_from_slice(&hash_bytes);
-
-                if sig_bytes.len() == 65 {
-                    let v = sig_bytes[64];
-                    // Safe signature types by v value:
-                    //   0 → CONTRACT_SIGNATURE (owner in r field, skip ECDSA recovery)
-                    //   1 → APPROVED_HASH (owner in r field, skip ECDSA recovery)
-                    //   27,28 → standard EOA
-                    //   >30 → ETH_SIGN (hash is personal_sign_hash(safeTxHash))
-                    if v == 0 || v == 1 {
-                        // Contract sig / approved hash: owner is in the r field (bytes 12..32)
-                        // Skip ECDSA recovery — Django validates these via on-chain calls
-                        // in the add_confirmation flow, not in propose.
-                    } else {
-                        // EOA or ETH_SIGN — recover signer
-                        let recovery_hash = if v > 30 {
-                            // ETH_SIGN: message = personal_sign_hash(safeTxHash)
-                            crate::auth::personal_sign_hash(&hash_arr)
-                        } else {
-                            hash_arr
-                        };
-                        match recover_signer(&recovery_hash, &sig_bytes) {
-                            Ok(recovered) if recovered != sender_bytes => {
-                                return code_error(
-                                    22,
-                                    "Signature validation failed",
-                                    vec![serde_json::Value::String(body.sender.clone())],
-                                )
-                                .into_response();
-                            }
-                            Err(e) => {
-                                return code_error(
-                                    22,
-                                    &format!("Signature recovery failed: {}", e.1),
-                                    vec![],
-                                )
-                                .into_response();
-                            }
-                            Ok(_) => {}
+                let hash_b256 = alloy_primitives::B256::from_slice(&hash_bytes);
+                match safe_protocol::signatures::SafeSignature::parse_signatures(&sig_bytes, hash_b256) {
+                    Ok(sigs) => {
+                        // Django: sender must be in the list of recovered owners
+                        let sender_addr = alloy_primitives::Address::from_slice(&sender_bytes);
+                        if !sigs.is_empty() && !sigs.iter().any(|s| s.owner == sender_addr) {
+                            return code_error(
+                                22,
+                                "Signature does not match sender",
+                                vec![serde_json::Value::String(body.sender.clone())],
+                            )
+                            .into_response();
                         }
+                        parsed_signatures = sigs;
                     }
-                } else if sig_bytes.len() > 65 {
-                    // Contract signature (ERC-1271) — validate via on-chain call
-                    if let Some(ref rpc) = state.rpc {
-                        let mut owner_arr = [0u8; 20];
-                        owner_arr.copy_from_slice(&sender_bytes);
-                        match crate::erc1271::validate_contract_signature(
-                            rpc,
-                            &owner_arr,
-                            &hash_arr,
-                            &sig_bytes,
+                    Err(e) => {
+                        return code_error(
+                            22,
+                            &format!("Signature parsing failed: {e}"),
+                            vec![],
                         )
-                        .await
-                        {
-                            Ok(true) => {} // valid
-                            Ok(false) => {
-                                return code_error(
-                                    22,
-                                    "Contract signature validation failed (ERC-1271)",
-                                    vec![serde_json::Value::String(body.sender.clone())],
-                                )
-                                .into_response();
-                            }
-                            Err(e) => {
-                                return code_error(
-                                    22,
-                                    &format!("Contract signature validation error: {e}"),
-                                    vec![],
-                                )
-                                .into_response();
-                            }
-                        }
+                        .into_response();
                     }
-                    // If no RPC configured, skip validation (matches Django behavior
-                    // where ethereum_client may not be available)
                 }
             }
         }
@@ -870,7 +822,7 @@ pub async fn propose_multisig_tx(
         nonce: BigDecimal::from(body.nonce),
         failed: None,
         origin: body.origin.unwrap_or(serde_json::Value::Null),
-        trusted: body.signature.is_some() || sender_is_owner,
+        trusted: !parsed_signatures.is_empty() || sender_is_owner,
         created: now,
         modified: now,
     };
@@ -881,33 +833,28 @@ pub async fn propose_multisig_tx(
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     }
 
-    // ── Create MultisigConfirmation for the proposer's signature ──
-    // Django: iterates parsed_signatures and creates a MultisigConfirmation for
-    // each owner. We validated the signature above, so the sender is the signer.
-    if let Some(ref sig_raw) = body.signature {
-        if let Some(sig_bytes) = hex_decode(sig_raw) {
-            // Determine signature type (matches Django's SafeSignatureType values)
-            let signature_type: i16 = if sig_bytes.len() == 65 {
-                let v = sig_bytes[64];
-                if v > 30 {
-                    3 // ETH_SIGN
-                } else {
-                    2 // EOA
-                }
-            } else if sig_bytes.len() > 65 {
-                0 // CONTRACT_SIGNATURE
-            } else {
-                2 // Default to EOA
+    // ── Create MultisigConfirmation for each parsed signer ──
+    // Uses the already-parsed signatures from safe-protocol (matching Django).
+    {
+        let conf_repo = MultisigConfirmationRepo { pool: &state.db };
+        for parsed_sig in &parsed_signatures {
+            let sig_type: i16 = match parsed_sig.sig_type {
+                safe_protocol::signatures::SafeSignatureType::Contract => 0,
+                safe_protocol::signatures::SafeSignatureType::ApprovedHash => 1,
+                safe_protocol::signatures::SafeSignatureType::Eoa => 2,
+                safe_protocol::signatures::SafeSignatureType::EthSign => 3,
             };
+            let owner_bytes = parsed_sig.owner.as_slice();
+            let sig_data = parsed_sig.signature_bytes.as_ref();
 
-            let conf_repo = MultisigConfirmationRepo { pool: &state.db };
             if let Err(e) = conf_repo
-                .insert(&sender_bytes, &tx.safe_tx_hash, &sig_bytes, signature_type)
+                .insert(owner_bytes, &tx.safe_tx_hash, sig_data, sig_type)
                 .await
             {
                 tracing::warn!(
                     error = %e,
-                    "failed to create MultisigConfirmation for proposer"
+                    owner = %parsed_sig.owner,
+                    "failed to create MultisigConfirmation"
                 );
             }
         }
