@@ -585,6 +585,20 @@ pub async fn list_confirmations(
     (StatusCode::OK, Json(page)).into_response()
 }
 
+/// Deserialize a u64 from either a JSON number or a string (e.g. `6` or `"6"`).
+/// Django/DRF accepts both; the client gateway sends nonce as a string.
+fn deserialize_u64_or_string<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    match &v {
+        serde_json::Value::Number(n) => n.as_u64().ok_or_else(|| serde::de::Error::custom("invalid u64")),
+        serde_json::Value::String(s) => s.parse::<u64>().map_err(serde::de::Error::custom),
+        _ => Err(serde::de::Error::custom("expected number or string")),
+    }
+}
+
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProposeMultisigTxBody {
@@ -597,6 +611,7 @@ pub struct ProposeMultisigTxBody {
     pub base_gas: String,
     pub gas_price: String,
     pub refund_receiver: Option<String>,
+    #[serde(deserialize_with = "deserialize_u64_or_string")]
     pub nonce: u64,
     pub safe_tx_hash: String,
     pub sender: String,
