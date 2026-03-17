@@ -920,10 +920,12 @@ pub async fn all_transactions(
                     state.decoder.get_data_decoded(d, Some(&mtx.to))
                         .and_then(|dd| serde_json::to_value(dd).ok())
                 });
+                let mod_block = eth_tx_by_hash.get(&item.ethereum_tx_id)
+                    .and_then(|etx| etx.block_id);
                 results.push(AllTxItem::Module(ModuleTxWithTransfersResponse {
                     created: mtx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                     execution_date: mtx.created.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                    block_number: None,
+                    block_number: mod_block,
                     is_successful: !mtx.failed,
                     transaction_hash: Some(format!("0x{tx_hash_hex}")),
                     safe: to_checksum_hex(&mtx.safe),

@@ -28,11 +28,17 @@ pub struct SafeEventsIndexer {
 }
 
 impl SafeEventsIndexer {
-    /// Fetch all Safe-related event logs for the given Safe addresses in the
-    /// block range `[from_block, to_block]`.
+    /// Fetch all Safe-related event logs in the block range `[from_block, to_block]`.
+    ///
+    /// Matches Django's `IGNORE_ADDRESSES_ON_LOG_FILTER = True`: the `eth_getLogs`
+    /// call does NOT filter by address — it fetches ALL logs matching Safe event
+    /// topics, then the caller post-filters by known Safe / factory addresses.
+    ///
+    /// This prevents a race condition where a newly discovered Safe's events are
+    /// missed because its address wasn't in the filter when the batch was fetched.
     pub async fn find_safe_logs(
         &self,
-        safe_addresses: &[String],
+        _safe_addresses: &[String],
         from_block: u64,
         to_block: u64,
     ) -> Result<Vec<EthLog>, IndexerError> {
@@ -55,28 +61,22 @@ impl SafeEventsIndexer {
         let to_hex = block_to_hex(to_block);
         let topics = vec![serde_json::Value::Array(topic0_list)];
 
-        // Use chunked concurrent requests for large address sets
-        // (matches Python's gevent pool: 20 workers, 1000 addresses/chunk)
-        let logs = self
-            .client
-            .get_logs_chunked(
-                &from_hex,
-                &to_hex,
-                &topics,
-                safe_addresses,
-                500,  // chunk_size (smaller than ERC20: safe events has more topics per address)
-                5,    // max_concurrent (avoid rate limiting on paid RPCs)
-            )
-            .await?;
+        // No address filter — fetch ALL logs matching Safe event topics.
+        // This mirrors Django's IGNORE_ADDRESSES_ON_LOG_FILTER = True.
+        let filter = LogFilter {
+            from_block: from_hex,
+            to_block: to_hex,
+            address: vec![], // empty = no address filter (skip_serializing_if)
+            topics,
+        };
+        let logs = self.client.get_logs(&filter).await?;
 
         debug!(
             indexer = "SafeEvents",
             from = from_block,
             to = to_block,
-            safes = safe_addresses.len(),
             count = logs.len(),
-            chunks = (safe_addresses.len() + 999) / 1000,
-            "fetched Safe event logs"
+            "fetched Safe event logs (no address filter)"
         );
         Ok(logs)
     }
@@ -304,7 +304,14 @@ impl SafeEventsIndexer {
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
         let Some(itx_id) = internal_tx_id else {
-            // Already present — no need to insert InternalTxDecoded again.
+            // InternalTx already exists (ON CONFLICT DO NOTHING).
+            // This happens during re-scans or duplicate event delivery.
+            // Skip — InternalTxDecoded was either already inserted with the
+            // original InternalTx, or this is a genuinely duplicate event.
+            //
+            // If a re-scan needs to rebuild SafeStatus for Safes that had
+            // missed events, use the manual `--reprocess-safes` CLI command
+            // (equivalent to Django's `process_txs_again`).
             return Ok(());
         };
 

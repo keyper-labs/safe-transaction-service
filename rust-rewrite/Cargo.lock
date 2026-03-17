@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "api"
-version = "0.1.0"
+version = "0.5.5"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "common"
-version = "0.1.0"
+version = "0.5.5"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-json-abi",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "indexer"
-version = "0.1.0"
+version = "0.5.5"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-primitives",
@@ -3964,7 +3964,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "safe-protocol"
-version = "0.1.0"
+version = "0.5.5"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-primitives",
@@ -5915,7 +5915,7 @@ dependencies = [
 
 [[package]]
 name = "worker"
-version = "0.1.0"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "apalis",

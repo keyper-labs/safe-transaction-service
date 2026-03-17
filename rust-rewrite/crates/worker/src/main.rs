@@ -50,6 +50,10 @@ enum CliCommand {
     ReindexMasterCopies { from_block: u64 },
     /// `--reindex-erc20 --from-block <N>`
     ReindexErc20 { from_block: u64 },
+    /// `--reprocess-safes [--safe 0xABC...]`
+    /// Resets SafeStatus and marks events for reprocessing.
+    /// Equivalent to Django's `manage.py process_txs_again`.
+    ReprocessSafes { addresses: Vec<String> },
 }
 
 fn parse_args() -> anyhow::Result<CliCommand> {
@@ -65,7 +69,38 @@ fn parse_args() -> anyhow::Result<CliCommand> {
         return Ok(CliCommand::ReindexErc20 { from_block });
     }
 
+    if args.contains(&"--reprocess-safes".to_string()) {
+        let addresses = parse_safe_addresses(&args);
+        return Ok(CliCommand::ReprocessSafes { addresses });
+    }
+
     Ok(CliCommand::Worker)
+}
+
+/// Parse `--safe 0xABC --safe 0xDEF` arguments. If none given, returns empty
+/// (meaning: reprocess ALL Safes).
+fn parse_safe_addresses(args: &[String]) -> Vec<String> {
+    let mut addrs = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--safe" {
+            if let Some(addr) = args.get(i + 1) {
+                addrs.push(addr.clone());
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    addrs
+}
+
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 { return None; }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect()
 }
 
 fn parse_from_block(args: &[String]) -> anyhow::Result<u64> {
@@ -194,6 +229,54 @@ async fn main() -> anyhow::Result<()> {
             reindex_erc20_events(job, Data::new(state))
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        CliCommand::ReprocessSafes { addresses } => {
+            // Equivalent to Django's `manage.py process_txs_again`.
+            // Resets SafeStatus/SafeLastStatus and marks all InternalTxDecoded
+            // as unprocessed so the TxProcessor rebuilds the state chain.
+            if addresses.is_empty() {
+                tracing::info!("reprocess-safes: resetting ALL Safes");
+                let deleted_status = sqlx::query("DELETE FROM history_safestatus")
+                    .execute(&state.pool).await.context("delete safestatus")?;
+                let deleted_last = sqlx::query("DELETE FROM history_safelaststatus")
+                    .execute(&state.pool).await.context("delete safelaststatus")?;
+                let updated = sqlx::query("UPDATE history_internaltxdecoded SET processed = FALSE WHERE processed = TRUE")
+                    .execute(&state.pool).await.context("reset processed flags")?;
+                tracing::info!(
+                    safestatus_deleted = deleted_status.rows_affected(),
+                    safelaststatus_deleted = deleted_last.rows_affected(),
+                    decoded_reset = updated.rows_affected(),
+                    "reprocess-safes: ALL Safes reset. TxProcessor will rebuild on next cycle."
+                );
+            } else {
+                tracing::info!(count = addresses.len(), "reprocess-safes: resetting specific Safes");
+                for addr_str in &addresses {
+                    let addr_hex = addr_str.strip_prefix("0x").unwrap_or(addr_str);
+                    let addr_bytes = match hex_decode(addr_hex) {
+                        Some(b) if b.len() == 20 => b,
+                        _ => {
+                            tracing::error!(address = %addr_str, "invalid address, skipping");
+                            continue;
+                        }
+                    };
+
+                    let d1 = sqlx::query("DELETE FROM history_safestatus WHERE address = $1")
+                        .bind(&addr_bytes).execute(&state.pool).await.context("delete safestatus")?;
+                    let d2 = sqlx::query("DELETE FROM history_safelaststatus WHERE address = $1")
+                        .bind(&addr_bytes).execute(&state.pool).await.context("delete safelaststatus")?;
+                    let u = sqlx::query("UPDATE history_internaltxdecoded SET processed = FALSE WHERE safe_address = $1")
+                        .bind(&addr_bytes).execute(&state.pool).await.context("reset processed")?;
+
+                    tracing::info!(
+                        address = %addr_str,
+                        safestatus_deleted = d1.rows_affected(),
+                        safelaststatus_deleted = d2.rows_affected(),
+                        decoded_reset = u.rows_affected(),
+                        "reprocess-safes: Safe reset"
+                    );
+                }
+                tracing::info!("reprocess-safes: done. TxProcessor will rebuild on next cycle.");
+            }
         }
     }
 

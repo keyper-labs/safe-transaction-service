@@ -15,6 +15,7 @@ use indexer::indexers::erc20::Erc20EventsIndexer;
 use indexer::indexers::internal_tx::InternalTxIndexer;
 use indexer::indexers::safe_events::SafeEventsIndexer;
 use indexer::indexers::proxy_factory::ProxyFactoryIndexer;
+use indexer::indexers::events::{extract_proxy_from_creation, is_proxy_creation_topic};
 use indexer::provider::{RpcClient, parse_hex_u64};
 
 /// Shared state injected into every job handler via `Data<WorkerState>`.
@@ -286,8 +287,45 @@ pub async fn index_safe_events(
                 }
             }
 
+            // Post-filter: only process logs from known Safe or factory addresses.
+            // Since IGNORE_ADDRESSES_ON_LOG_FILTER=True (no address filter in eth_getLogs),
+            // we receive logs from ALL contracts matching Safe event topics. We must
+            // discard logs from non-Safe, non-factory addresses.
+            //
+            // ProxyCreation logs come from factory addresses and create new SafeContract
+            // entries. After processing a ProxyCreation log, the new Safe's address is
+            // added to known_safe_addrs so its events later in the same batch are processed.
+            let mut known_safe_addrs: std::collections::HashSet<String> = addresses
+                .iter()
+                .map(|a| a.to_lowercase())
+                .collect();
+
+            // DEBUG: log cache size and check for specific address
+            tracing::debug!(
+                known_addrs = known_safe_addrs.len(),
+                has_ee20 = known_safe_addrs.contains("0xee20ace3afc5f751b9c01dc43a24ce2cf669c812"),
+                "index_safe_events: post-filter built"
+            );
+
             let mut processed = 0usize;
+            let mut skipped = 0usize;
             for log in &logs {
+                let log_addr = log.address.to_lowercase();
+                let topic0 = log.topics.first().map(String::as_str).unwrap_or("");
+
+                // Always process ProxyCreation events (from factory addresses).
+                // After processing, the new Safe address will be added to the set.
+                let is_proxy_creation = is_proxy_creation_topic(topic0);
+
+                if !is_proxy_creation && !known_safe_addrs.contains(&log_addr) {
+                    // DEBUG: log first few skipped addresses to identify the pattern
+                    if skipped < 3 {
+                        tracing::debug!(log_addr, "index_safe_events: skipping unknown address");
+                    }
+                    skipped += 1;
+                    continue;
+                }
+
                 let bn = parse_hex_u64(&log.block_number).unwrap_or(0);
                 let ts = block_timestamps.get(&bn).copied().expect("block timestamp must be pre-fetched");
                 indexer
@@ -295,6 +333,16 @@ pub async fn index_safe_events(
                     .await
                     .map_err(|e| e.to_string())?;
                 processed += 1;
+
+                // If this was a ProxyCreation event, the new Safe's address was just
+                // inserted into history_safecontract. Add it to our known set so that
+                // events for this Safe later in the same batch are NOT skipped.
+                if is_proxy_creation {
+                    if let Some((proxy_bytes, _)) = extract_proxy_from_creation(log) {
+                        let proxy_hex = format!("0x{}", proxy_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                        known_safe_addrs.insert(proxy_hex);
+                    }
+                }
             }
 
             // Advance master copy tx_block_number to match scan progress.
@@ -333,7 +381,7 @@ pub async fn index_safe_events(
             config.save_adaptive_limit(&state.redis, &redis_key).await;
 
             let mode = if is_helping { "work-stealing" } else { "normal" };
-            tracing::info!(from, to, logs = logs.len(), processed, elapsed_ms, new_limit = config.block_process_limit, mode, "index_safe_events: completed scan");
+            tracing::info!(from, to, total_logs = logs.len(), processed, skipped, elapsed_ms, new_limit = config.block_process_limit, mode, "index_safe_events: completed scan");
             Ok(())
         }.await;
 

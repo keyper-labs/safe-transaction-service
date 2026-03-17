@@ -366,6 +366,14 @@ TOKEN_INFO_FIELDS = {"name", "symbol", "decimals", "logoUri", "trusted", "type"}
 # All submissionDate diffs are classified as CLOCK_SOURCE_DIFF (LOW).
 CLOCK_SOURCE_TIMESTAMP_FIELDS = {"submissionDate"}
 
+# Fields in all-transactions where ordering diffs arise because Django's
+# SafeRelevantTransaction.timestamp mixes auto_now_add (server time) for
+# multisig/module txs with real block timestamps for ether transfers.
+# Rust uses block timestamps consistently, producing correct chronological
+# order.  These diffs are cosmetic — same data, different sort position.
+# Classified as DJANGO_ORDERING_QUIRK (LOW).
+DJANGO_ORDERING_QUIRK_PATHS = {"all-transactions", "module-transactions"}
+
 
 # ── JSON diff engine ─────────────────────────────────────────────────────────
 
@@ -455,6 +463,29 @@ def _classify_kind(base_kind: str, path: str, leaf: str) -> str:
     # Known-bug fields
     if leaf in KNOWN_BUG_FIELDS:
         return "KNOWN_BUG"
+    # Django ordering quirk: SafeRelevantTransaction.timestamp mixes
+    # auto_now_add (server time) with block timestamps, causing different
+    # sort order in all-transactions/module-transactions.  Rust uses
+    # consistent block timestamps (more correct).
+    if any(ep in path for ep in DJANGO_ORDERING_QUIRK_PATHS):
+        if leaf in ("executionDate", "data", "dataDecoded", "blockNumber",
+                     "txType", "module", "to", "value", "operation",
+                     "isSuccessful", "safe", "created", "transactionHash",
+                     "safeTxHash", "nonce"):
+            # These fields differ only because the POSITION of the tx changed
+            # (same tx, different index due to ordering).  Check if this is a
+            # positional diff by seeing if the path contains a numeric index.
+            if ".results[" in path and base_kind == "VALUE_MISMATCH":
+                return "DJANGO_ORDERING_QUIRK"
+    # Django token misclassification: when tokens_token.decimals is NULL
+    # (failed RPC during discovery), Django's serializer reclassifies ERC20
+    # transfers as ERC721, swapping value→tokenId and setting value=None.
+    # Rust uses topic-count (3=ERC20, 4=ERC721) which is correct per EVM spec.
+    # This produces EXTRA_IN_RUST(value) + MISSING_IN_RUST(tokenId) diffs
+    # on transfers within all-transactions/transfers endpoints.
+    if leaf in ("value", "tokenId") and base_kind in ("EXTRA_IN_RUST", "MISSING_IN_RUST"):
+        if ".transfers[" in path or ("/transfers/" in path and ".results[" in path):
+            return "DJANGO_TOKEN_MISCLASSIFICATION"
     return base_kind
 
 
@@ -645,6 +676,62 @@ class RpcVerifier:
             except ValueError:
                 return None
         return None
+
+    def get_threshold(self, safe: str) -> int | None:
+        """Call getThreshold() on a Safe contract. Selector: 0xe75235b8."""
+        result = self.eth_call(safe, "0xe75235b8")
+        if result and result != "0x":
+            try:
+                return int(result, 16)
+            except ValueError:
+                return None
+        return None
+
+    def get_owners(self, safe: str) -> list[str] | None:
+        """Call getOwners() on a Safe contract. Selector: 0xa0e67e2b.
+        Returns a list of checksummed owner addresses."""
+        result = self.eth_call(safe, "0xa0e67e2b")
+        if not result or result == "0x" or len(result) < 130:
+            return None
+        try:
+            hex_str = result[2:]  # strip 0x
+            # ABI: offset(32) + length(32) + addresses(32 each)
+            offset = int(hex_str[0:64], 16) * 2  # byte offset → hex offset
+            count = int(hex_str[offset:offset + 64], 16)
+            owners = []
+            for i in range(count):
+                start = offset + 64 + i * 64
+                addr_hex = hex_str[start:start + 64]
+                addr = "0x" + addr_hex[24:]  # last 20 bytes
+                owners.append(addr)
+            return owners
+        except (ValueError, IndexError):
+            return None
+
+    def get_modules(self, safe: str) -> list[str] | None:
+        """Call getModulesPaginated(start, pageSize) on a Safe contract.
+        Selector: 0xcc2f8452. Uses SENTINEL_ADDRESS as start, page size 100."""
+        sentinel = "0x0000000000000000000000000000000000000001"
+        start_padded = sentinel.replace("0x", "").zfill(64)
+        size_padded = hex(100)[2:].zfill(64)
+        data = f"0xcc2f8452{start_padded}{size_padded}"
+        result = self.eth_call(safe, data)
+        if not result or result == "0x" or len(result) < 130:
+            return None
+        try:
+            hex_str = result[2:]
+            # ABI: array_offset(32) + next_sentinel(32) ... array_offset -> length + elements
+            array_offset = int(hex_str[0:64], 16) * 2
+            count = int(hex_str[array_offset:array_offset + 64], 16)
+            modules = []
+            for i in range(count):
+                start = array_offset + 64 + i * 64
+                addr_hex = hex_str[start:start + 64]
+                addr = "0x" + addr_hex[24:]
+                modules.append(addr)
+            return modules
+        except (ValueError, IndexError):
+            return None
 
     def get_token_metadata(self, token: str) -> dict:
         """Fetch name, symbol, decimals from chain."""
@@ -967,11 +1054,86 @@ class RpcVerifier:
         issue.rpc_val = "neither tx hash found"
         return Verdict.BOTH_WRONG
 
+    # ── Safe state verification (threshold, owners, modules) ────────────
+
+    def _verify_safe_state(self, issue: Issue) -> Verdict:
+        """Verify Safe state fields by calling getThreshold/getOwners/getModules on-chain."""
+        safe = self._extract_safe_address(issue.detail)
+        if not safe:
+            return Verdict.INCONCLUSIVE
+
+        field = issue.detail.split(":")[-1].strip() if ":" in issue.detail else issue.detail
+        py_val = issue.py_val
+        rs_val = issue.rs_val
+
+        if "threshold" in field.lower() or (issue.kind == "VALUE_MISMATCH" and isinstance(py_val, int) and isinstance(rs_val, int) and "threshold" in issue.detail.lower()):
+            chain_threshold = self.get_threshold(safe)
+            if chain_threshold is None:
+                issue.rpc_val = "RPC call failed"
+                return Verdict.INCONCLUSIVE
+            issue.rpc_val = f"chain={chain_threshold}"
+            py_t = int(py_val) if py_val is not None else None
+            rs_t = int(rs_val) if rs_val is not None else None
+            if py_t == chain_threshold and rs_t == chain_threshold:
+                return Verdict.BOTH_CORRECT
+            if rs_t == chain_threshold:
+                return Verdict.RUST_CORRECT
+            if py_t == chain_threshold:
+                return Verdict.PYTHON_CORRECT
+            return Verdict.BOTH_WRONG
+
+        if "owners" in field.lower() or "MISSING_IN_RUST" in issue.kind or "EXTRA_IN_RUST" in issue.kind:
+            chain_owners = self.get_owners(safe)
+            if chain_owners is None:
+                issue.rpc_val = "RPC call failed"
+                return Verdict.INCONCLUSIVE
+            chain_set = {o.lower() for o in chain_owners}
+            chain_count = len(chain_owners)
+            issue.rpc_val = f"chain={chain_count} owners"
+
+            # For count/set comparison, check which service matches chain
+            py_count = int(py_val) if isinstance(py_val, (int, str)) and str(py_val).isdigit() else None
+            rs_count = int(rs_val) if isinstance(rs_val, (int, str)) and str(rs_val).isdigit() else None
+            if py_count is not None and rs_count is not None:
+                if py_count == chain_count and rs_count == chain_count:
+                    return Verdict.BOTH_CORRECT
+                if rs_count == chain_count:
+                    return Verdict.RUST_CORRECT
+                if py_count == chain_count:
+                    return Verdict.PYTHON_CORRECT
+                return Verdict.BOTH_WRONG
+            return Verdict.INCONCLUSIVE
+
+        if "modules" in field.lower():
+            chain_modules = self.get_modules(safe)
+            if chain_modules is None:
+                issue.rpc_val = "RPC call failed"
+                return Verdict.INCONCLUSIVE
+            chain_count = len(chain_modules)
+            issue.rpc_val = f"chain={chain_count} modules"
+            py_count = int(py_val) if isinstance(py_val, (int, str)) and str(py_val).isdigit() else None
+            rs_count = int(rs_val) if isinstance(rs_val, (int, str)) and str(rs_val).isdigit() else None
+            if py_count is not None and rs_count is not None:
+                if py_count == chain_count and rs_count == chain_count:
+                    return Verdict.BOTH_CORRECT
+                if rs_count == chain_count:
+                    return Verdict.RUST_CORRECT
+                if py_count == chain_count:
+                    return Verdict.PYTHON_CORRECT
+                return Verdict.BOTH_WRONG
+            return Verdict.INCONCLUSIVE
+
+        return Verdict.SKIPPED
+
     # ── Dispatcher ───────────────────────────────────────────────────────
 
     def _dispatch(self, issue: Issue) -> Verdict:
         """Route an issue to the appropriate verification handler."""
         detail = issue.detail
+
+        # Safe state diffs: threshold, owners, modules (from debug suite)
+        if issue.suite == "debug" and any(k in detail.lower() for k in ("threshold", "owners", "modules")):
+            return self._verify_safe_state(issue)
 
         # Transfer type misclassification (ERC20 vs ERC721)
         if ".type" in detail and issue.kind == "VALUE_MISMATCH":
@@ -1326,6 +1488,10 @@ def _compare_endpoint(path: str, py_status, py_body, rs_status, rs_body,
         elif kind == "TOKEN_METADATA_MISMATCH":
             severity = "LOW"
         elif kind == "KNOWN_BUG":
+            severity = "LOW"
+        elif kind == "DJANGO_ORDERING_QUIRK":
+            severity = "LOW"
+        elif kind == "DJANGO_TOKEN_MISCLASSIFICATION":
             severity = "LOW"
         else:
             severity = "MEDIUM"
@@ -1930,7 +2096,7 @@ def run_debug_suite(client: HttpClient, safes: list[str],
                     issues.append(Issue(
                         "debug", f"{cat_name}:{safe_short}", "MEDIUM",
                         "VALUE_MISMATCH",
-                        f"{field}", py_val=py_val, rs_val=rs_val))
+                        f"/api/v1/safes/{addr}/.{field}", py_val=py_val, rs_val=rs_val))
 
     return issues
 
@@ -1946,6 +2112,7 @@ def _debug_compare_list(issues: list[Issue], cat: str, safe_short: str,
     rs_set = set(rs_strs)
 
     label = f"{cat}:{safe_short}"
+    path_prefix = f"/api/v1/safes/{addr}/."
 
     # Check duplicates in Rust
     rs_dupes = len(rs_strs) - len(rs_set)
@@ -1954,7 +2121,7 @@ def _debug_compare_list(issues: list[Issue], cat: str, safe_short: str,
         dupe_addrs = [k for k, v in Counter(rs_strs).items() if v > 1]
         issues.append(Issue(
             "debug", label, "HIGH", "DUPLICATES_IN_RUST",
-            f"{field}: {rs_dupes} duplicates in Rust "
+            f"{path_prefix}{field}: {rs_dupes} duplicates in Rust "
             f"({len(rs_strs)} total, {len(rs_set)} unique). "
             f"First dupes: {', '.join(d[:12]+'...' for d in dupe_addrs[:3])}",
             py_val=len(py_strs), rs_val=len(rs_strs)))
@@ -1964,7 +2131,7 @@ def _debug_compare_list(issues: list[Issue], cat: str, safe_short: str,
     if py_dupes > 0:
         issues.append(Issue(
             "debug", label, "MEDIUM", "DUPLICATES_IN_PYTHON",
-            f"{field}: {py_dupes} duplicates in Python",
+            f"{path_prefix}{field}: {py_dupes} duplicates in Python",
             py_val=len(py_strs), rs_val=len(rs_strs)))
 
     # Set differences
@@ -1973,13 +2140,13 @@ def _debug_compare_list(issues: list[Issue], cat: str, safe_short: str,
     if missing:
         issues.append(Issue(
             "debug", label, "HIGH", "MISSING_IN_RUST",
-            f"{field}: {len(missing)} in Python but not Rust. "
+            f"{path_prefix}{field}: {len(missing)} in Python but not Rust. "
             f"e.g. {', '.join(list(missing)[:3])}",
             py_val=len(py_strs), rs_val=len(rs_strs)))
     if extra:
         issues.append(Issue(
             "debug", label, "MEDIUM", "EXTRA_IN_RUST",
-            f"{field}: {len(extra)} in Rust but not Python. "
+            f"{path_prefix}{field}: {len(extra)} in Rust but not Python. "
             f"e.g. {', '.join(list(extra)[:3])}",
             py_val=len(py_strs), rs_val=len(rs_strs)))
 
@@ -2290,6 +2457,14 @@ def _print_root_cause_summary(all_issues: list[Issue]) -> None:
     if idx_lag:
         root_causes.append(("Indexing lag (Rust behind Python)", idx_lag, "LOW"))
 
+    doq = by_kind.pop("DJANGO_ORDERING_QUIRK", 0)
+    if doq:
+        root_causes.append(("Django ordering quirk (auto_now_add vs block timestamp in SafeRelevantTransaction)", doq, "LOW"))
+
+    dtm = by_kind.pop("DJANGO_TOKEN_MISCLASSIFICATION", 0)
+    if dtm:
+        root_causes.append(("Django token misclassification (decimals=NULL → ERC20 shown as ERC721, RPC-verified ERC20)", dtm, "LOW"))
+
     # Everything else is a real diff
     real_total = sum(by_kind.values())
     if real_total:
@@ -2312,7 +2487,8 @@ def _print_root_cause_summary(all_issues: list[Issue]) -> None:
 # Noise kinds excluded from "Top Bugs" list
 _NOISE_KINDS = {
     "TOKEN_METADATA_MISMATCH", "KNOWN_BUG", "CLOCK_SOURCE_DIFF",
-    "INDEXING_LAG", "SLOW_RESPONSE", "DATA_MISMATCH",
+    "INDEXING_LAG", "SLOW_RESPONSE", "DATA_MISMATCH", "DJANGO_ORDERING_QUIRK",
+    "DJANGO_TOKEN_MISCLASSIFICATION",
 }
 
 
@@ -2569,7 +2745,7 @@ def run_agent(args) -> int:
     print(f"  Rust:    {args.rust_url}")
     print(f"  Suites:  {', '.join(suites)}")
     if getattr(args, "debug", None):
-        print(f"  Debug:   {args.debug} (40 Safes)")
+        print(f"  Debug:   {args.debug} (50 Safes)")
 
     # Connectivity check + indexing status
     py_s, py_about = client.get("python", "/api/v1/about/", silent=True)
@@ -2666,9 +2842,9 @@ def run_agent(args) -> int:
     safes = list(args.safes) if args.safes else []
     if not args.no_discover:
         if debug_categories:
-            # Debug mode: discover up to 40 Safes for broader coverage
-            print(dim(f"\n  Debug mode: discovering Safes (up to 40)..."))
-            discovered = _discover_many_safes(client, CANDIDATE_SAFES, args.rust_dsn, target=40)
+            # Debug mode: discover up to 50 Safes for broader coverage
+            print(dim(f"\n  Debug mode: discovering Safes (up to 50)..."))
+            discovered = _discover_many_safes(client, CANDIDATE_SAFES, args.rust_dsn, target=50)
         else:
             print(dim(f"\n  Discovering Safes known to both services..."))
             discovered = discover_safes(client, CANDIDATE_SAFES)

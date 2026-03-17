@@ -85,6 +85,17 @@ ship:
 	kubectl rollout status statefulset/worker -n $(NAMESPACE) --timeout=300s
 	@echo "Ship complete: $(DIGEST)"
 
+# ── Reprocess (equivalent to Django's manage.py process_txs_again) ─────────────
+
+reprocess-all:
+	@echo "Resetting ALL Safes for reprocessing..."
+	kubectl exec -n $(NAMESPACE) pod/worker-0 -- worker --reprocess-safes
+	@echo "Done. TxProcessor will rebuild SafeStatus on next cycle."
+
+reprocess-safe:
+	@test -n "$(SAFE)" || (echo "Usage: make reprocess-safe SAFE=0xABC..."; exit 1)
+	kubectl exec -n $(NAMESPACE) pod/worker-0 -- worker --reprocess-safes --safe $(SAFE)
+
 # ── Observability ──────────────────────────────────────────────────────────────
 
 status:
