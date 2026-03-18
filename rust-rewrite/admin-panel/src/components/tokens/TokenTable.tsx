@@ -3,6 +3,7 @@ import { Coins } from 'lucide-react'
 import Address from '../shared/Address'
 import EmptyState from '../shared/EmptyState'
 import ErrorState from '../shared/ErrorState'
+import Highlight from '../shared/Highlight'
 import TokenFlagToggle from './TokenFlagToggle'
 import TokenBulkActions from './TokenBulkActions'
 import { useTokens } from '../../api/tokens'
@@ -132,10 +133,10 @@ export default function TokenTable() {
         />
       ) : (
         <>
-          <div className="bg-surface rounded-lg border border-primary/10 overflow-hidden mt-3">
+          <div className="bg-surface rounded-lg border border-primary/10 overflow-auto max-h-[70vh] mt-3">
             <table className="w-full">
               <thead>
-                <tr className="bg-surface-alt">
+                <tr className="bg-surface-alt sticky top-0 z-10">
                   <th className="px-4 py-2 text-left w-10">
                     <input
                       type="checkbox"
@@ -167,10 +168,10 @@ export default function TokenTable() {
                       <Address value={token.address} />
                     </td>
                     <td className="px-4 py-3 text-sm border-t border-primary/10 text-text">
-                      {token.name}
+                      <Highlight text={token.name} query={debouncedSearch} />
                     </td>
-                    <td className="px-4 py-3 text-sm border-t border-primary/10 text-text-secondary font-mono">
-                      {token.symbol}
+                    <td className="px-4 py-3 text-sm border-t border-primary/10 text-text-secondary">
+                      <Highlight text={token.symbol} query={debouncedSearch} />
                     </td>
                     <td className="px-4 py-3 text-sm border-t border-primary/10 text-text-secondary text-right font-mono">
                       {token.decimals}

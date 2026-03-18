@@ -1,57 +1,58 @@
-import type { IndexerStatus, JobsResponse } from '../../api/jobs'
+import type { JobsResponse } from '../../api/jobs'
 import type { RpcInfo } from '../../api/diagnostics'
 import { formatNumber, formatBlock } from '../../lib/utils'
+import { getStatusColor, statusBadge } from '../../lib/indexerStatus'
 
 interface SystemOverviewProps {
   jobs: JobsResponse
   rpc?: RpcInfo | null
+  showOnlyUnhealthy?: boolean
 }
 
-function statusColor(behind: number): string {
-  if (behind === 0) return 'text-success'
-  if (behind <= 100) return 'text-warning'
-  return 'text-danger'
-}
+export default function SystemOverview({ jobs, rpc, showOnlyUnhealthy }: SystemOverviewProps) {
+  const visibleIndexers = showOnlyUnhealthy
+    ? jobs.indexers.filter((indexer) => indexer.behind > 0)
+    : jobs.indexers
 
-function statusLabel(status: IndexerStatus['status']): string {
-  switch (status) {
-    case 'synced': return 'Synced'
-    case 'behind': return 'Behind'
-    case 'stalled': return 'Stalled'
-  }
-}
-
-export default function SystemOverview({ jobs, rpc }: SystemOverviewProps) {
   return (
     <div className="space-y-6">
       {/* Indexers Table */}
-      <section>
-        <h2 className="text-xs font-medium uppercase text-text-secondary mb-2">Indexers</h2>
-        <div className="bg-surface rounded-lg border border-primary/10">
-          <table className="w-full">
-            <thead>
-              <tr className="bg-surface-alt">
-                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Name</th>
-                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Block</th>
-                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Status</th>
-                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Behind</th>
-              </tr>
-            </thead>
-            <tbody>
-              {jobs.indexers.map((indexer) => (
-                <tr key={indexer.name} className="border-t border-primary/10 hover:bg-primary/5 transition-colors">
-                  <td className="px-4 py-3 text-sm">{indexer.name}</td>
-                  <td className="px-4 py-3 text-sm text-right font-mono">{formatBlock(indexer.currentBlock)}</td>
-                  <td className="px-4 py-3 text-sm">{statusLabel(indexer.status)}</td>
-                  <td className={`px-4 py-3 text-sm text-right font-mono ${statusColor(indexer.behind)}`}>
-                    {formatNumber(indexer.behind)}
-                  </td>
+      {visibleIndexers.length > 0 && (
+        <section>
+          <h2 className="text-xs font-medium uppercase text-text-secondary mb-2">Indexers</h2>
+          <div className="bg-surface rounded-lg border border-primary/10">
+            <table className="w-full">
+              <thead>
+                <tr className="bg-surface-alt">
+                  <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Name</th>
+                  <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Block</th>
+                  <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Status</th>
+                  <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Behind</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
+              </thead>
+              <tbody>
+                {visibleIndexers.map((indexer) => {
+                  const badge = statusBadge(indexer.status)
+                  return (
+                    <tr key={indexer.name} className="border-t border-primary/10 hover:bg-primary/5 transition-colors">
+                      <td className="px-4 py-3 text-sm">{indexer.name}</td>
+                      <td className="px-4 py-3 text-sm text-right font-mono">{formatBlock(indexer.currentBlock)}</td>
+                      <td className="px-4 py-3 text-sm">
+                        <span className={`inline-flex items-center rounded px-2 py-0.5 text-xs font-medium ${badge.bg}`}>
+                          {badge.label}
+                        </span>
+                      </td>
+                      <td className={`px-4 py-3 text-sm text-right font-mono ${getStatusColor(indexer.behind)}`}>
+                        {formatNumber(indexer.behind)}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* Database Counts */}
       <section>

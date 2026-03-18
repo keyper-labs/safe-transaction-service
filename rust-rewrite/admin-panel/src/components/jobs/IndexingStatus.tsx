@@ -1,24 +1,7 @@
 import { useJobs } from '../../api/jobs'
-import type { IndexerStatus } from '../../api/jobs'
 import { formatNumber } from '../../lib/utils'
+import { getStatusColor, statusBadge } from '../../lib/indexerStatus'
 import ErrorState from '../shared/ErrorState'
-
-function behindColor(behind: number): string {
-  if (behind === 0) return 'text-success'
-  if (behind <= 100) return 'text-warning'
-  return 'text-danger'
-}
-
-function statusBadge(status: IndexerStatus['status']) {
-  switch (status) {
-    case 'synced':
-      return <span className="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium bg-success/10 text-success">Synced</span>
-    case 'behind':
-      return <span className="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium bg-warning/10 text-warning">Behind</span>
-    case 'stalled':
-      return <span className="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium bg-danger/10 text-danger">Stalled</span>
-  }
-}
 
 export default function IndexingStatus() {
   const { data, error, refetch, isLoading } = useJobs(10_000)
@@ -54,16 +37,23 @@ export default function IndexingStatus() {
                   <td className="px-4 py-3 border-t border-primary/10"><div className="h-4 w-12 bg-surface-alt rounded animate-pulse ml-auto" /></td>
                 </tr>
               ))
-            ) : data?.indexers.map((indexer) => (
-              <tr key={indexer.name} className="hover:bg-primary/5 transition-colors">
-                <td className="px-4 py-3 text-sm border-t border-primary/10">{indexer.name}</td>
-                <td className="px-4 py-3 text-sm font-mono border-t border-primary/10">{formatNumber(indexer.currentBlock)}</td>
-                <td className="px-4 py-3 border-t border-primary/10">{statusBadge(indexer.status)}</td>
-                <td className={`px-4 py-3 text-sm font-mono text-right border-t border-primary/10 ${behindColor(indexer.behind)}`}>
-                  {formatNumber(indexer.behind)}
-                </td>
-              </tr>
-            ))}
+            ) : data?.indexers.map((indexer) => {
+              const badge = statusBadge(indexer.status)
+              return (
+                <tr key={indexer.name} className="hover:bg-primary/5 transition-colors">
+                  <td className="px-4 py-3 text-sm border-t border-primary/10">{indexer.name}</td>
+                  <td className="px-4 py-3 text-sm font-mono border-t border-primary/10">{formatNumber(indexer.currentBlock)}</td>
+                  <td className="px-4 py-3 border-t border-primary/10">
+                    <span className={`inline-flex items-center rounded px-2 py-0.5 text-xs font-medium ${badge.bg}`}>
+                      {badge.label}
+                    </span>
+                  </td>
+                  <td className={`px-4 py-3 text-sm font-mono text-right border-t border-primary/10 ${getStatusColor(indexer.behind)}`}>
+                    {formatNumber(indexer.behind)}
+                  </td>
+                </tr>
+              )
+            })}
           </tbody>
         </table>
       </div>

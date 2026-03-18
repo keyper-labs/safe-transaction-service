@@ -4,6 +4,7 @@ import { Loader2 } from 'lucide-react'
 import { useAuth } from '../hooks/useAuth'
 import { adminFetch, getApiBaseUrl, ApiError } from '../api/client'
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts'
+import EnvironmentBadge from '../components/shared/EnvironmentBadge'
 
 export default function Login() {
   const [apiKey, setApiKey] = useState('')
@@ -60,8 +61,11 @@ export default function Login() {
     <div className="flex items-center justify-center min-h-screen bg-background">
       <div className="w-full max-w-sm">
         <div className="text-center mb-8">
-          <h1 className="text-lg font-bold text-primary mb-1">Palmera</h1>
+          <h1 className="text-2xl font-bold text-primary mb-1">Palmera</h1>
           <p className="text-sm text-text-secondary">Safe TX Admin</p>
+          <div className="mt-2">
+            <EnvironmentBadge />
+          </div>
         </div>
 
         <div className="bg-surface border border-primary/10 rounded-lg p-6">
@@ -118,7 +122,10 @@ export default function Login() {
           </button>
         </div>
 
-        <p className="text-xs text-text-secondary text-center mt-4">
+        <p className="text-xs text-text-secondary text-center mt-4 font-mono truncate">
+          {apiUrl || getApiBaseUrl() || window.location.origin}
+        </p>
+        <p className="text-xs text-text-secondary text-center mt-1">
           Press Ctrl+Enter to submit
         </p>
       </div>

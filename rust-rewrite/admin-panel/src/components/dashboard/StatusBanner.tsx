@@ -1,19 +1,14 @@
+import { Link } from 'react-router-dom'
 import type { IndexerStatus } from '../../api/jobs'
 import StatusDot from '../shared/StatusDot'
-import { formatNumber } from '../../lib/utils'
+import { formatNumber, formatBlock } from '../../lib/utils'
+import { getOverallStatus } from '../../lib/indexerStatus'
 
 interface StatusBannerProps {
   indexers: IndexerStatus[]
   safes: number
   chainHead: number
-}
-
-type OverallStatus = 'green' | 'yellow' | 'red'
-
-function getOverallStatus(indexers: IndexerStatus[]): OverallStatus {
-  if (indexers.some((i) => i.behind > 10_000 || i.status === 'stalled')) return 'red'
-  if (indexers.some((i) => i.behind > 100 || i.status === 'behind')) return 'yellow'
-  return 'green'
+  transactionCount: number
 }
 
 const statusConfig = {
@@ -34,7 +29,7 @@ const statusConfig = {
   },
 }
 
-export default function StatusBanner({ indexers, safes, chainHead }: StatusBannerProps) {
+export default function StatusBanner({ indexers, safes, chainHead, transactionCount }: StatusBannerProps) {
   const status = getOverallStatus(indexers)
   const config = statusConfig[status]
   const behindIndexers = indexers.filter((i) => i.behind > 0)
@@ -46,15 +41,19 @@ export default function StatusBanner({ indexers, safes, chainHead }: StatusBanne
         <span className="text-sm font-medium text-text">{config.label}</span>
       </div>
       <p className="text-sm text-text-secondary mt-1">
-        Synced to block {formatNumber(chainHead)} &middot; {formatNumber(safes)} Safes
+        {formatNumber(safes)} Safes &middot; {formatNumber(transactionCount)} txs &middot; Block {formatBlock(chainHead, true)}
       </p>
 
       {status !== 'green' && behindIndexers.length > 0 && (
         <div className="mt-2 space-y-1">
           {behindIndexers.map((i) => (
-            <p key={i.name} className="text-xs text-text-secondary">
+            <Link
+              key={i.name}
+              to={`/jobs?reindex=${i.name}`}
+              className="block text-xs text-text-secondary hover:text-primary hover:underline"
+            >
               {i.name}: {formatNumber(i.behind)} blocks behind
-            </p>
+            </Link>
           ))}
         </div>
       )}

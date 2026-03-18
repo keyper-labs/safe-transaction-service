@@ -1,5 +1,7 @@
+import { Link } from 'react-router-dom'
 import { useJobs } from '../api/jobs'
 import { useRpcInfo, useRecentErrors } from '../api/diagnostics'
+import { getOverallStatus } from '../lib/indexerStatus'
 import StatusBanner from '../components/dashboard/StatusBanner'
 import SystemOverview from '../components/dashboard/SystemOverview'
 import ErrorState from '../components/shared/ErrorState'
@@ -43,7 +45,12 @@ function RecentErrorsFeed() {
               className="px-4 py-2.5 border-b border-primary/10 last:border-b-0 hover:bg-danger/5 transition-colors"
             >
               <div className="flex items-center justify-between mb-1">
-                <span className="text-xs font-mono text-danger">{err.jobName}</span>
+                <Link
+                  to="/system?tab=worker"
+                  className="text-xs text-danger hover:text-primary hover:underline"
+                >
+                  {err.jobName}
+                </Link>
                 <span className="text-xs text-text-secondary">{timeSince(err.timestamp)}</span>
               </div>
               <p className="text-xs text-text-secondary leading-relaxed truncate" title={err.error}>
@@ -85,6 +92,8 @@ export default function Dashboard() {
     ? Math.max(...jobs.data.indexers.map((i) => i.chainHead))
     : 0
 
+  const overallStatus = getOverallStatus(jobs.data.indexers)
+
   return (
     <div>
       <h1 className="text-lg font-bold text-text mb-6">Dashboard</h1>
@@ -93,14 +102,26 @@ export default function Dashboard() {
         indexers={jobs.data.indexers}
         safes={jobs.data.counts.safes}
         chainHead={chainHead}
+        transactionCount={jobs.data.counts.transactions}
       />
 
-      <SystemOverview
-        jobs={jobs.data}
-        rpc={rpc.data}
-      />
+      {overallStatus === 'green' ? (
+        <>
+          <RecentErrorsFeed />
+        </>
+      ) : (
+        <>
+          <RecentErrorsFeed />
 
-      <RecentErrorsFeed />
+          <div className="mt-6">
+            <SystemOverview
+              jobs={jobs.data}
+              rpc={rpc.data}
+              showOnlyUnhealthy
+            />
+          </div>
+        </>
+      )}
     </div>
   )
 }

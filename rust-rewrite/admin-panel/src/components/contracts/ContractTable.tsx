@@ -3,6 +3,7 @@ import { Pencil, Trash2, FileCode2 } from 'lucide-react'
 import Address from '../shared/Address'
 import EmptyState from '../shared/EmptyState'
 import ErrorState from '../shared/ErrorState'
+import Highlight from '../shared/Highlight'
 import ConfirmDialog from '../shared/ConfirmDialog'
 import { useContracts, useDeleteContract } from '../../api/contracts'
 import type { Contract } from '../../api/contracts'
@@ -68,10 +69,10 @@ export default function ContractTable({ onEdit, onAdd }: ContractTableProps) {
         />
       ) : (
         <>
-          <div className="bg-surface rounded-lg border border-primary/10 overflow-hidden">
+          <div className="bg-surface rounded-lg border border-primary/10 overflow-auto max-h-[70vh]">
             <table className="w-full">
               <thead>
-                <tr className="bg-surface-alt">
+                <tr className="bg-surface-alt sticky top-0 z-10">
                   <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Address</th>
                   <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Name</th>
                   <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-center">ABI</th>
@@ -86,13 +87,13 @@ export default function ContractTable({ onEdit, onAdd }: ContractTableProps) {
                       <Address value={contract.address} />
                     </td>
                     <td className="px-4 py-3 text-sm border-t border-primary/10 text-text">
-                      {contract.name}
+                      <Highlight text={contract.name} query={search} />
                     </td>
                     <td className="px-4 py-3 text-sm border-t border-primary/10">
                       {contract.contractAbi ? (
-                        <span className="inline-flex items-center gap-1.5 bg-primary/10 text-primary px-2 py-0.5 rounded text-xs font-mono">
+                        <span className="inline-flex items-center gap-1.5 bg-primary/10 text-primary px-2 py-0.5 rounded text-xs">
                           <span className="inline-block w-1.5 h-1.5 rounded-full bg-primary" />
-                          #{contract.contractAbi.id} {contract.contractAbi.description}
+                          <span className="font-mono">#{contract.contractAbi.id}</span> {contract.contractAbi.description}
                         </span>
                       ) : (
                         <span className="text-text-secondary text-xs">No ABI</span>

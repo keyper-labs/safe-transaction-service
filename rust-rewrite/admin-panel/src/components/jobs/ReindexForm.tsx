@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { CheckCircle, XCircle, Loader2 } from 'lucide-react'
 import { useReindexSafeEvents, useReindexErc20 } from '../../api/jobs'
 import { addOperation } from './OperationLog'
@@ -10,10 +10,21 @@ interface ReindexRowProps {
   onSubmit: (block: number) => void
   isPending: boolean
   feedback: FeedbackState
+  highlight?: boolean
+  initialBlock?: number
 }
 
-function ReindexRow({ label, onSubmit, isPending, feedback }: ReindexRowProps) {
-  const [value, setValue] = useState('')
+function ReindexRow({ label, onSubmit, isPending, feedback, highlight, initialBlock }: ReindexRowProps) {
+  const [value, setValue] = useState(initialBlock !== undefined ? String(initialBlock) : '')
+  const [showRing, setShowRing] = useState(highlight ?? false)
+
+  useEffect(() => {
+    if (highlight) {
+      setShowRing(true)
+      const timer = setTimeout(() => setShowRing(false), 3000)
+      return () => clearTimeout(timer)
+    }
+  }, [highlight])
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
@@ -23,7 +34,7 @@ function ReindexRow({ label, onSubmit, isPending, feedback }: ReindexRowProps) {
   }
 
   return (
-    <div className="space-y-2">
+    <div className={`space-y-2 rounded-lg p-2 transition-all ${showRing ? 'ring-2 ring-primary/30' : ''}`}>
       <form onSubmit={handleSubmit} className="flex items-center gap-3">
         <label className="text-sm text-text-secondary w-44 shrink-0">{label} from block:</label>
         <input
@@ -59,7 +70,12 @@ function ReindexRow({ label, onSubmit, isPending, feedback }: ReindexRowProps) {
   )
 }
 
-export default function ReindexForm() {
+interface ReindexFormProps {
+  highlightType?: string
+  initialBlock?: number
+}
+
+export default function ReindexForm({ highlightType, initialBlock }: ReindexFormProps) {
   const safeEvents = useReindexSafeEvents()
   const erc20 = useReindexErc20()
   const [seFeedback, setSeFeedback] = useState<FeedbackState>(null)
@@ -97,12 +113,29 @@ export default function ReindexForm() {
     })
   }
 
+  const isSafeEventsHighlight = highlightType?.toLowerCase().includes('safe')
+  const isErc20Highlight = highlightType?.toLowerCase().includes('erc20') || highlightType?.toLowerCase().includes('erc-20')
+
   return (
     <div>
       <h2 className="text-sm font-bold text-text mb-3">Reindex</h2>
       <div className="space-y-3">
-        <ReindexRow label="SafeEvents" onSubmit={handleSafeEvents} isPending={safeEvents.isPending} feedback={seFeedback} />
-        <ReindexRow label="ERC20" onSubmit={handleErc20} isPending={erc20.isPending} feedback={erc20Feedback} />
+        <ReindexRow
+          label="SafeEvents"
+          onSubmit={handleSafeEvents}
+          isPending={safeEvents.isPending}
+          feedback={seFeedback}
+          highlight={isSafeEventsHighlight}
+          initialBlock={isSafeEventsHighlight ? initialBlock : undefined}
+        />
+        <ReindexRow
+          label="ERC20"
+          onSubmit={handleErc20}
+          isPending={erc20.isPending}
+          feedback={erc20Feedback}
+          highlight={isErc20Highlight}
+          initialBlock={isErc20Highlight ? initialBlock : undefined}
+        />
       </div>
     </div>
   )

@@ -1,6 +1,7 @@
 import { Lock } from 'lucide-react'
 import { getChainId } from '../../api/client'
 import { useAuth } from '../../hooks/useAuth'
+import EnvironmentBadge from '../shared/EnvironmentBadge'
 
 export default function Header() {
   const { logout } = useAuth()
@@ -14,6 +15,7 @@ export default function Header() {
         <span className="bg-primary/10 text-primary text-xs rounded px-2 py-0.5">
           Chain {chainId}
         </span>
+        <EnvironmentBadge />
       </div>
 
       <button

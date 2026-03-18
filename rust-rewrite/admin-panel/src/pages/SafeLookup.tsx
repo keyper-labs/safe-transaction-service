@@ -1,13 +1,27 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { Search, AlertTriangle } from 'lucide-react'
 import { useSafeLookup } from '../api/safeLookup'
 import Address from '../components/shared/Address'
 import AddressInput, { ETH_ADDRESS_REGEX } from '../components/shared/AddressInput'
+import KeyValue from '../components/shared/KeyValue'
+import StatCard from '../components/shared/StatCard'
 import { formatNumber, formatDate } from '../lib/utils'
 
 export default function SafeLookup() {
-  const [input, setInput] = useState('')
-  const [searchAddress, setSearchAddress] = useState<string | null>(null)
+  const [searchParams] = useSearchParams()
+  const addressParam = searchParams.get('address')
+  const [input, setInput] = useState(addressParam ?? '')
+  const [searchAddress, setSearchAddress] = useState<string | null>(
+    addressParam && ETH_ADDRESS_REGEX.test(addressParam) ? addressParam : null,
+  )
+
+  useEffect(() => {
+    if (addressParam && ETH_ADDRESS_REGEX.test(addressParam)) {
+      setInput(addressParam)
+      setSearchAddress(addressParam)
+    }
+  }, [addressParam])
 
   const isValidAddress = ETH_ADDRESS_REGEX.test(input)
 
@@ -71,11 +85,11 @@ export default function SafeLookup() {
           {data.status && (
             <div>
               <h2 className="text-sm font-bold text-text mb-3">Current Status</h2>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
-                <StatCard label="Nonce" value={formatNumber(data.status.nonce)} />
-                <StatCard label="Threshold" value={`${data.status.threshold} of ${data.status.owners.length}`} />
-                <StatCard label="Owners" value={String(data.status.owners.length)} />
-                <StatCard label="Modules" value={String(data.status.modules.length)} />
+              <div className="grid grid-cols-2 gap-y-2 gap-x-6 mb-4">
+                <KeyValue label="Nonce" value={formatNumber(data.status.nonce)} mono />
+                <KeyValue label="Threshold" value={`${data.status.threshold} of ${data.status.owners.length}`} />
+                <KeyValue label="Owners" value={String(data.status.owners.length)} />
+                <KeyValue label="Modules" value={String(data.status.modules.length)} />
               </div>
 
               {/* Master copy */}
@@ -202,15 +216,6 @@ export default function SafeLookup() {
           </p>
         </div>
       )}
-    </div>
-  )
-}
-
-function StatCard({ label, value, color }: { label: string; value: string; color?: string }) {
-  return (
-    <div className="bg-surface border border-primary/10 rounded-lg p-3">
-      <p className="text-xs text-text-secondary uppercase">{label}</p>
-      <p className={`text-lg font-bold font-mono mt-1 ${color ?? 'text-text'}`}>{value}</p>
     </div>
   )
 }
