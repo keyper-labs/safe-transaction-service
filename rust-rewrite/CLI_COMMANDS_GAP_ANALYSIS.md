@@ -9,8 +9,9 @@ The Rust worker binary exposes CLI subcommands via `--flag` arguments.
 
 | Status | Count | Description |
 |--------|-------|-------------|
-| Migrated | 6 | Fully functional Rust equivalent exists |
-| Not Migrated | 12 | No Rust equivalent yet |
+| Migrated | 10 | Fully functional Rust equivalent exists |
+| Partial | 1 | `fix_ethereum_txs` partially covered by `--backfill-ethereum-tx` |
+| Not Migrated | 7 | No Rust equivalent yet |
 | **Total** | **18** | |
 
 ---
@@ -89,15 +90,15 @@ These are feature gaps within already-migrated commands:
 | `reindex_erc20` | history | **MIGRATED** | `--reindex-erc20` | `POST /admin/jobs/reindex-erc20` | — |
 | `process_txs_again` | history | **MIGRATED** | `--reprocess-safes` | `POST /admin/jobs/reprocess-safes` | — |
 | — (Rust-only) | history | **MIGRATED** | `--backfill-ethereum-tx` | `POST /admin/jobs/backfill-ethereum-tx` | — |
+| `validate_tx_integrity` | history | **MIGRATED** | `--validate-tx-integrity` | — | — |
+| `bind_confirmations` | history | **MIGRATED** | `--bind-confirmations` | — | — |
+| `add_token` | tokens | **MIGRATED** | `--add-token 0xABC...` | `POST /admin/tokens` | — |
+| `export_multisig_tx_data` | history | **MIGRATED** | `--export-multisig-tx` | — | — |
 | `decode_txs_again` | history | NOT MIGRATED | — | — | HIGH |
-| `validate_tx_integrity` | history | NOT MIGRATED | — | — | HIGH |
-| `bind_confirmations` | history | NOT MIGRATED | — | — | MEDIUM |
 | `index_erc20` | history | NOT MIGRATED | — | — | MEDIUM |
-| `add_token` | tokens | NOT MIGRATED | — | `POST /admin/tokens` | MEDIUM |
 | `setup_safe_contracts` | contracts | NOT MIGRATED | — | — | MEDIUM |
 | `fix_ethereum_logs` | history | NOT MIGRATED | — | — | LOW |
 | `fix_ethereum_txs` | history | PARTIAL | `--backfill-ethereum-tx` | `POST /admin/jobs/backfill-ethereum-tx` | LOW |
-| `export_multisig_tx_data` | history | NOT MIGRATED | — | — | LOW |
 | `send_slack_notification` | history | NOT MIGRATED | — | — | LOW |
 | `reindex_4337` | acct_abstraction | NOT MIGRATED | — | — | LOW |
 | `update_tokens_from_coinmarketcap` | tokens | NOT MIGRATED | — | — | LOW |
@@ -142,6 +143,20 @@ worker --check-index-problems                                        # dry run
 worker --check-index-problems --fix                                  # fix mismatches
 worker --check-index-problems --fix --batch-size 1000                # custom batch
 worker --check-index-problems --report-rpc-failures                  # verbose
+
+# Link orphaned confirmations to their multisig transactions
+worker --bind-confirmations
+
+# Add token(s) and mark as trusted (fetches ERC20 metadata from chain)
+worker --add-token 0xABC...
+worker --add-token 0xABC... 0xDEF...
+
+# Export executed multisig transaction data to CSV
+worker --export-multisig-tx                         # default: result.csv
+worker --export-multisig-tx --file /tmp/export.csv  # custom path
+
+# Validate safe_tx_hash and signatures for pending transactions
+worker --validate-tx-integrity
 ```
 
 ### Config File Format (`--setup-service --config-file`)

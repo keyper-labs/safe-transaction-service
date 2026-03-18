@@ -81,6 +81,22 @@ enum CliCommand {
         batch_size: usize,
         report_rpc_failures: bool,
     },
+    /// `--bind-confirmations`
+    /// Links orphaned MultisigConfirmation records to their MultisigTransaction.
+    /// Equivalent to Django's `manage.py bind_confirmations`.
+    BindConfirmations,
+    /// `--add-token 0xABC [0xDEF ...]`
+    /// Adds token(s) and marks as trusted. Fetches ERC20 metadata via eth_call.
+    /// Equivalent to Django's `manage.py add_token`.
+    AddToken { addresses: Vec<String> },
+    /// `--export-multisig-tx [--file result.csv]`
+    /// Exports executed MultisigTransaction data to a pipe-delimited CSV.
+    /// Equivalent to Django's `manage.py export_multisig_tx_data`.
+    ExportMultisigTx { file_name: String },
+    /// `--validate-tx-integrity`
+    /// Validates safe_tx_hash computation and confirmation signatures for pending txs.
+    /// Equivalent to Django's `manage.py validate_tx_integrity`.
+    ValidateTxIntegrity,
 }
 
 fn parse_args() -> anyhow::Result<CliCommand> {
@@ -124,6 +140,25 @@ fn parse_args() -> anyhow::Result<CliCommand> {
         return Ok(CliCommand::CheckIndexProblems { fix, batch_size, report_rpc_failures });
     }
 
+    if args.contains(&"--bind-confirmations".to_string()) {
+        return Ok(CliCommand::BindConfirmations);
+    }
+
+    if args.contains(&"--add-token".to_string()) {
+        let addresses = parse_token_addresses(&args);
+        return Ok(CliCommand::AddToken { addresses });
+    }
+
+    if args.contains(&"--export-multisig-tx".to_string()) {
+        let file_name = parse_optional_string(&args, "--file")
+            .unwrap_or_else(|| "result.csv".to_string());
+        return Ok(CliCommand::ExportMultisigTx { file_name });
+    }
+
+    if args.contains(&"--validate-tx-integrity".to_string()) {
+        return Ok(CliCommand::ValidateTxIntegrity);
+    }
+
     Ok(CliCommand::Worker)
 }
 
@@ -141,6 +176,23 @@ fn parse_safe_addresses(args: &[String]) -> Vec<String> {
             }
         }
         i += 1;
+    }
+    addrs
+}
+
+/// Parse token addresses: all args after `--add-token` that look like addresses (start with 0x).
+/// Stops at the next flag (starts with --).
+fn parse_token_addresses(args: &[String]) -> Vec<String> {
+    let mut addrs = Vec::new();
+    let idx = match args.iter().position(|a| a == "--add-token") {
+        Some(i) => i + 1,
+        None => return addrs,
+    };
+    for arg in &args[idx..] {
+        if arg.starts_with("--") {
+            break;
+        }
+        addrs.push(arg.clone());
     }
     addrs
 }
@@ -507,6 +559,22 @@ async fn main() -> anyhow::Result<()> {
                 opts,
             )
             .await?;
+        }
+        CliCommand::BindConfirmations => {
+            commands::bind_confirmations::run(&state.pool).await?;
+        }
+        CliCommand::AddToken { addresses } => {
+            let rpc = state.rpc.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("--add-token requires ETHEREUM_NODE_URL")
+            })?;
+            commands::add_token::run(&state.pool, rpc, &addresses).await?;
+        }
+        CliCommand::ExportMultisigTx { file_name } => {
+            commands::export_multisig_tx::run(&state.pool, &file_name).await?;
+        }
+        CliCommand::ValidateTxIntegrity => {
+            let chain_id: u64 = state.config.chain_id.parse().unwrap_or(1);
+            commands::validate_tx_integrity::run(&state.pool, chain_id).await?;
         }
     }
 

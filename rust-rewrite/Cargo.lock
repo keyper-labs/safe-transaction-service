@@ -307,6 +307,7 @@ dependencies = [
  "md-5",
  "metrics",
  "metrics-exporter-prometheus",
+ "redis",
  "safe-protocol",
  "serde",
  "serde_json",
@@ -5918,15 +5919,19 @@ dependencies = [
 name = "worker"
 version = "0.5.5"
 dependencies = [
+ "alloy-primitives",
  "anyhow",
  "apalis",
  "apalis-cron",
+ "bigdecimal",
  "chrono",
  "common",
  "cron",
+ "hex",
  "indexer",
  "redis",
  "reqwest",
+ "safe-protocol",
  "serde",
  "serde_json",
  "sqlx",

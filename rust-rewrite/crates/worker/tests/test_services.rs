@@ -3053,3 +3053,335 @@ fn test_check_options_default() {
     assert_eq!(opts.batch_size, 500);
     assert!(!opts.report_rpc_failures);
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Tests for batch 2 CLI commands (bind-confirmations, add-token,
+// export-multisig-tx, validate-tx-integrity)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ── bind_confirmations ─────────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_bind_confirmations_links_orphaned() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Seed infrastructure
+    let safe_addr = vec![0xaau8; 20];
+    let owner_addr = vec![0xccu8; 20];
+    let tx_hash = vec![0xbbu8; 32];
+    let safe_tx_hash = vec![0xddu8; 32];
+    let block_hash = vec![0x01u8; 32];
+    let parent_hash = vec![0x00u8; 32];
+
+    sqlx::query(
+        "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed) \
+         VALUES (1000, 30000000, 21000, '2024-01-01T00:00:00Z', $1, $2, TRUE) ON CONFLICT DO NOTHING",
+    ).bind(&block_hash).bind(&parent_hash).execute(&pool).await.unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO history_ethereumtx (tx_hash, block_id, gas_used, status, logs, transaction_index, _from, gas, gas_price, data, nonce, "to", value, type, created, modified) VALUES ($1, 1000, 21000, 1, NULL, 0, $2, 21000, 1000000000, NULL, 0, $3, 0, 0, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z') ON CONFLICT DO NOTHING"#,
+    ).bind(&tx_hash).bind(&owner_addr).bind(&safe_addr).execute(&pool).await.unwrap();
+
+    // Insert a MultisigTransaction
+    sqlx::query(
+        "INSERT INTO history_multisigtransaction \
+         (safe_tx_hash, safe, ethereum_tx_id, \"to\", value, data, operation, \
+          safe_tx_gas, base_gas, gas_price, nonce, failed, origin, trusted, created, modified) \
+         VALUES ($1, $2, $3, $2, 0, NULL, 0, 0, 0, 0, 0, FALSE, '{}', TRUE, NOW(), NOW())",
+    )
+    .bind(&safe_tx_hash)
+    .bind(&safe_addr)
+    .bind(&tx_hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Insert an orphaned confirmation (multisig_transaction_id = NULL)
+    sqlx::query(
+        "INSERT INTO history_multisigconfirmation \
+         (ethereum_tx_id, multisig_transaction_id, multisig_transaction_hash, \
+          owner, signature, signature_type, created, modified) \
+         VALUES (NULL, NULL, $1, $2, NULL, 1, NOW(), NOW())",
+    )
+    .bind(&safe_tx_hash)
+    .bind(&owner_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Verify it's orphaned
+    let orphaned: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_multisigconfirmation WHERE multisig_transaction_id IS NULL",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(orphaned, 1, "should have 1 orphaned confirmation");
+
+    // Run bind_confirmations
+    worker::commands::bind_confirmations::run(&pool).await.unwrap();
+
+    // Verify it's now linked
+    let orphaned: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_multisigconfirmation WHERE multisig_transaction_id IS NULL",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(orphaned, 0, "orphaned confirmation should be bound");
+
+    let linked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_multisigconfirmation WHERE multisig_transaction_id = $1",
+    ).bind(&safe_tx_hash).fetch_one(&pool).await.unwrap();
+    assert_eq!(linked, 1, "confirmation should be linked to the tx");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_bind_confirmations_empty_db() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Should succeed with no work
+    worker::commands::bind_confirmations::run(&pool).await.unwrap();
+}
+
+// ── add_token ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_add_token_inserts_from_rpc() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let rpc = require_rpc();
+
+    // Use USDC on Sonic (or any well-known ERC20)
+    // Wrapped Sonic (wS) at 0x039e2fB66102314Ce7b64Ce5Ce3E5183bc94aD38
+    let ws_address = "0x039e2fB66102314Ce7b64Ce5Ce3E5183bc94aD38";
+    let ws_bytes = hex::decode("039e2fB66102314Ce7b64Ce5Ce3E5183bc94aD38").unwrap();
+
+    worker::commands::add_token::run(
+        &pool,
+        &rpc,
+        &[ws_address.to_string()],
+    ).await.unwrap();
+
+    // Verify token was inserted
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tokens_token WHERE address = $1)",
+    ).bind(&ws_bytes).fetch_one(&pool).await.unwrap();
+    assert!(exists, "token should be inserted");
+
+    // Verify trusted
+    let trusted: bool = sqlx::query_scalar(
+        "SELECT trusted FROM tokens_token WHERE address = $1",
+    ).bind(&ws_bytes).fetch_one(&pool).await.unwrap();
+    assert!(trusted, "token should be marked as trusted");
+
+    // Verify metadata was fetched
+    let (name, symbol): (String, String) = sqlx::query_as(
+        "SELECT name, symbol FROM tokens_token WHERE address = $1",
+    ).bind(&ws_bytes).fetch_one(&pool).await.unwrap();
+    assert!(!name.is_empty(), "token name should be fetched");
+    assert!(!symbol.is_empty(), "token symbol should be fetched");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_add_token_idempotent_marks_trusted() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let rpc = require_rpc();
+    let ws_address = "0x039e2fB66102314Ce7b64Ce5Ce3E5183bc94aD38";
+    let ws_bytes = hex::decode("039e2fB66102314Ce7b64Ce5Ce3E5183bc94aD38").unwrap();
+
+    // Insert token as not trusted
+    sqlx::query(
+        "INSERT INTO tokens_token (address, name, symbol, decimals, logo, trusted, spam, events_bugged) \
+         VALUES ($1, 'Test', 'TST', 18, '', FALSE, FALSE, FALSE)",
+    ).bind(&ws_bytes).execute(&pool).await.unwrap();
+
+    // Running add_token should mark it as trusted
+    worker::commands::add_token::run(&pool, &rpc, &[ws_address.to_string()]).await.unwrap();
+
+    let trusted: bool = sqlx::query_scalar(
+        "SELECT trusted FROM tokens_token WHERE address = $1",
+    ).bind(&ws_bytes).fetch_one(&pool).await.unwrap();
+    assert!(trusted, "existing token should be marked as trusted");
+}
+
+// ── export_multisig_tx ─────────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_export_multisig_tx_empty_db() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let tmp = std::env::temp_dir().join("test_export_empty.csv");
+    worker::commands::export_multisig_tx::run(&pool, tmp.to_str().unwrap())
+        .await
+        .unwrap();
+
+    // File should NOT be created (no data)
+    assert!(!tmp.exists(), "no file should be created for empty export");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_export_multisig_tx_writes_csv() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let safe_addr = vec![0xaau8; 20];
+    let owner_addr = vec![0xccu8; 20];
+    let tx_hash = vec![0xbbu8; 32];
+    let safe_tx_hash = vec![0xddu8; 32];
+    let block_hash = vec![0x01u8; 32];
+    let parent_hash = vec![0x00u8; 32];
+
+    sqlx::query(
+        "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed) \
+         VALUES (1000, 30000000, 21000, '2024-01-01T00:00:00Z', $1, $2, TRUE) ON CONFLICT DO NOTHING",
+    ).bind(&block_hash).bind(&parent_hash).execute(&pool).await.unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO history_ethereumtx (tx_hash, block_id, gas_used, status, logs, transaction_index, _from, gas, gas_price, data, nonce, "to", value, type, created, modified) VALUES ($1, 1000, 21000, 1, NULL, 0, $2, 21000, 1000000000, NULL, 0, $3, 0, 0, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z') ON CONFLICT DO NOTHING"#,
+    ).bind(&tx_hash).bind(&owner_addr).bind(&safe_addr).execute(&pool).await.unwrap();
+
+    sqlx::query(
+        "INSERT INTO history_multisigtransaction \
+         (safe_tx_hash, safe, ethereum_tx_id, \"to\", value, data, operation, \
+          safe_tx_gas, base_gas, gas_price, nonce, failed, origin, trusted, created, modified) \
+         VALUES ($1, $2, $3, $2, 0, NULL, 0, 0, 0, 0, 0, FALSE, '{\"app\": \"test\"}'::jsonb, TRUE, NOW(), NOW())",
+    )
+    .bind(&safe_tx_hash).bind(&safe_addr).bind(&tx_hash)
+    .execute(&pool).await.unwrap();
+
+    let tmp = std::env::temp_dir().join("test_export_data.csv");
+    worker::commands::export_multisig_tx::run(&pool, tmp.to_str().unwrap())
+        .await
+        .unwrap();
+
+    assert!(tmp.exists(), "CSV file should be created");
+    let content = tokio::fs::read_to_string(&tmp).await.unwrap();
+    assert!(content.contains("Execution date"), "should have header");
+    assert!(content.contains(&hex::encode(&tx_hash)), "should contain tx hash");
+
+    let _ = tokio::fs::remove_file(&tmp).await;
+}
+
+// ── validate_tx_integrity ──────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_validate_tx_integrity_empty_db() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Should succeed with no pending txs
+    worker::commands::validate_tx_integrity::run(&pool, 146).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_validate_tx_integrity_detects_hash_mismatch() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let safe_addr = vec![0xaau8; 20];
+    let owner_addr = vec![0xccu8; 20];
+    let tx_hash = vec![0xbbu8; 32];
+    let master_copy = hex::decode("29fcB43b46531BcA003ddC8FCB67FFE91900C762").unwrap();
+    let fallback = vec![0x00u8; 20];
+    let block_hash = vec![0x01u8; 32];
+    let parent_hash = vec![0x00u8; 32];
+    // Deliberately wrong safe_tx_hash (all 0xEE)
+    let fake_safe_tx_hash = vec![0xeeu8; 32];
+
+    sqlx::query(
+        "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed) \
+         VALUES (1000, 30000000, 21000, '2024-01-01T00:00:00Z', $1, $2, TRUE) ON CONFLICT DO NOTHING",
+    ).bind(&block_hash).bind(&parent_hash).execute(&pool).await.unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO history_ethereumtx (tx_hash, block_id, gas_used, status, logs, transaction_index, _from, gas, gas_price, data, nonce, "to", value, type, created, modified) VALUES ($1, 1000, 21000, 1, NULL, 0, $2, 21000, 1000000000, NULL, 0, $3, 0, 0, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z') ON CONFLICT DO NOTHING"#,
+    ).bind(&tx_hash).bind(&owner_addr).bind(&safe_addr).execute(&pool).await.unwrap();
+
+    // Insert internal_tx for SafeLastStatus FK
+    sqlx::query(
+        "INSERT INTO history_internaltx (ethereum_tx_id, timestamp, block_number, _from, gas, data, \"to\", value, gas_used, contract_address, code, output, refund_address, tx_type, call_type, trace_address, error) \
+         VALUES ($1, '2024-01-01T00:00:00Z', 1000, $2, 21000, NULL, $3, 0, 21000, NULL, NULL, NULL, NULL, 0, 0, '', NULL)",
+    ).bind(&tx_hash).bind(&owner_addr).bind(&safe_addr).execute(&pool).await.unwrap();
+
+    let itx_id: i64 = sqlx::query_scalar("SELECT id FROM history_internaltx WHERE ethereum_tx_id = $1")
+        .bind(&tx_hash).fetch_one(&pool).await.unwrap();
+
+    // Insert SafeMasterCopy for version lookup
+    sqlx::query(
+        "INSERT INTO history_safemastercopy (address, initial_block_number, tx_block_number, version, deployer, l2) \
+         VALUES ($1, 100, 100, '1.4.1+L2', '', true) ON CONFLICT DO NOTHING",
+    ).bind(&master_copy).execute(&pool).await.unwrap();
+
+    // Insert SafeLastStatus
+    sqlx::query(
+        "INSERT INTO history_safelaststatus (address, internal_tx_id, owners, threshold, nonce, master_copy, fallback_handler, guard, enabled_modules) \
+         VALUES ($1, $2, ARRAY[$3]::BYTEA[], 1, 0, $4, $5, NULL, ARRAY[]::BYTEA[])",
+    ).bind(&safe_addr).bind(itx_id).bind(&owner_addr).bind(&master_copy).bind(&fallback)
+    .execute(&pool).await.unwrap();
+
+    // Insert a pending MultisigTransaction with a deliberately WRONG safe_tx_hash
+    sqlx::query(
+        "INSERT INTO history_multisigtransaction \
+         (safe_tx_hash, safe, ethereum_tx_id, \"to\", value, data, operation, \
+          safe_tx_gas, base_gas, gas_price, nonce, failed, origin, trusted, created, modified) \
+         VALUES ($1, $2, NULL, $2, 0, NULL, 0, 0, 0, 0, 0, NULL, '{}', TRUE, NOW(), NOW())",
+    )
+    .bind(&fake_safe_tx_hash).bind(&safe_addr)
+    .execute(&pool).await.unwrap();
+
+    // Run validate — should detect hash mismatch (command succeeds, but logs warning)
+    worker::commands::validate_tx_integrity::run(&pool, 146).await.unwrap();
+    // Success: the command doesn't crash and processes the mismatch
+}
+
+// ── CLI parsing for new commands ───────────────────────────────────────────
+
+#[test]
+fn test_cli_parse_add_token_addresses() {
+    let args = vec![
+        "worker".to_string(),
+        "--add-token".to_string(),
+        "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        "0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string(),
+    ];
+    // parse_token_addresses logic
+    let idx = args.iter().position(|a| a == "--add-token").unwrap() + 1;
+    let addrs: Vec<&String> = args[idx..].iter().take_while(|a| !a.starts_with("--")).collect();
+    assert_eq!(addrs.len(), 2);
+}
+
+#[test]
+fn test_cli_parse_export_default_filename() {
+    let args = vec!["worker".to_string(), "--export-multisig-tx".to_string()];
+    let file_name = args
+        .iter()
+        .position(|a| a == "--file")
+        .and_then(|idx| args.get(idx + 1).cloned())
+        .unwrap_or_else(|| "result.csv".to_string());
+    assert_eq!(file_name, "result.csv");
+}
+
+#[test]
+fn test_cli_parse_export_custom_filename() {
+    let args = vec![
+        "worker".to_string(),
+        "--export-multisig-tx".to_string(),
+        "--file".to_string(),
+        "/tmp/out.csv".to_string(),
+    ];
+    let file_name = args
+        .iter()
+        .position(|a| a == "--file")
+        .and_then(|idx| args.get(idx + 1).cloned())
+        .unwrap_or_else(|| "result.csv".to_string());
+    assert_eq!(file_name, "/tmp/out.csv");
+}

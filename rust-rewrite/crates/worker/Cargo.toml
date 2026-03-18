@@ -24,9 +24,12 @@ anyhow      = { workspace = true }
 sqlx        = { workspace = true }
 chrono      = { workspace = true }
 redis       = { workspace = true }
+alloy-primitives = { workspace = true }
+bigdecimal       = { version = "0.4", features = ["serde"] }
 common      = { workspace = true }
 hex         = { workspace = true }
 indexer     = { workspace = true }
+safe-protocol = { workspace = true }
 tower       = { workspace = true }
 tikv-jemallocator = "0.6"
 reqwest     = { workspace = true }
