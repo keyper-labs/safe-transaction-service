@@ -121,7 +121,8 @@ No entry animations. No staggered reveals. Content appears instantly.
 - **Sidebar** (200px): `bg-surface-alt`, compact nav. Active: `text-primary bg-primary/5 border-l-2 border-primary`. Inactive: `text-text-secondary hover:text-white`.
   - Nav items: Dashboard, Contracts, Tokens, Jobs, Safe Lookup (separator) System Info.
   - **Error badge**: Dashboard nav item shows a red pill badge (`bg-danger/20 text-danger rounded-full text-xs font-mono`) when recent errors > 0. Shows count or "99+" if over 99.
-- **Header** (48px): `bg-surface border-b border-primary/10`. Palmera logo (small), "Safe TX Admin" text, chain badge `bg-primary/10 text-primary text-xs rounded px-2 py-0.5`, lock icon to logout.
+- **Header** (48px): `bg-surface border-b border-primary/10`. Palmera logo (small), "Safe TX Admin" text, chain badge `bg-primary/10 text-primary text-xs rounded px-2 py-0.5`, environment badge (DEV/STAGING when applicable), lock icon to logout.
+- **Environment badge**: Auto-detected from hostname — blue "DEV" for localhost, yellow "STAGING" for staging/test hostnames, hidden in production.
 - **Content**: `bg-background p-6 max-w-6xl`
 
 No footer. Sync status lives in the dashboard, not a persistent bar.
@@ -130,7 +131,7 @@ No footer. Sync status lives in the dashboard, not a persistent bar.
 
 | Shortcut | Action |
 |----------|--------|
-| `Cmd+K` / `Ctrl+K` | Open command palette (quick navigation) |
+| `Cmd+K` / `Ctrl+K` | Open command palette (navigation + actions + address lookup) |
 | `Esc` | Close dialog / command palette |
 | `Ctrl+Enter` | Submit form |
 
@@ -140,55 +141,55 @@ No footer. Sync status lives in the dashboard, not a persistent bar.
 
 **Purpose:** Answer "is the indexer healthy?" in under 3 seconds.
 
+**Distilled layout** — shows only what matters based on health status:
+
 ```
+HEALTHY STATE:
 +-----------------------------------------------------+
 |  Dashboard                                           |
 +-----------------------------------------------------+
-|                                                      |
 |  +------------------------------------------------+ |
-|  |  [green dot] All systems operational            | |
-|  |  Synced to block 65,500,100 . 6,604 Safes      | |
+|  |  [green] All systems operational                | |
+|  |  6,604 Safes · 207K txs · Block 65.5M          | |
+|  +------------------------------------------------+ |
++-----------------------------------------------------+
+
+UNHEALTHY STATE:
++-----------------------------------------------------+
+|  Dashboard                                           |
++-----------------------------------------------------+
+|  +------------------------------------------------+ |
+|  |  [red] Indexer stalled                          | |
+|  |  6,604 Safes · 207K txs · Block 65.5M          | |
+|  |  > ERC20: 31M blocks behind        [click→Jobs] | |
+|  |  > SafeEvents: 20M blocks behind   [click→Jobs] | |
 |  +------------------------------------------------+ |
 |                                                      |
-|  Indexers                                            |
-|  +----------------+----------+--------+            |
-|  | SafeEvents     | 65.5M    | Synced |            |
-|  | ERC20          | 65.5M    | Synced |            |
-|  | MasterCopies   | 65.5M    | Synced |            |
-|  +----------------+----------+--------+            |
-|                                                      |
-|  Database                                            |
-|  Safes: 6,604  Txs: 207,427  Tokens: 3,052         |
-|  Contracts: 5  ABIs: 3                              |
-|                                                      |
-|  RPC                                                 |
-|  rpc.soniclabs.com  Block: 65.5M  Syncing: no      |
-|                                                      |
-|  Recent Errors (3)                                   |
+|  Recent Errors (3)                    [links→System] |
 |  +------------------------------------------------+ |
 |  | check_sync_status  2m ago                       | |
-|  | RPC timeout: request took > 30s                 | |
-|  | ────────────────────────────────────────────    | |
 |  | erc20_indexer       15m ago                     | |
-|  | DB connection pool exhausted                    | |
 |  +------------------------------------------------+ |
 |                                                      |
+|  Unhealthy Indexers Only                             |
+|  +----------------+----------+---------+-----------+ |
+|  | ERC20          | 10.1M    | Stalled | 31M       | |
+|  | SafeEvents     | 21.4M    | Stalled | 20M       | |
+|  +----------------+----------+---------+-----------+ |
 +-----------------------------------------------------+
 ```
 
 **Status banner** is the first thing you see:
-- **Green**: "All systems operational" — all indexers synced, RPC responding
+- **Green**: "All systems operational" — compact one-line summary with safe count, tx count, block height. No indexer table, no DB counts — keep it clean.
 - **Yellow**: "Indexing behind" — any indexer > 100 blocks behind chain head
 - **Red**: "Indexer stalled" — any indexer > 10,000 blocks behind, or RPC unreachable
 
-When yellow/red, the banner expands to show which indexer is behind and by how many blocks.
+When yellow/red:
+- Banner expands to show which indexer is behind, with clickable links to `/jobs?reindex={name}` for quick action.
+- **Errors feed appears immediately below** the banner (above SystemOverview), not at the bottom. Job names link to `/system?tab=worker`.
+- SystemOverview shows **only unhealthy indexers** (filtered to `behind > 0`).
 
-**Recent Errors feed**: Shown below the system overview when errors exist (count > 0). Pulls from `GET /admin/errors` (auto-refresh 15s). Each entry shows:
-- Job name (`font-mono text-danger`)
-- Relative timestamp ("2m ago", "15m ago")
-- Error message (truncated, full text on hover via `title`)
-- Max 20 entries displayed, scrollable container (`max-h-64 overflow-y-auto`)
-- Red-tinted border: `border-danger/20`
+**Indexer data accuracy**: The `useJobs` hook fetches both `/admin/jobs` and `/admin/indexers` in parallel. The `/admin/indexers` endpoint provides actual SafeEvents cursor block numbers (missing from the `/admin/jobs` Django-compatible response).
 
 **Refresh**: Auto-poll every 15 seconds.
 
@@ -227,7 +228,9 @@ Two tabs: **Contracts** and **ABIs**.
 ```
 
 - Addresses: `font-mono text-sm`, click to copy (toast: "Copied")
-- **ABI column**: Shows linked ABI as a teal badge: `bg-primary/10 text-primary rounded text-xs font-mono` with format `#id description` (e.g., "#1 MultiSendCallOnly"). Shows "No ABI" in gray if none linked.
+- **ABI column**: Shows linked ABI as a teal badge: `bg-primary/10 text-primary rounded text-xs` with format `#id` (mono) + description (sans). Shows "No ABI" in gray if none linked.
+- **Search highlighting**: Matching text in the Name column is highlighted with `bg-warning/20` marks.
+- **Sticky headers**: Table headers stay visible when scrolling via `sticky top-0 z-10`.
 - Trust: Small teal dot if yes, gray dash if no
 - Actions: icon buttons, no labels. Edit pencil, delete trash.
 - Delete: confirmation dialog — "Delete contract 0x9641...? This cannot be undone." [Cancel] [Delete]
@@ -326,6 +329,8 @@ Two tabs: **Contracts** and **ABIs**.
 - **Server-side search** with 300ms debounce (not client-side filtering)
 - **Search by address**: Search box matches token name, symbol, AND address (partial hex match via `encode(address, 'hex') ILIKE`)
 - **Inline flag toggle**: Click the dot in Trust/Spam column to toggle directly (no dialog). Shows loading spinner briefly.
+- **Search highlighting**: Matching text in Name and Symbol columns is highlighted with `bg-warning/20` marks.
+- **Sticky headers**: Table headers stay visible when scrolling via `sticky top-0 z-10`.
 - **Add Token dialog**: Opens dialog with fields:
   - Address: Uses `<AddressInput>` shared component with real-time validation
   - Name (required)
@@ -382,6 +387,8 @@ Two tabs: **Contracts** and **ABIs**.
 |                                                      |
 +-----------------------------------------------------+
 ```
+
+**Deep link support**: Accepts URL params `?reindex=SafeEvents&fromBlock=12345`. When present, the matching reindex row is highlighted with `ring-2 ring-primary/30` (auto-fades after 3s) and the block input is pre-filled. Used by Dashboard anomaly links and SystemInfo indexer cursor links.
 
 **Visual escalation:**
 - **Reindex buttons**: Standard secondary style. Recoverable operation.
@@ -448,12 +455,13 @@ Two tabs: **Contracts** and **ABIs**.
 +-----------------------------------------------------+
 ```
 
+- **URL param support**: Accepts `?address=0x...` to auto-trigger search on load. Used by Command Palette address detection.
 - **Search input**: Uses `<AddressInput>` shared component with real-time validation (green checkmark/red X + progressive error messages).
 - **Search button**: Disabled until address is valid. Shows search icon.
 - **Not found state**: Red-tinted banner: "Safe not found. No Safe contract found at address 0x... Verify the address and try again." with AlertTriangle icon.
 - **Empty state** (no search yet): Centered Search icon + "Enter a Safe address above to view its status, creation info, and activity."
 - **Results layout**:
-  - Status section: 4 stat cards (Nonce, Threshold "X of Y", Owners count, Modules count)
+  - Status section: Inline `<KeyValue>` pairs (Nonce, Threshold "X of Y", Owners count, Modules count) — compact 2-column grid, not stat cards (reference data, not monitoring metrics)
   - Master Copy: Address component (click to copy)
   - Owners list: Bullet points with Address components
   - Modules list: Shown only if modules > 0
@@ -467,78 +475,57 @@ Two tabs: **Contracts** and **ABIs**.
 
 ### Page 6: System Info (`/system`)
 
-The operational overview page. Nine sections showing API connection, worker health, indexer progress, reorg status, database stats, RPC endpoint health, service config, master copies, and deployments.
+The operational overview page, organized into **4 tabs** with URL-driven tab state (`?tab=worker`). Deep-linkable from Dashboard and Jobs pages.
 
 **Data sources**: `GET /admin/worker`, `GET /admin/indexers`, `GET /admin/rpc-health`, `GET /admin/db-stats`, `GET /about/`, `GET /about/singletons`, `GET /about/deployments`
 
-#### API Connection
-- URL display (readonly, from `VITE_API_URL`)
-- Masked API key with show/hide toggle (Eye/EyeOff icons)
-- **Test button**: Calls `GET /api/v1/about/` and shows green Check or red X inline with error message
+```
++-----------------------------------------------------+
+|  System Info                                         |
++-----------------------------------------------------+
+|  [Worker] [Indexing] [Infrastructure] [Config]       |
+|  ─────────────────────────────────────────────       |
+|                                                      |
+|  (active tab content)                                |
++-----------------------------------------------------+
+```
 
-#### Worker Status (auto-refresh 10s)
-- **Shard heartbeats**: Green pulsing dot (`bg-success animate-pulse`) = alive, red dot = offline. Shows "Shard 0: 5s ago".
+#### Tab 1: Worker (`?tab=worker`)
+- **Shard heartbeats**: Green pulsing dot = alive, red = offline. Shows "Shard 0: 5s ago". Dead heartbeats sort before alive (**anomaly-first**).
   - "No worker heartbeats detected. Is the worker running?" when empty.
-- **Adaptive batch limits**: Current batch size per indexer from Redis, shown as `font-mono` badges (e.g., `safe_events: 5,273`).
-- **Job schedule table**: All 16 registered jobs with columns:
-  - Job name (`font-mono`)
-  - Schedule (e.g., "5s loop", "every 60s", "daily midnight")
-  - Queue badge (`bg-primary/10 text-primary rounded` — indexing, processing, cleanup, tokens, analytics)
-  - Last Run (relative time from Redis, or "—" if pending)
-  - Duration (ms, `font-mono`)
-  - Status: OK (`bg-success/10 text-success`), Error (`bg-danger/10 text-danger`), Pending (gray text)
-  - Row hover shows error text in `title` attribute
+- **Adaptive batch limits**: Indexer name (sans) + batch size (mono) badges (e.g., `safe_events` `5,273`).
+- **Job schedule table** (sticky headers): All 16 registered jobs. **Error jobs sort to top** (anomaly-first).
+  - Job name (sans, not mono — human-readable)
+  - Schedule, Queue badge, Last Run, Duration (ms, mono), Status badge
+  - Row hover shows error text in `title`
+- Auto-refresh: 10s
 
-#### Indexer Cursors (auto-refresh 15s)
-- Chain head block number displayed above table
-- Table rows for SafeEvents, ERC20, ProxyFactory (x N) — each with:
-  - Block number (`font-mono`)
-  - Behind count (color-coded: `text-success` = 0, `text-warning` = 1-100, `text-danger` = >100)
-  - Status label (Synced / Behind / Stalled)
-  - Shard ID
-- ProxyFactory rows show truncated address prefix
+#### Tab 2: Indexing (`?tab=indexing`)
+**Anomaly-first**: If unconfirmed blocks exist, Blocks & Reorgs renders above Indexer Cursors. Cursors with `behind > 0` sort first.
 
-#### Blocks & Reorgs
-- 4 stat cards: Total Blocks, Confirmed (`text-success`), Unconfirmed (yellow if > 0), Reorg Window
-- Yellow warning banner when unconfirmed blocks exist: "N unconfirmed block(s) starting at block X. These may be affected by a chain reorganization."
-- Green message when clean: "No unconfirmed blocks — no pending reorg risk."
+- **Indexer Cursors** (auto-refresh 15s): Chain head + table (SafeEvents, ERC20, ProxyFactory) with block, behind (color-coded via shared `getStatusColor`), status, shard. "Reindex from here" links per row → `/jobs?reindex={name}&fromBlock={block}`.
+- **Blocks & Reorgs**: Inline `<KeyValue>` for Total Blocks, Confirmed, Reorg Window. `<AlertMetric severity="yellow">` for Unconfirmed when > 0. Warning banner for reorg risk.
 
-#### Database (auto-refresh 30s)
-- 2 stat cards: Database Size (formatted bytes e.g., "2.4 GB"), Active Connections
-- **Table sizes table**: All DB tables with columns:
-  - Table name (`font-mono`)
-  - Row count (formatted number)
-  - Data size (formatted bytes)
-  - Index size (formatted bytes)
-  - Total size (`font-medium`, formatted bytes)
+#### Tab 3: Infrastructure (`?tab=infra`)
+**Anomaly-first**: If any RPC endpoint is unhealthy, RPC section renders above Database.
 
-#### RPC Endpoints (auto-refresh 30s)
-- Table showing all configured RPC endpoints (supports multi-RPC round-robin):
-  - Endpoint URL (`font-mono`)
-  - Block number
-  - Latency (ms, colored: `text-danger` > 2000ms, `text-warning` > 500ms)
-  - Chain ID
-  - Status: Green dot + "OK" or Red dot + "Error"
-  - Row hover shows `clientVersion` or error text in `title`
+- **RPC Endpoints** (auto-refresh 30s, sticky headers): URL (mono), Block, Latency (color-coded), Chain ID, Status dot. Unhealthy endpoints sort first.
+- **Database** (auto-refresh 30s, sticky headers): Inline `<KeyValue>` for DB Size and Active Connections (not stat cards). Table sizes with name (mono), rows, data/index/total sizes.
 
-#### Service Info
-- Name, version, L2 mode, reorg blocks (from `GET /about/`)
-- Simple key-value grid layout
+#### Tab 4: Config (`?tab=config`)
+- **API Connection**: URL (readonly), masked key with show/hide, Test button
+- **Service Info**: Name, version, L2 mode, reorg blocks — key-value grid
+- **Master Copies**: Table with address, version, L2 flag, last indexed block
+- **Deployments**: Grouped by version with contract names
 
-#### Master Copies
-- Table: Address (monospace, click-to-copy), Version, L2 flag (teal dot), Last Indexed Block
-
-#### Deployments
-- Grouped by version. Each version shows as a card with contract names listed inline.
-
-All sections have independent loading skeletons and error states with retry buttons.
+All tabs have independent loading skeletons and error states with retry buttons.
 
 ---
 
 ## Auth Flow
 
 1. No key in `localStorage` -> show login page
-2. Login page: single input "Admin API Key", [Connect] button
+2. Login page: Palmera logo (`text-2xl font-bold text-primary`), environment badge (DEV/STAGING), single input "Admin API Key", [Connect] button, "Connecting to: {apiUrl}" below form
 3. On submit: call `GET /api/v1/admin/diagnostics` with `Authorization: Bearer <key>` header
 4. **Success (200)**: Store key as `admin_api_key_{chainId}`, redirect to dashboard
 5. **Failure (403)**: Show inline error "Invalid API key" below the input. Input gets `border-danger` ring. No redirect, no page reload.
@@ -613,48 +600,60 @@ admin-panel/
 │   │   └── safeLookup.ts      # Safe lookup query
 │   ├── components/
 │   │   ├── layout/
-│   │   │   ├── Sidebar.tsx      # Nav with error badge
-│   │   │   ├── Header.tsx
+│   │   │   ├── Sidebar.tsx        # Nav with error badge
+│   │   │   ├── Header.tsx         # Chain badge + environment badge
 │   │   │   ├── Shell.tsx
-│   │   │   └── CommandPalette.tsx
+│   │   │   └── CommandPalette.tsx  # Navigation + actions + address lookup
 │   │   ├── contracts/
-│   │   │   ├── ContractTable.tsx  # ABI badge column (#id desc)
-│   │   │   ├── ContractDialog.tsx # Uses AddressInput
-│   │   │   ├── AbiTable.tsx       # Eye icon for JSON viewer
-│   │   │   └── AbiDialog.tsx      # Format/Minify, live validation
+│   │   │   ├── ContractTable.tsx   # ABI badge, search highlighting, sticky headers
+│   │   │   ├── ContractDialog.tsx  # Uses AddressInput
+│   │   │   ├── AbiTable.tsx        # Eye icon for JSON viewer
+│   │   │   └── AbiDialog.tsx       # Format/Minify, live validation
 │   │   ├── tokens/
-│   │   │   ├── TokenTable.tsx
+│   │   │   ├── TokenTable.tsx      # Search highlighting, sticky headers
 │   │   │   ├── TokenBulkActions.tsx
 │   │   │   ├── TokenFlagToggle.tsx
-│   │   │   └── TokenDialog.tsx    # Add token with AddressInput
+│   │   │   └── TokenDialog.tsx     # Add token with AddressInput
 │   │   ├── jobs/
-│   │   │   ├── IndexingStatus.tsx
-│   │   │   ├── ReindexForm.tsx    # Inline success/error feedback
+│   │   │   ├── IndexingStatus.tsx  # Shared status utilities
+│   │   │   ├── ReindexForm.tsx     # Deep link support, inline feedback
 │   │   │   ├── ReprocessForm.tsx
 │   │   │   └── OperationLog.tsx
 │   │   ├── dashboard/
-│   │   │   ├── StatusBanner.tsx
-│   │   │   └── SystemOverview.tsx
+│   │   │   ├── StatusBanner.tsx    # Compact healthy, deep links unhealthy
+│   │   │   └── SystemOverview.tsx  # showOnlyUnhealthy filter
+│   │   ├── system/
+│   │   │   ├── WorkerTab.tsx       # Heartbeats + job schedule (anomaly-first)
+│   │   │   ├── IndexingTab.tsx     # Cursors + blocks/reorgs (anomaly-first)
+│   │   │   ├── InfrastructureTab.tsx # RPC + DB stats (anomaly-first)
+│   │   │   └── ConfigTab.tsx       # API + service + master copies + deployments
 │   │   └── shared/
-│   │       ├── Address.tsx        # Monospace, click-to-copy, tooltip
-│   │       ├── AddressInput.tsx   # Real-time validation component
+│   │       ├── Address.tsx         # Monospace, click-to-copy, tooltip
+│   │       ├── AddressInput.tsx    # Real-time validation component
+│   │       ├── AlertMetric.tsx     # Color-coded alert container
+│   │       ├── ConfirmDialog.tsx   # Optional typeToConfirm prop
 │   │       ├── EmptyState.tsx
+│   │       ├── EnvironmentBadge.tsx # DEV/STAGING auto-detection
 │   │       ├── ErrorState.tsx
+│   │       ├── Highlight.tsx       # Search text highlighting
+│   │       ├── KeyValue.tsx        # Inline label-value pairs
+│   │       ├── StatCard.tsx        # Monitoring metric card
 │   │       ├── StatusDot.tsx
-│   │       └── ConfirmDialog.tsx  # Optional typeToConfirm prop
+│   │       └── Tabs.tsx            # URL-driven tab navigation
 │   ├── pages/
-│   │   ├── Dashboard.tsx          # StatusBanner + SystemOverview + RecentErrorsFeed
-│   │   ├── Contracts.tsx          # Tabs: Contracts + ABIs
-│   │   ├── Tokens.tsx             # Token list + Add Token button
-│   │   ├── Jobs.tsx               # Indexing + Reindex + Reprocess
-│   │   ├── SafeLookup.tsx         # Address search + status/creation/activity
-│   │   ├── SystemInfo.tsx         # 9 sections: API, Worker, Cursors, Blocks, DB, RPC, Service, MC, Deploy
-│   │   └── Login.tsx
+│   │   ├── Dashboard.tsx           # Distilled: compact when healthy, anomalies when not
+│   │   ├── Contracts.tsx           # Tabs: Contracts + ABIs
+│   │   ├── Tokens.tsx              # Token list + Add Token button
+│   │   ├── Jobs.tsx                # Deep link params + Reindex + Reprocess
+│   │   ├── SafeLookup.tsx          # URL param support + KeyValue status
+│   │   ├── SystemInfo.tsx          # Slim orchestrator: 4 tabs
+│   │   └── Login.tsx               # Palmera branding + environment badge
 │   ├── hooks/
 │   │   ├── useAuth.ts
 │   │   └── useKeyboardShortcuts.ts
 │   ├── lib/
 │   │   ├── utils.ts              # formatAddress, formatNumber, formatBytes, formatDate
+│   │   ├── indexerStatus.ts      # Shared: getStatusColor, getStatusLabel, getOverallStatus, statusBadge
 │   │   └── schemas.ts            # Zod validation schemas
 │   ├── App.tsx
 │   └── main.tsx
@@ -698,13 +697,31 @@ For destructive actions. Optional `typeToConfirm` prop requires user to type a s
 ### `<StatusDot alive={boolean} />`
 Simple colored dot indicator for health status.
 
+### `<StatCard label="..." value="..." color="..." />`
+Monitoring metric card: uppercase label + large mono value. Used only for metrics that change and need watching (activity counts). Not for reference data.
+
+### `<KeyValue label="..." value="..." mono={boolean} />`
+Inline label-value pair for reference data: `flex items-baseline gap-3`, label in uppercase secondary text, value in body text. No card wrapper. Used for Safe status (Nonce, Threshold), DB stats, block counts.
+
+### `<AlertMetric label="..." value="..." severity="red|yellow|neutral" />`
+Color-coded container for alert-worthy metrics. Tinted background (red/yellow) when unhealthy, neutral surface when ok. Used for Unconfirmed blocks count.
+
+### `<Tabs tabs={[...]} activeTab="..." onChange={...} />`
+Horizontal tab bar with underline indicator. Active: `text-primary` with bottom border. Supports optional badge (number or warning icon). Tab state is URL-driven via `useSearchParams`.
+
+### `<Highlight text="..." query="..." />`
+Search result highlighting. Splits text on regex match of query, wraps matches in `<mark className="bg-warning/20 text-text rounded px-0.5">`. Queries < 2 chars pass through unchanged. Used in Token and Contract table search.
+
+### `<EnvironmentBadge />`
+Auto-detects environment from `window.location.hostname`: blue "DEV" for localhost, yellow "STAGING" for staging/test hostnames, hidden in production. Shown in Header and Login page.
+
 ---
 
 ## API Endpoints Per Page
 
 | Page | Endpoints |
 |------|-----------|
-| Dashboard | `GET /admin/diagnostics`, `GET /about/ethereum-rpc`, `GET /about/indexing`, `GET /admin/errors` |
+| Dashboard | `GET /admin/jobs`, `GET /admin/indexers` (parallel, for accurate SafeEvents cursor), `GET /about/ethereum-rpc`, `GET /admin/errors` |
 | Contracts | `GET /contracts/`, `POST /admin/contracts`, `PUT /admin/contracts/{addr}`, `DELETE /admin/contracts/{addr}`, `GET /admin/contract-abis`, `POST /admin/contract-abis`, `PUT /admin/contract-abis/{id}`, `DELETE /admin/contract-abis/{id}` |
 | Tokens | `GET /tokens/`, `POST /admin/tokens`, `PUT /admin/tokens/{addr}` |
 | Jobs | `GET /admin/jobs`, `POST /admin/jobs/reindex-safe-events`, `POST /admin/jobs/reindex-erc20`, `POST /admin/jobs/reprocess-safes` |
@@ -715,12 +732,14 @@ Simple colored dot indicator for health status.
 
 ## Design Principles
 
-1. **Status first** — The dashboard answers "is something broken?" in 3 seconds
-2. **Palmera identity, utility execution** — Brand colors and fonts, but no marketing decoration (no glow, no glass, no gradient text)
-3. **Honest hierarchy** — Destructive actions look dangerous. Safe actions look calm. Status colors mean something.
-4. **Dense and scannable** — Small text, tight tables, monospace data. Operators read fast.
-5. **States are designed** — Empty, loading, error, and success states are first-class, not afterthoughts
-6. **No animation tax** — CSS transitions only, never blocking. Content appears instantly.
+1. **Status first** — The dashboard answers "is something broken?" in 3 seconds. Healthy = compact. Unhealthy = anomalies only.
+2. **Anomaly-first** — Problems surface to the top. Healthy data hides. Error jobs sort first. Unhealthy RPCs sort first.
+3. **Cross-page navigation** — Clicking an anomaly takes you to the fix. Dashboard→Jobs, Cursors→Reindex, Errors→Worker tab.
+4. **Palmera identity, utility execution** — Brand colors and fonts, but no marketing decoration (no glow, no glass, no gradient text)
+5. **Honest hierarchy** — Destructive actions look dangerous. Safe actions look calm. Status colors mean something. `font-mono` only on machine data.
+6. **Dense and scannable** — Small text, tight tables, sticky headers. Operators read fast.
+7. **States are designed** — Empty, loading, error, and success states are first-class, not afterthoughts
+8. **No animation tax** — CSS transitions only, never blocking. Content appears instantly.
 
 ---
 
@@ -735,6 +754,18 @@ Simple colored dot indicator for health status.
 | 5 | System Info (9 sections: API, Worker, Cursors, Blocks, DB, RPC, Service, MC, Deploy) | Done |
 | 6 | Safe Lookup page (address validation + status/creation/activity) | Done |
 | 7 | Sidebar error badge + keyboard shortcuts + polish | Done |
+| **UI v2** | Design critique improvements | **Done** |
+| 8 | Dashboard distill: compact healthy state, anomalies-first unhealthy state | Done |
+| 9 | SystemInfo tabs: 4 tabs (Worker/Indexing/Infra/Config), anomaly-first ordering | Done |
+| 10 | Deep links: Dashboard→Jobs, IndexerCursors→Jobs, ErrorFeed→SystemInfo | Done |
+| 11 | Break StatCard monoculture: KeyValue for reference data, AlertMetric for alerts | Done |
+| 12 | Shared utilities: indexerStatus.ts, Tabs, Highlight, EnvironmentBadge | Done |
+| 13 | Command Palette: action commands + address detection with inline preview | Done |
+| 14 | Login branding: larger logo, environment badge, connection URL | Done |
+| 15 | Search highlighting in Token and Contract tables | Done |
+| 16 | Sticky table headers for long-scrolling tables | Done |
+| 17 | font-mono audit: removed from human-readable text | Done |
+| **Bugfix** | Fix SafeEvents cursor: smallint cast + parallel /admin/indexers fetch | Done |
 
 ---
 
