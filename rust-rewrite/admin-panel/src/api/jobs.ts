@@ -39,16 +39,33 @@ interface RawJobsResponse {
   };
 }
 
+/** Indexer cursors from GET /api/v1/admin/indexers */
+interface IndexerCursorRaw {
+  name: string;
+  indexingType: number;
+  blockNumber: number;
+  shardId: number;
+  behind: number;
+}
+
+interface IndexersDetailRaw {
+  chainHead: number | null;
+  indexingCursors: IndexerCursorRaw[];
+}
+
 function classifyStatus(behind: number): 'synced' | 'behind' | 'stalled' {
   if (behind <= 0) return 'synced';
   if (behind > 10_000) return 'stalled';
   return 'behind';
 }
 
-function transformJobsResponse(raw: RawJobsResponse): JobsResponse {
+function transformJobsResponse(raw: RawJobsResponse, cursors?: IndexersDetailRaw): JobsResponse {
   const head = raw.indexing.currentBlockNumber ?? 0;
 
-  const safeEventsBlock = head; // SafeEvents tracks at chain head level
+  // Use actual cursor data for SafeEvents if available (type 1)
+  // Fall back to the synced boolean when cursors aren't loaded yet
+  const safeEventsCursor = cursors?.indexingCursors.find((c) => c.indexingType === 1);
+  const safeEventsBlock = safeEventsCursor?.blockNumber ?? (raw.indexing.synced ? head : 0);
   const erc20Block = raw.indexing.erc20BlockNumber ?? 0;
   const mcBlock = raw.indexing.masterCopiesBlockNumber ?? 0;
 
@@ -93,8 +110,13 @@ export function useJobs(refetchInterval?: number) {
   return useQuery({
     queryKey: [chainId, 'jobs'],
     queryFn: async () => {
-      const raw = await adminFetch<RawJobsResponse>('/api/v1/admin/jobs');
-      return transformJobsResponse(raw);
+      // Fetch both jobs status and indexer cursors in parallel
+      // Cursors have the actual SafeEvents block number (missing from jobs response)
+      const [raw, cursors] = await Promise.all([
+        adminFetch<RawJobsResponse>('/api/v1/admin/jobs'),
+        adminFetch<IndexersDetailRaw>('/api/v1/admin/indexers').catch(() => undefined),
+      ]);
+      return transformJobsResponse(raw, cursors);
     },
     refetchInterval: refetchInterval ?? 10_000,
   });

@@ -873,8 +873,9 @@ async fn indexers_detail(
     let pool = state.db.as_ref();
 
     // Indexing status cursors (type 0=ERC20, 1=SafeEvents)
+    // Cast indexing_type from smallint to int to match Rust i32
     let indexing_rows: Vec<(i32, i64, i32)> = sqlx::query_as(
-        "SELECT indexing_type, block_number::bigint, shard_id FROM history_indexingstatus ORDER BY indexing_type, shard_id"
+        "SELECT indexing_type::int, block_number::bigint, shard_id FROM history_indexingstatus ORDER BY indexing_type, shard_id"
     )
     .fetch_all(pool)
     .await
