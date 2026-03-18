@@ -2048,6 +2048,73 @@ ORDER BY timestamp DESC, log_index DESC NULLS LAST, trace_address DESC NULLS LAS
 
 ---
 
+## Bug 42: EthereumTx Stub Rows — Missing _from, to, gas, receipt data
+
+**Severity:** P0
+**Affected files:** `crates/indexer/src/indexers/safe_events.rs`, `crates/worker/src/jobs/indexing.rs`, `crates/worker/src/main.rs`
+**Discovered:** 2026-03-18, parity agent all-transactions investigation + RPC verification
+
+### Symptom
+
+350,301 out of 2,136,829 EthereumTx rows (16.4%) had `_from=0x000...0` and `to=NULL`. This caused API responses to show `executor=0x000...0`, `to=null`, `gasUsed=null`, `fee=null` for affected transactions. ~1,363 Safes impacted across the `all-transactions` endpoint.
+
+### Root Cause
+
+The safe_events indexer created **stub** EthereumTx rows when processing Safe event logs:
+
+```sql
+INSERT INTO history_ethereumtx (tx_hash, block_id, transaction_index, _from, ...)
+VALUES ($1, $2, $3, '\x0000000000000000000000000000000000000000', 0, 0, ...)
+ON CONFLICT (tx_hash) DO NOTHING
+```
+
+Event logs only contain event data (topics, data), not the full transaction (from, to, gas, nonce, etc.). The comment said "full data filled by a later pass" but that pass never happened for most transactions. Only txs with ERC20 Transfer events got enriched by the ERC20 indexer.
+
+**Django's approach**: Django NEVER creates stubs. Its `IndexService.txs_create_or_update_from_tx_hashes()` is called by every indexer BEFORE processing events. It batch-fetches `eth_getTransactionByHash` + `eth_getTransactionReceipt` for all unique tx hashes, then inserts complete rows. The decoded event processing only starts after all EthereumTx rows are fully populated.
+
+### Fix — Match Django (Option B: no stubs)
+
+**1. New shared module `tx_enrichment.rs`** — Rust equivalent of Django's `txs_create_or_update_from_tx_hashes()`:
+   - `enrich_tx_hashes(pool, rpc, tx_hashes)` — deduplicates, DB-first lookup (excludes stubs), batch RPC for unknowns (`get_transactions_batch` + `get_transaction_receipts_batch`), inserts complete EthereumTx rows with `ON CONFLICT DO UPDATE SET`
+   - Extracted shared helpers: `find_known_blocks`, `find_known_tx_hashes`, `insert_ethereum_tx_full`, hex utils
+
+**2. New RPC method `get_transaction_receipts_batch()`** in `provider.rs`:
+   - `EthTransactionReceipt` struct (gas_used, status, logs, effective_gas_price)
+   - Batch fetch via `call_raw_batch()` (40-item sub-batches, rate-limited)
+
+**3. Wired into `index_safe_events()` handler**:
+   ```
+   [existing] filter logs → known_safe_addrs
+   [NEW]      collect unique tx_hashes from filtered logs
+   [NEW]      enrich_tx_hashes(pool, rpc, &tx_hashes)
+   [NEW]      if enrichment fails → skip batch, retry next cycle
+   [existing] for log in &logs { process_log(...) }
+   ```
+
+**4. Removed stub INSERTs** from `safe_events.rs`:
+   - `process_log()` line 221-233 — deleted
+   - `handle_proxy_creation()` line 571-580 — deleted
+   - If a tx hash wasn't enriched, InternalTx INSERT fails with FK violation (fail loud)
+
+**5. Backfill CLI**: `--backfill-ethereum-tx [--batch-size N]` — queries stubs, enriches via batch RPC, loops until 0 remain
+
+### Files Changed
+
+| File | Change |
+|------|--------|
+| `crates/indexer/src/tx_enrichment.rs` | **NEW** — shared enrichment module |
+| `crates/indexer/src/provider.rs` | Added `EthTransactionReceipt`, `get_transaction_receipts_batch()` |
+| `crates/indexer/src/lib.rs` | Added `pub mod tx_enrichment` |
+| `crates/worker/src/jobs/indexing.rs` | Wired `enrich_tx_hashes()` before `process_log` loop |
+| `crates/indexer/src/indexers/safe_events.rs` | Removed both stub INSERTs |
+| `crates/worker/src/main.rs` | Added `--backfill-ethereum-tx` CLI command |
+
+### Verification
+
+Pre-fix snapshot: 350,301 stubs, ~1,363 affected Safes. After backfill + fix: 0 stubs expected.
+
+---
+
 ### Summary of Action Items
 
 | Priority | Issue | Bug # | Status |
@@ -2057,7 +2124,7 @@ ORDER BY timestamp DESC, log_index DESC NULLS LAST, trace_address DESC NULLS LAS
 | **P0** | Out-of-order nonce rewind | 26 | **FIXED** |
 | **P0** | Missing tokenInfo enrichment | 27 | **FIXED** |
 | **P0** | SafeStatus duplication (module tx creates state rows) | 21 | **FIXED** |
-| **P1** | EthereumTx missing receipt fields | 23 | Add receipt fetch step |
+| **P1** | EthereumTx missing receipt fields | 23 | Superseded by Bug 42 |
 | **P1** | Missing `module_guard` column | 22 | Migration + model update |
 | **P2** | SafeLastStatus master_copy pattern 2 | 24 | Investigation |
 | **P2** | enabled_modules divergence | 25 | Likely resolves with Bug 21 fix |
@@ -2074,4 +2141,5 @@ ORDER BY timestamp DESC, log_index DESC NULLS LAST, trace_address DESC NULLS LAS
 | **P1** | Transfers: double COUNT query | 39 | **FIXED** |
 | **P2** | Token info N+1 query | 40 | **FIXED** |
 | **P1** | Pagination: non-deterministic ORDER BY | 41 | **FIXED** |
+| **P0** | EthereumTx stubs: _from=0, to=NULL, no receipt data | 42 | **FIXED** |
 | **—** | Extra ERC20/blocks/tokens | — | Rust is more thorough, acceptable |

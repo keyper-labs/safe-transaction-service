@@ -55,6 +55,15 @@ enum CliCommand {
     /// Resets SafeStatus and marks events for reprocessing.
     /// Equivalent to Django's `manage.py process_txs_again`.
     ReprocessSafes { addresses: Vec<String> },
+    /// `--backfill-ethereum-tx [--batch-size N] [--from-block N] [--safe 0xABC ...]`
+    /// Enriches stub EthereumTx rows (from=0x000, to=NULL) with full RPC data.
+    /// --from-block: only backfill stubs for txs in blocks >= N
+    /// --safe: only backfill stubs related to specific Safe addresses (via SafeRelevantTransaction)
+    BackfillEthereumTx {
+        batch_size: usize,
+        from_block: Option<i64>,
+        addresses: Vec<String>,
+    },
 }
 
 fn parse_args() -> anyhow::Result<CliCommand> {
@@ -73,6 +82,13 @@ fn parse_args() -> anyhow::Result<CliCommand> {
     if args.contains(&"--reprocess-safes".to_string()) {
         let addresses = parse_safe_addresses(&args);
         return Ok(CliCommand::ReprocessSafes { addresses });
+    }
+
+    if args.contains(&"--backfill-ethereum-tx".to_string()) {
+        let batch_size = parse_optional_usize(&args, "--batch-size").unwrap_or(200);
+        let from_block = parse_optional_usize(&args, "--from-block").map(|v| v as i64);
+        let addresses = parse_safe_addresses(&args);
+        return Ok(CliCommand::BackfillEthereumTx { batch_size, from_block, addresses });
     }
 
     Ok(CliCommand::Worker)
@@ -102,6 +118,11 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
         .collect()
+}
+
+fn parse_optional_usize(args: &[String], flag: &str) -> Option<usize> {
+    let idx = args.iter().position(|a| a == flag)?;
+    args.get(idx + 1)?.parse::<usize>().ok()
 }
 
 fn parse_from_block(args: &[String]) -> anyhow::Result<u64> {
@@ -293,6 +314,125 @@ async fn main() -> anyhow::Result<()> {
                     );
                 }
                 tracing::info!("reprocess-safes: done. TxProcessor will rebuild on next cycle.");
+            }
+        }
+        CliCommand::BackfillEthereumTx { batch_size, from_block, addresses } => {
+            let Some(ref rpc) = state.rpc else {
+                anyhow::bail!("backfill-ethereum-tx requires ETHEREUM_NODE_URL");
+            };
+
+            // Build filter-aware query for stubs
+            let has_safe_filter = !addresses.is_empty();
+            let safe_bytes: Vec<Vec<u8>> = addresses.iter().filter_map(|a| {
+                let hex = a.strip_prefix("0x").unwrap_or(a);
+                hex_decode(hex).filter(|b| b.len() == 20)
+            }).collect();
+
+            if has_safe_filter {
+                tracing::info!(
+                    batch_size, from_block, safes = safe_bytes.len(),
+                    "backfill-ethereum-tx: starting (filtered by {} Safe addresses)", safe_bytes.len()
+                );
+            } else {
+                tracing::info!(batch_size, from_block, "backfill-ethereum-tx: starting (all stubs)");
+            }
+
+            // Count total stubs for progress reporting
+            let total_stubs: i64 = if has_safe_filter {
+                sqlx::query_scalar(
+                    r#"SELECT COUNT(DISTINCT etx.tx_hash) FROM history_ethereumtx etx
+                       JOIN history_saferelevanttransaction srt ON srt.ethereum_tx_id = etx.tx_hash
+                       WHERE (etx._from = '\x0000000000000000000000000000000000000000' OR etx."to" IS NULL)
+                         AND srt.safe = ANY($1)
+                         AND ($2::int IS NULL OR etx.block_id >= $2)"#,
+                )
+                .bind(&safe_bytes)
+                .bind(from_block)
+                .fetch_one(&state.pool)
+                .await
+                .context("count stubs")?
+            } else {
+                sqlx::query_scalar(
+                    r#"SELECT COUNT(*) FROM history_ethereumtx
+                       WHERE (_from = '\x0000000000000000000000000000000000000000' OR "to" IS NULL)
+                         AND ($1::int IS NULL OR block_id >= $1)"#,
+                )
+                .bind(from_block)
+                .fetch_one(&state.pool)
+                .await
+                .context("count stubs")?
+            };
+
+            tracing::info!(total_stubs, "backfill-ethereum-tx: found stubs to process");
+
+            let mut total_enriched = 0u64;
+            let mut round = 0u64;
+
+            loop {
+                // Query next batch of stubs with optional filters
+                let stubs: Vec<Vec<u8>> = if has_safe_filter {
+                    sqlx::query_scalar(
+                        r#"SELECT DISTINCT etx.tx_hash FROM history_ethereumtx etx
+                           JOIN history_saferelevanttransaction srt ON srt.ethereum_tx_id = etx.tx_hash
+                           WHERE (etx._from = '\x0000000000000000000000000000000000000000' OR etx."to" IS NULL)
+                             AND srt.safe = ANY($1)
+                             AND ($2::int IS NULL OR etx.block_id >= $2)
+                           ORDER BY etx.tx_hash
+                           LIMIT $3"#,
+                    )
+                    .bind(&safe_bytes)
+                    .bind(from_block)
+                    .bind(batch_size as i64)
+                    .fetch_all(&state.pool)
+                    .await
+                    .context("query stubs (safe-filtered)")?
+                } else {
+                    sqlx::query_scalar(
+                        r#"SELECT tx_hash FROM history_ethereumtx
+                           WHERE (_from = '\x0000000000000000000000000000000000000000' OR "to" IS NULL)
+                             AND ($1::int IS NULL OR block_id >= $1)
+                           ORDER BY tx_hash
+                           LIMIT $2"#,
+                    )
+                    .bind(from_block)
+                    .bind(batch_size as i64)
+                    .fetch_all(&state.pool)
+                    .await
+                    .context("query stubs")?
+                };
+
+                if stubs.is_empty() {
+                    tracing::info!(
+                        total_enriched, rounds = round, total_stubs,
+                        "backfill-ethereum-tx: complete, no stubs remaining"
+                    );
+                    break;
+                }
+
+                let tx_hashes: Vec<String> = stubs
+                    .iter()
+                    .map(|h| format!("0x{}", h.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+                    .collect();
+
+                match indexer::tx_enrichment::enrich_tx_hashes(&state.pool, rpc, &tx_hashes).await {
+                    Ok(enriched) => {
+                        total_enriched += enriched as u64;
+                        round += 1;
+                        let remaining = total_stubs - total_enriched as i64;
+                        tracing::info!(
+                            round,
+                            batch = tx_hashes.len(),
+                            enriched,
+                            total_enriched,
+                            remaining,
+                            "backfill-ethereum-tx: batch done"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, round, "backfill-ethereum-tx: batch failed, continuing");
+                        round += 1;
+                    }
+                }
             }
         }
     }

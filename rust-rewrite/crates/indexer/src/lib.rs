@@ -7,4 +7,5 @@ pub mod eth_call;
 pub mod indexers;
 pub mod provider;
 pub mod reorg;
+pub mod tx_enrichment;
 pub mod tx_processor;

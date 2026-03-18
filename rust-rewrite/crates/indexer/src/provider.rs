@@ -79,6 +79,28 @@ pub struct EthTransaction {
     pub transaction_index: String,
 }
 
+/// Transaction receipt from `eth_getTransactionReceipt`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct EthTransactionReceipt {
+    #[serde(rename = "transactionHash")]
+    pub transaction_hash: String,
+    #[serde(rename = "transactionIndex", default)]
+    pub transaction_index: String,
+    #[serde(rename = "blockNumber")]
+    pub block_number: String,
+    #[serde(rename = "gasUsed")]
+    pub gas_used: String,
+    /// EIP-1559 effective gas price; may be absent on pre-EIP-1559 chains.
+    #[serde(rename = "effectiveGasPrice", default)]
+    pub effective_gas_price: Option<String>,
+    /// `"0x1"` for success, `"0x0"` for revert. `None` for pre-Byzantium.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Full receipt logs array.
+    #[serde(default)]
+    pub logs: Vec<serde_json::Value>,
+}
+
 /// Filter parameters for `trace_filter` RPC method.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TraceFilter {
@@ -313,6 +335,25 @@ impl RpcClient {
         if result.is_null() {
             return Err(IndexerError::Decode(format!(
                 "transaction {tx_hash} not found"
+            )));
+        }
+        serde_json::from_value(result).map_err(|e| IndexerError::Decode(e.to_string()))
+    }
+
+    /// Fetches a transaction receipt by hash via `eth_getTransactionReceipt`.
+    pub async fn get_transaction_receipt(
+        &self,
+        tx_hash: &str,
+    ) -> Result<EthTransactionReceipt, IndexerError> {
+        let result = self
+            .call_raw(
+                "eth_getTransactionReceipt",
+                serde_json::json!([tx_hash]),
+            )
+            .await?;
+        if result.is_null() {
+            return Err(IndexerError::Decode(format!(
+                "receipt for {tx_hash} not found"
             )));
         }
         serde_json::from_value(result).map_err(|e| IndexerError::Decode(e.to_string()))
@@ -574,6 +615,62 @@ impl RpcClient {
         Ok(txs)
     }
 
+    /// Fetch multiple transaction receipts in a single batch RPC call.
+    ///
+    /// Returns successfully parsed receipts. Missing/errored receipts are skipped.
+    pub async fn get_transaction_receipts_batch(
+        &self,
+        tx_hashes: &[&str],
+    ) -> Result<Vec<EthTransactionReceipt>, IndexerError> {
+        if tx_hashes.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let calls: Vec<(&str, serde_json::Value)> = tx_hashes
+            .iter()
+            .map(|hash| {
+                (
+                    "eth_getTransactionReceipt",
+                    serde_json::json!([hash]),
+                )
+            })
+            .collect();
+
+        let results = self.call_raw_batch(&calls).await?;
+
+        let mut receipts = Vec::with_capacity(results.len());
+        let mut skipped = 0usize;
+        for (i, result) in results.into_iter().enumerate() {
+            if result.is_null() {
+                skipped += 1;
+                tracing::debug!(tx = tx_hashes[i], "batch: receipt returned null, skipping");
+                continue;
+            }
+            match serde_json::from_value::<EthTransactionReceipt>(result) {
+                Ok(receipt) => receipts.push(receipt),
+                Err(e) => {
+                    skipped += 1;
+                    tracing::warn!(
+                        tx = tx_hashes[i],
+                        error = %e,
+                        "batch: failed to parse transaction receipt"
+                    );
+                }
+            }
+        }
+
+        if skipped > 0 {
+            tracing::warn!(
+                requested = tx_hashes.len(),
+                fetched = receipts.len(),
+                skipped,
+                "get_transaction_receipts_batch: some receipts returned null from RPC"
+            );
+        }
+
+        Ok(receipts)
+    }
+
     /// Returns the client version string via `web3_clientVersion`.
     pub async fn client_version(&self) -> Result<String, IndexerError> {
         let result = self.call_raw("web3_clientVersion", serde_json::json!([])).await?;
@@ -747,6 +844,44 @@ mod tests {
         client.id.fetch_add(1, Ordering::Relaxed);
         let url2 = client.next_url().to_string();
         assert_ne!(url1, url2);
+    }
+
+    #[test]
+    fn eth_transaction_receipt_deserializes() {
+        let json = serde_json::json!({
+            "transactionHash": "0xabcd",
+            "transactionIndex": "0x0",
+            "blockNumber": "0x10",
+            "gasUsed": "0x5208",
+            "effectiveGasPrice": "0x3b9aca00",
+            "status": "0x1",
+            "logs": [
+                {"logIndex": "0x0", "data": "0x"}
+            ]
+        });
+        let receipt: EthTransactionReceipt = serde_json::from_value(json).unwrap();
+        assert_eq!(receipt.transaction_hash, "0xabcd");
+        assert_eq!(receipt.block_number, "0x10");
+        assert_eq!(receipt.gas_used, "0x5208");
+        assert_eq!(receipt.effective_gas_price, Some("0x3b9aca00".to_string()));
+        assert_eq!(receipt.status, Some("0x1".to_string()));
+        assert_eq!(receipt.logs.len(), 1);
+    }
+
+    #[test]
+    fn eth_transaction_receipt_deserializes_minimal() {
+        // Pre-EIP-1559 receipt without effectiveGasPrice or status
+        let json = serde_json::json!({
+            "transactionHash": "0x1234",
+            "blockNumber": "0xff",
+            "gasUsed": "0x100"
+        });
+        let receipt: EthTransactionReceipt = serde_json::from_value(json).unwrap();
+        assert_eq!(receipt.transaction_hash, "0x1234");
+        assert_eq!(receipt.transaction_index, ""); // default
+        assert!(receipt.effective_gas_price.is_none());
+        assert!(receipt.status.is_none());
+        assert!(receipt.logs.is_empty());
     }
 
     #[test]

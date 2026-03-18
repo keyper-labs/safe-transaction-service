@@ -18,6 +18,7 @@ use indexer::indexers::safe_events::SafeEventsIndexer;
 use indexer::indexers::proxy_factory::ProxyFactoryIndexer;
 use indexer::indexers::events::{extract_proxy_from_creation, is_proxy_creation_topic};
 use indexer::provider::{RpcClient, parse_hex_u64};
+use indexer::tx_enrichment;
 
 /// Shared state injected into every job handler via `Data<WorkerState>`.
 #[derive(Clone)]
@@ -311,6 +312,63 @@ pub async fn index_safe_events(
                 has_ee20 = known_safe_addrs.contains("0xee20ace3afc5f751b9c01dc43a24ce2cf669c812"),
                 "index_safe_events: post-filter built"
             );
+
+            // ── Enrich EthereumTx rows BEFORE processing events (match Django) ──
+            // Collect unique tx hashes from logs that will be processed (known Safe
+            // or ProxyCreation). Fetch full tx + receipt data from RPC, insert
+            // complete EthereumTx rows so process_log never needs stubs.
+            {
+                let mut seen_hashes = std::collections::HashSet::new();
+                let unique_tx_hashes: Vec<String> = logs
+                    .iter()
+                    .filter(|log| {
+                        let log_addr = log.address.to_lowercase();
+                        let topic0 = log.topics.first().map(String::as_str).unwrap_or("");
+                        is_proxy_creation_topic(topic0) || known_safe_addrs.contains(&log_addr)
+                    })
+                    .filter_map(|log| {
+                        if seen_hashes.insert(log.transaction_hash.clone()) {
+                            Some(log.transaction_hash.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                if !unique_tx_hashes.is_empty() {
+                    tracing::debug!(
+                        total_hashes = unique_tx_hashes.len(),
+                        from, to,
+                        sample_hash = %unique_tx_hashes.first().unwrap_or(&String::new()),
+                        "index_safe_events: starting EthereumTx enrichment"
+                    );
+                    let enrich_start = std::time::Instant::now();
+                    match tx_enrichment::enrich_tx_hashes(&state.pool, rpc, &unique_tx_hashes).await {
+                        Ok(enriched) => {
+                            let enrich_ms = enrich_start.elapsed().as_millis() as u64;
+                            let already_known = unique_tx_hashes.len() - enriched;
+                            tracing::info!(
+                                total_hashes = unique_tx_hashes.len(),
+                                enriched,
+                                already_known,
+                                enrich_ms,
+                                "index_safe_events: EthereumTx enrichment done"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                error = %e,
+                                total_hashes = unique_tx_hashes.len(),
+                                from, to,
+                                "index_safe_events: EthereumTx enrichment FAILED, skipping batch"
+                            );
+                            return Err(format!("EthereumTx enrichment failed: {e}"));
+                        }
+                    }
+                } else {
+                    tracing::debug!(from, to, "index_safe_events: no relevant tx hashes to enrich");
+                }
+            }
 
             let mut processed = 0usize;
             let mut skipped = 0usize;

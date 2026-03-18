@@ -217,20 +217,12 @@ impl SafeEventsIndexer {
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
-        // ── 1. Upsert EthereumTx (minimal row; full data filled by a later pass) ──
-        let _ = sqlx::query(
-            r#"
-            INSERT INTO history_ethereumtx (tx_hash, block_id, transaction_index, _from, gas, gas_price, data, nonce, value, created, modified)
-            VALUES ($1, $2, $3, '\x0000000000000000000000000000000000000000', 0, 0, '\x', 0, 0, NOW(), NOW())
-            ON CONFLICT (tx_hash) DO NOTHING
-            "#,
-        )
-        .bind(&tx_hash_bytes)
-        .bind(block_number)
-        .bind(transaction_index)
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+        // ── 1. EthereumTx row ──
+        // Full EthereumTx row (with _from, to, gas, etc.) is pre-inserted by
+        // tx_enrichment::enrich_tx_hashes() in the index_safe_events handler,
+        // BEFORE this method is called. No stub INSERT needed here.
+        // If the row is somehow missing, InternalTx INSERT will fail with FK
+        // violation — fail loud, not silently wrong.
 
         // ── 2. Handle SafeReceived (incoming ether) ──────────────────────────────
         // SafeReceived(address indexed sender, uint256 value)
@@ -567,17 +559,8 @@ impl SafeEventsIndexer {
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
-        // Upsert EthereumTx stub (needed for FK).
-        let _ = sqlx::query(
-            r#"INSERT INTO history_ethereumtx (tx_hash, block_id, _from, gas, gas_price, data, nonce, value, created, modified)
-               VALUES ($1, $2, '\x0000000000000000000000000000000000000000', 0, 0, '\x', 0, 0, NOW(), NOW())
-               ON CONFLICT (tx_hash) DO NOTHING"#,
-        )
-        .bind(&tx_hash_bytes)
-        .bind(block_number as i32)
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+        // EthereumTx row is pre-inserted by tx_enrichment::enrich_tx_hashes()
+        // in the index_safe_events handler. No stub needed here.
 
         // Upsert SafeContract — the core discovery step.
         let result = sqlx::query(
