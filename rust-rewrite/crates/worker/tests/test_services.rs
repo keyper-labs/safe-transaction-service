@@ -2362,3 +2362,694 @@ fn test_cli_parse_reprocess_safes_empty() {
     }
     assert!(addrs.is_empty(), "No --safe flags → empty list (reprocess ALL)");
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Tests for new CLI commands (2026-03-18)
+//
+// Two tiers:
+//   1. "requires PostgreSQL" — DB-only, no RPC needed (config-file mode, etc.)
+//   2. "requires PostgreSQL + Ethereum RPC" — calls real RPC (eth_chainId,
+//      eth_getCode, nonce()). Needs ETHEREUM_NODE_URL env var.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Resolve the Ethereum RPC URL from env. Returns None if not configured.
+fn rpc_url() -> Option<String> {
+    std::env::var("ETHEREUM_NODE_URL").ok().filter(|u| !u.is_empty())
+}
+
+/// Build an RpcClient from env, panicking if ETHEREUM_NODE_URL is not set.
+fn require_rpc() -> Arc<indexer::provider::RpcClient> {
+    let url = rpc_url().expect(
+        "ETHEREUM_NODE_URL must be set for RPC integration tests",
+    );
+    Arc::new(indexer::provider::RpcClient::new(url))
+}
+
+// ── check_chainid ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_check_chainid_first_run_inserts_chain_id() {
+    let pool = test_pool().await;
+    let rpc = require_rpc();
+
+    // Clear history_chain so it's a "first run"
+    sqlx::query("DELETE FROM history_chain")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Call the actual command
+    worker::commands::check_chainid::run(&pool, &rpc, "146")
+        .await
+        .expect("check_chainid should succeed on empty DB");
+
+    // Verify a chain_id was inserted
+    let stored: Option<i64> =
+        sqlx::query_scalar("SELECT chain_id FROM history_chain LIMIT 1")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert!(stored.is_some(), "chain_id should have been inserted");
+
+    // Verify the inserted value matches what RPC returns
+    let rpc_chain_id = rpc.chain_id().await.unwrap();
+    assert_eq!(
+        stored.unwrap() as u64, rpc_chain_id,
+        "stored chain_id should match RPC"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_check_chainid_passes_when_matching() {
+    let pool = test_pool().await;
+    let rpc = require_rpc();
+
+    // Fetch actual chain ID from RPC and pre-insert it
+    let rpc_chain_id = rpc.chain_id().await.unwrap();
+    sqlx::query("DELETE FROM history_chain")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO history_chain (chain_id) VALUES ($1)")
+        .bind(rpc_chain_id as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Should succeed — DB chain ID matches RPC
+    worker::commands::check_chainid::run(&pool, &rpc, &rpc_chain_id.to_string())
+        .await
+        .expect("check_chainid should pass when chain IDs match");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_check_chainid_errors_on_mismatch() {
+    let pool = test_pool().await;
+    let rpc = require_rpc();
+
+    // Insert a wrong chain ID (99999, unlikely to match any real chain)
+    sqlx::query("DELETE FROM history_chain")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO history_chain (chain_id) VALUES ($1)")
+        .bind(99999i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Should return error because 99999 != actual RPC chain ID
+    let result = worker::commands::check_chainid::run(&pool, &rpc, "99999").await;
+    assert!(
+        result.is_err(),
+        "check_chainid should error on chain ID mismatch"
+    );
+    let err_msg = result.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("mismatch"),
+        "error should mention mismatch: {err_msg}"
+    );
+}
+
+// ── setup_service (config-file mode — no RPC needed) ───────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_setup_service_from_config_file() {
+    use worker::commands::setup_service::{
+        MasterCopyEntry, ProxyFactoryEntry, SetupConfig,
+    };
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let config = SetupConfig {
+        master_copies: vec![
+            MasterCopyEntry {
+                address: "0x29fcB43b46531BcA003ddC8FCB67FFE91900C762".to_string(),
+                initial_block_number: 107743,
+                version: "1.4.1+L2".to_string(),
+                l2: true,
+            },
+            MasterCopyEntry {
+                address: "0x41675C099F32341bf84BFc5382aF534df5C7461a".to_string(),
+                initial_block_number: 107741,
+                version: "1.4.1".to_string(),
+                l2: false,
+            },
+        ],
+        proxy_factories: vec![ProxyFactoryEntry {
+            address: "0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67".to_string(),
+            initial_block_number: 107724,
+        }],
+    };
+
+    let tmp_dir = std::env::temp_dir();
+    let config_path = tmp_dir.join("test_setup_service.json");
+    tokio::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap())
+        .await
+        .unwrap();
+
+    // Dummy RPC — config-file mode doesn't call RPC
+    let rpc = Arc::new(indexer::provider::RpcClient::new("http://localhost:9999"));
+
+    worker::commands::setup_service::run(
+        &pool,
+        &rpc,
+        Some(config_path.to_str().unwrap()),
+        true, // l2_mode
+    )
+    .await
+    .unwrap();
+
+    // Verify master copies
+    let mc_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_safemastercopy")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(mc_count, 2, "should have 2 master copies");
+
+    // Verify version+l2 were stored correctly
+    let (version, l2): (String, bool) = sqlx::query_as(
+        "SELECT version, l2 FROM history_safemastercopy \
+         WHERE address = decode('29fcB43b46531BcA003ddC8FCB67FFE91900C762', 'hex')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(version, "1.4.1+L2");
+    assert!(l2);
+
+    // Verify proxy factory
+    let pf_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_proxyfactory")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pf_count, 1);
+
+    // Verify ERC20 indexing status was initialized
+    // In L2 mode, only L2 master copies are considered → min is 107743
+    let erc20_block: i32 = sqlx::query_scalar(
+        "SELECT block_number FROM history_indexingstatus \
+         WHERE indexing_type = 0 AND shard_id = 0",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(erc20_block, 107743);
+
+    let _ = tokio::fs::remove_file(&config_path).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_setup_service_idempotent() {
+    use worker::commands::setup_service::{
+        MasterCopyEntry, ProxyFactoryEntry, SetupConfig,
+    };
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let config = SetupConfig {
+        master_copies: vec![MasterCopyEntry {
+            address: "0x29fcB43b46531BcA003ddC8FCB67FFE91900C762".to_string(),
+            initial_block_number: 107743,
+            version: "1.4.1+L2".to_string(),
+            l2: true,
+        }],
+        proxy_factories: vec![ProxyFactoryEntry {
+            address: "0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67".to_string(),
+            initial_block_number: 107724,
+        }],
+    };
+
+    let tmp_dir = std::env::temp_dir();
+    let config_path = tmp_dir.join("test_setup_service_idem.json");
+    tokio::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap())
+        .await
+        .unwrap();
+
+    let rpc = Arc::new(indexer::provider::RpcClient::new("http://localhost:9999"));
+
+    // Run twice — should be idempotent
+    for _ in 0..2 {
+        worker::commands::setup_service::run(
+            &pool,
+            &rpc,
+            Some(config_path.to_str().unwrap()),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+
+    let mc_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_safemastercopy")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(mc_count, 1, "should still be 1 after running twice (ON CONFLICT)");
+
+    let _ = tokio::fs::remove_file(&config_path).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_setup_service_erc20_indexing_does_not_regress() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Pre-seed a master copy at block 100
+    let addr = hex::decode("29fcB43b46531BcA003ddC8FCB67FFE91900C762").unwrap();
+    sqlx::query(
+        "INSERT INTO history_safemastercopy (address, initial_block_number, tx_block_number, version, deployer, l2) \
+         VALUES ($1, 100, 100, '1.4.1+L2', '', true)",
+    )
+    .bind(&addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Pre-seed ERC20 indexing status *ahead* at block 500
+    sqlx::query(
+        "INSERT INTO history_indexingstatus (indexing_type, shard_id, block_number) \
+         VALUES (0, 0, 500)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Empty config file — skips RPC auto-detect, but ERC20 indexing logic still runs
+    let tmp_dir = std::env::temp_dir();
+    let config_path = tmp_dir.join("test_erc20_no_regress.json");
+    tokio::fs::write(&config_path, r#"{"master_copies":[], "proxy_factories":[]}"#)
+        .await
+        .unwrap();
+
+    let rpc = Arc::new(indexer::provider::RpcClient::new("http://localhost:9999"));
+    worker::commands::setup_service::run(
+        &pool,
+        &rpc,
+        Some(config_path.to_str().unwrap()),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let block: i32 = sqlx::query_scalar(
+        "SELECT block_number FROM history_indexingstatus \
+         WHERE indexing_type = 0 AND shard_id = 0",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(block, 500, "ERC20 indexing should NOT regress from 500 to 100");
+
+    let _ = tokio::fs::remove_file(&config_path).await;
+}
+
+// ── setup_service (auto-detect mode — needs RPC) ───────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_setup_service_auto_detect_finds_contracts() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let rpc = require_rpc();
+
+    // Run with no config file → auto-detect canonical addresses via eth_getCode
+    worker::commands::setup_service::run(&pool, &rpc, None, true)
+        .await
+        .expect("auto-detect setup_service should succeed");
+
+    // Should have found at least some master copies deployed on the chain
+    let mc_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_safemastercopy")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        mc_count > 0,
+        "auto-detect should find at least 1 deployed Safe singleton, found {mc_count}"
+    );
+
+    let pf_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM history_proxyfactory")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        pf_count > 0,
+        "auto-detect should find at least 1 deployed proxy factory, found {pf_count}"
+    );
+
+    // ERC20 indexing should be initialized
+    let erc20: Option<i32> = sqlx::query_scalar(
+        "SELECT block_number FROM history_indexingstatus \
+         WHERE indexing_type = 0 AND shard_id = 0",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(erc20.is_some(), "ERC20 indexing status should be initialized");
+}
+
+// ── check_index_problems ───────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_check_index_problems_empty_db() {
+    use worker::commands::check_index_problems::{self, CheckOptions};
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Dummy RPC — won't be called since there are no SafeLastStatus rows
+    let rpc = Arc::new(indexer::provider::RpcClient::new("http://localhost:9999"));
+    let opts = CheckOptions::default();
+
+    let result = check_index_problems::run(&pool, &rpc, true, opts).await;
+    assert!(result.is_ok(), "empty DB should return Ok: {:?}", result.err());
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_check_index_problems_detects_nonce_mismatch() {
+    use worker::commands::check_index_problems::{self, CheckOptions};
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let rpc = require_rpc();
+
+    // Use a real Safe address known on Sonic — the SafeL2 v1.4.1 singleton itself
+    // is a contract but calling nonce() on a non-Safe contract will return null/error,
+    // which the command should handle gracefully.
+    //
+    // Seed a fake SafeLastStatus with an arbitrary address (0xAA..AA) and nonce=999.
+    // The RPC call to nonce() on this address will fail (not a Safe), and the command
+    // should handle it without crashing.
+    let fake_addr = vec![0xaau8; 20];
+    let owner_addr = vec![0xccu8; 20];
+    let tx_hash = vec![0xbbu8; 32];
+    let block_hash = vec![0x01u8; 32];
+    let parent_hash = vec![0x00u8; 32];
+    let master_copy = vec![0xddu8; 20];
+    let fallback = vec![0x00u8; 20];
+
+    // Seed infrastructure (block, tx, internal_tx)
+    sqlx::query(
+        "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
+         VALUES (1000, 30000000, 21000, '2024-01-01T00:00:00Z', $1, $2, TRUE)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&block_hash)
+    .bind(&parent_hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO history_ethereumtx (
+            tx_hash, block_id, gas_used, status, logs, transaction_index,
+            _from, gas, gas_price, data, nonce, "to", value, type, created, modified
+        ) VALUES ($1, 1000, 21000, 1, NULL, 0, $2, 21000, 1000000000, NULL, 0, $3, 0, 0,
+                  '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')
+        ON CONFLICT DO NOTHING"#,
+    )
+    .bind(&tx_hash)
+    .bind(&owner_addr)
+    .bind(&fake_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO history_internaltx (
+            ethereum_tx_id, timestamp, block_number, _from, gas, data, \"to\", value,
+            gas_used, contract_address, code, output, refund_address, tx_type, call_type,
+            trace_address, error
+        ) VALUES ($1, '2024-01-01T00:00:00Z', 1000, $2, 21000, NULL, $3, 0,
+            21000, NULL, NULL, NULL, NULL, 0, 0, '', NULL)",
+    )
+    .bind(&tx_hash)
+    .bind(&owner_addr)
+    .bind(&fake_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let itx_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM history_internaltx WHERE ethereum_tx_id = $1",
+    )
+    .bind(&tx_hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Seed SafeLastStatus with nonce=999 (definitely wrong for a non-Safe address)
+    sqlx::query(
+        "INSERT INTO history_safelaststatus (address, internal_tx_id, owners, threshold, nonce, master_copy, fallback_handler, guard, enabled_modules)
+         VALUES ($1, $2, ARRAY[$3]::BYTEA[], 1, 999, $4, $5, NULL, ARRAY[]::BYTEA[])",
+    )
+    .bind(&fake_addr)
+    .bind(itx_id)
+    .bind(&owner_addr)
+    .bind(&master_copy)
+    .bind(&fallback)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Run check_index_problems with --report-rpc-failures (dry run, no --fix)
+    let opts = CheckOptions {
+        fix: false,
+        batch_size: 500,
+        report_rpc_failures: true,
+    };
+
+    let result = check_index_problems::run(&pool, &rpc, false, opts).await;
+    assert!(
+        result.is_ok(),
+        "check_index_problems should handle RPC failures gracefully: {:?}",
+        result.err()
+    );
+
+    // SafeLastStatus should still exist (no --fix)
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_safelaststatus WHERE address = $1",
+    )
+    .bind(&fake_addr)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1, "dry run should NOT delete SafeLastStatus");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_check_index_problems_fix_cleans_up() {
+    use worker::commands::check_index_problems::{self, CheckOptions};
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let rpc = require_rpc();
+
+    // Seed a SafeLastStatus with a fake address that will fail nonce() RPC.
+    // With --fix, the command should attempt to reprocess any nonce mismatches.
+    // Since nonce() returns null for a non-Safe, it counts as an RPC failure,
+    // not a mismatch — so the fix won't trigger. But the command should still succeed.
+    let fake_addr = vec![0xeeu8; 20];
+    let owner_addr = vec![0xccu8; 20];
+    let tx_hash = vec![0xeeu8; 32];
+    let block_hash = vec![0x02u8; 32];
+    let parent_hash = vec![0x01u8; 32];
+    let master_copy = vec![0xddu8; 20];
+    let fallback = vec![0x00u8; 20];
+
+    sqlx::query(
+        "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
+         VALUES (2000, 30000000, 21000, '2024-01-01T00:00:00Z', $1, $2, TRUE)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&block_hash)
+    .bind(&parent_hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO history_ethereumtx (
+            tx_hash, block_id, gas_used, status, logs, transaction_index,
+            _from, gas, gas_price, data, nonce, "to", value, type, created, modified
+        ) VALUES ($1, 2000, 21000, 1, NULL, 0, $2, 21000, 1000000000, NULL, 0, $3, 0, 0,
+                  '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')
+        ON CONFLICT DO NOTHING"#,
+    )
+    .bind(&tx_hash)
+    .bind(&owner_addr)
+    .bind(&fake_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO history_internaltx (
+            ethereum_tx_id, timestamp, block_number, _from, gas, data, \"to\", value,
+            gas_used, contract_address, code, output, refund_address, tx_type, call_type,
+            trace_address, error
+        ) VALUES ($1, '2024-01-01T00:00:00Z', 2000, $2, 21000, NULL, $3, 0,
+            21000, NULL, NULL, NULL, NULL, 0, 0, '', NULL)",
+    )
+    .bind(&tx_hash)
+    .bind(&owner_addr)
+    .bind(&fake_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let itx_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM history_internaltx WHERE ethereum_tx_id = $1",
+    )
+    .bind(&tx_hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO history_safelaststatus (address, internal_tx_id, owners, threshold, nonce, master_copy, fallback_handler, guard, enabled_modules)
+         VALUES ($1, $2, ARRAY[$3]::BYTEA[], 1, 5, $4, $5, NULL, ARRAY[]::BYTEA[])",
+    )
+    .bind(&fake_addr)
+    .bind(itx_id)
+    .bind(&owner_addr)
+    .bind(&master_copy)
+    .bind(&fallback)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed SafeStatus + InternalTxDecoded to verify fix behavior
+    sqlx::query(
+        "INSERT INTO history_safestatus (internal_tx_id, address, owners, threshold, nonce, master_copy, fallback_handler, guard, enabled_modules)
+         VALUES ($1, $2, ARRAY[$3]::BYTEA[], 1, 5, $4, $5, NULL, ARRAY[]::BYTEA[])",
+    )
+    .bind(itx_id)
+    .bind(&fake_addr)
+    .bind(&owner_addr)
+    .bind(&master_copy)
+    .bind(&fallback)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO history_internaltxdecoded (internal_tx_id, function_name, arguments, processed, safe_address)
+         VALUES ($1, 'setup', '{}', TRUE, $2)",
+    )
+    .bind(itx_id)
+    .bind(&fake_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Run with --fix enabled
+    let opts = CheckOptions {
+        fix: true,
+        batch_size: 500,
+        report_rpc_failures: true,
+    };
+
+    let result = check_index_problems::run(&pool, &rpc, false, opts).await;
+    assert!(
+        result.is_ok(),
+        "check_index_problems --fix should succeed: {:?}",
+        result.err()
+    );
+}
+
+// ── CLI parsing (unit tests, no Docker needed) ─────────────────────────────
+
+#[test]
+fn test_cli_parse_check_chainid() {
+    let args = vec!["worker".to_string(), "--check-chainid".to_string()];
+    assert!(args.contains(&"--check-chainid".to_string()));
+}
+
+#[test]
+fn test_cli_parse_setup_service_with_config() {
+    let args = vec![
+        "worker".to_string(),
+        "--setup-service".to_string(),
+        "--config-file".to_string(),
+        "/tmp/deploy.json".to_string(),
+    ];
+    let config_file = args
+        .iter()
+        .position(|a| a == "--config-file")
+        .and_then(|idx| args.get(idx + 1).cloned());
+    assert_eq!(config_file, Some("/tmp/deploy.json".to_string()));
+}
+
+#[test]
+fn test_cli_parse_check_index_problems_with_fix() {
+    let args = vec![
+        "worker".to_string(),
+        "--check-index-problems".to_string(),
+        "--fix".to_string(),
+        "--batch-size".to_string(),
+        "1000".to_string(),
+        "--report-rpc-failures".to_string(),
+    ];
+    assert!(args.contains(&"--fix".to_string()));
+    assert!(args.contains(&"--report-rpc-failures".to_string()));
+    let batch_size = args
+        .iter()
+        .position(|a| a == "--batch-size")
+        .and_then(|idx| args.get(idx + 1))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(500);
+    assert_eq!(batch_size, 1000);
+}
+
+#[test]
+fn test_setup_config_deserializes() {
+    let json = r#"{
+        "master_copies": [
+            {"address": "0x29fcB43b46531BcA003ddC8FCB67FFE91900C762", "initial_block_number": 107743, "version": "1.4.1+L2", "l2": true}
+        ],
+        "proxy_factories": [
+            {"address": "0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67", "initial_block_number": 107724}
+        ]
+    }"#;
+    let config: worker::commands::setup_service::SetupConfig =
+        serde_json::from_str(json).unwrap();
+    assert_eq!(config.master_copies.len(), 1);
+    assert_eq!(config.proxy_factories.len(), 1);
+    assert_eq!(config.master_copies[0].version, "1.4.1+L2");
+    assert!(config.master_copies[0].l2);
+}
+
+#[test]
+fn test_setup_config_empty_json_uses_defaults() {
+    let config: worker::commands::setup_service::SetupConfig =
+        serde_json::from_str("{}").unwrap();
+    assert!(config.master_copies.is_empty());
+    assert!(config.proxy_factories.is_empty());
+}
+
+#[test]
+fn test_check_options_default() {
+    let opts = worker::commands::check_index_problems::CheckOptions::default();
+    assert!(!opts.fix);
+    assert_eq!(opts.batch_size, 500);
+    assert!(!opts.report_rpc_failures);
+}

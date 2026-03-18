@@ -14,6 +14,7 @@ use indexer::provider::RpcClient;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
+use worker::commands;
 use worker::jobs::indexing::{
     reindex_erc20_events, reindex_master_copies, ReindexErc20EventsJob, ReindexMasterCopiesJob,
     WorkerState,
@@ -64,6 +65,22 @@ enum CliCommand {
         from_block: Option<i64>,
         addresses: Vec<String>,
     },
+    /// `--check-chainid`
+    /// Validates the RPC node's eth_chainId matches the DB's history_chain table.
+    /// Equivalent to Django's `manage.py check_chainid_matches`.
+    CheckChainId,
+    /// `--setup-service [--config-file path.json]`
+    /// Seeds SafeMasterCopy + ProxyFactory records and initializes ERC20 indexing status.
+    /// Equivalent to Django's `manage.py setup_service`.
+    SetupService { config_file: Option<String> },
+    /// `--check-index-problems [--fix] [--batch-size N] [--report-rpc-failures]`
+    /// Compares stored nonce vs on-chain nonce for all Safes to detect indexing drift.
+    /// Equivalent to Django's `manage.py check_index_problems`.
+    CheckIndexProblems {
+        fix: bool,
+        batch_size: usize,
+        report_rpc_failures: bool,
+    },
 }
 
 fn parse_args() -> anyhow::Result<CliCommand> {
@@ -89,6 +106,22 @@ fn parse_args() -> anyhow::Result<CliCommand> {
         let from_block = parse_optional_usize(&args, "--from-block").map(|v| v as i64);
         let addresses = parse_safe_addresses(&args);
         return Ok(CliCommand::BackfillEthereumTx { batch_size, from_block, addresses });
+    }
+
+    if args.contains(&"--check-chainid".to_string()) {
+        return Ok(CliCommand::CheckChainId);
+    }
+
+    if args.contains(&"--setup-service".to_string()) {
+        let config_file = parse_optional_string(&args, "--config-file");
+        return Ok(CliCommand::SetupService { config_file });
+    }
+
+    if args.contains(&"--check-index-problems".to_string()) {
+        let fix = args.contains(&"--fix".to_string());
+        let batch_size = parse_optional_usize(&args, "--batch-size").unwrap_or(500);
+        let report_rpc_failures = args.contains(&"--report-rpc-failures".to_string());
+        return Ok(CliCommand::CheckIndexProblems { fix, batch_size, report_rpc_failures });
     }
 
     Ok(CliCommand::Worker)
@@ -123,6 +156,11 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
 fn parse_optional_usize(args: &[String], flag: &str) -> Option<usize> {
     let idx = args.iter().position(|a| a == flag)?;
     args.get(idx + 1)?.parse::<usize>().ok()
+}
+
+fn parse_optional_string(args: &[String], flag: &str) -> Option<String> {
+    let idx = args.iter().position(|a| a == flag)?;
+    args.get(idx + 1).cloned()
 }
 
 fn parse_from_block(args: &[String]) -> anyhow::Result<u64> {
@@ -434,6 +472,41 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+        }
+        CliCommand::CheckChainId => {
+            let rpc = state.rpc.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("--check-chainid requires ETHEREUM_NODE_URL")
+            })?;
+            commands::check_chainid::run(&state.pool, rpc, &state.config.chain_id).await?;
+        }
+        CliCommand::SetupService { config_file } => {
+            let rpc = state.rpc.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("--setup-service requires ETHEREUM_NODE_URL")
+            })?;
+            commands::setup_service::run(
+                &state.pool,
+                rpc,
+                config_file.as_deref(),
+                state.config.eth_l2_network,
+            )
+            .await?;
+        }
+        CliCommand::CheckIndexProblems { fix, batch_size, report_rpc_failures } => {
+            let rpc = state.rpc.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("--check-index-problems requires ETHEREUM_NODE_URL")
+            })?;
+            let opts = commands::check_index_problems::CheckOptions {
+                fix,
+                batch_size,
+                report_rpc_failures,
+            };
+            commands::check_index_problems::run(
+                &state.pool,
+                rpc,
+                state.config.eth_l2_network,
+                opts,
+            )
+            .await?;
         }
     }
 

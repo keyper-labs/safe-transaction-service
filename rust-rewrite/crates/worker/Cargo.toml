@@ -25,6 +25,7 @@ sqlx        = { workspace = true }
 chrono      = { workspace = true }
 redis       = { workspace = true }
 common      = { workspace = true }
+hex         = { workspace = true }
 indexer     = { workspace = true }
 tower       = { workspace = true }
 tikv-jemallocator = "0.6"
