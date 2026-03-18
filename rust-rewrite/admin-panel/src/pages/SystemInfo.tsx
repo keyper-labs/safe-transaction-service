@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Check, X, Loader2, Eye, EyeOff } from 'lucide-react'
-import { useServiceInfo, useSingletons, useDeployments, testConnection } from '../api/diagnostics'
+import { useServiceInfo, useSingletons, useDeployments, useIndexersDetail, testConnection } from '../api/diagnostics'
 import { getApiBaseUrl, getChainId } from '../api/client'
 import Address from '../components/shared/Address'
 import ErrorState from '../components/shared/ErrorState'
@@ -13,11 +13,139 @@ export default function SystemInfo() {
       <div className="space-y-8">
         <ApiConnectionSection />
         <div className="border-t border-primary/10" />
+        <IndexerCursorsSection />
+        <div className="border-t border-primary/10" />
+        <BlocksReorgSection />
+        <div className="border-t border-primary/10" />
         <ServiceSection />
         <div className="border-t border-primary/10" />
         <MasterCopiesSection />
         <div className="border-t border-primary/10" />
         <DeploymentsSection />
+      </div>
+    </div>
+  )
+}
+
+function IndexerCursorsSection() {
+  const { data, isLoading, error, refetch } = useIndexersDetail(15_000)
+
+  if (error) return <ErrorState error={error} onRetry={() => refetch()} />
+  if (isLoading || !data) return <SectionSkeleton title="Indexer Cursors" rows={3} />
+
+  function statusColor(behind: number) {
+    if (behind <= 0) return 'text-success'
+    if (behind <= 100) return 'text-warning'
+    return 'text-danger'
+  }
+
+  function statusLabel(behind: number) {
+    if (behind <= 0) return 'Synced'
+    if (behind > 10_000) return 'Stalled'
+    return 'Behind'
+  }
+
+  return (
+    <div>
+      <h2 className="text-sm font-bold text-text mb-3">Indexer Cursors</h2>
+      <p className="text-xs text-text-secondary mb-3">
+        Chain head: <span className="font-mono text-text">{data.chainHead ? formatNumber(data.chainHead) : '—'}</span>
+        <span className="ml-3">Auto-refresh: 15s</span>
+      </p>
+      <div className="bg-surface rounded-lg border border-primary/10 overflow-hidden">
+        <table className="w-full">
+          <thead>
+            <tr className="bg-surface-alt">
+              <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Indexer</th>
+              <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Block</th>
+              <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Behind</th>
+              <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Status</th>
+              <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Shard</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.indexingCursors.map((c) => (
+              <tr key={`${c.indexingType}-${c.shardId}`} className="hover:bg-primary/5 transition-colors">
+                <td className="px-4 py-2.5 text-sm border-t border-primary/10 text-text font-medium">{c.name}</td>
+                <td className="px-4 py-2.5 text-sm border-t border-primary/10 text-text font-mono text-right">{formatNumber(c.blockNumber)}</td>
+                <td className={`px-4 py-2.5 text-sm border-t border-primary/10 font-mono text-right ${statusColor(c.behind)}`}>{formatNumber(c.behind)}</td>
+                <td className={`px-4 py-2.5 text-xs border-t border-primary/10 ${statusColor(c.behind)}`}>{statusLabel(c.behind)}</td>
+                <td className="px-4 py-2.5 text-sm border-t border-primary/10 text-text-secondary font-mono text-right">{c.shardId}</td>
+              </tr>
+            ))}
+            {data.proxyFactories.map((pf) => (
+              <tr key={pf.address} className="hover:bg-primary/5 transition-colors">
+                <td className="px-4 py-2.5 text-sm border-t border-primary/10 text-text font-medium">
+                  ProxyFactory
+                  <span className="text-text-secondary text-xs ml-1 font-mono">{pf.address.slice(0, 8)}...</span>
+                </td>
+                <td className="px-4 py-2.5 text-sm border-t border-primary/10 text-text font-mono text-right">{pf.currentBlock ? formatNumber(pf.currentBlock) : '—'}</td>
+                <td className={`px-4 py-2.5 text-sm border-t border-primary/10 font-mono text-right ${statusColor(pf.behind)}`}>{formatNumber(pf.behind)}</td>
+                <td className={`px-4 py-2.5 text-xs border-t border-primary/10 ${statusColor(pf.behind)}`}>{statusLabel(pf.behind)}</td>
+                <td className="px-4 py-2.5 text-sm border-t border-primary/10 text-text-secondary text-right">—</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}
+
+function BlocksReorgSection() {
+  const { data, isLoading, error, refetch } = useIndexersDetail(15_000)
+
+  if (error) return <ErrorState error={error} onRetry={() => refetch()} />
+  if (isLoading || !data) return <SectionSkeleton title="Blocks & Reorgs" rows={2} />
+
+  const b = data.blocks
+  const reorgRisk = b.unconfirmed > 0
+
+  return (
+    <div>
+      <h2 className="text-sm font-bold text-text mb-3">Blocks & Reorgs</h2>
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <StatCard label="Total Blocks" value={formatNumber(b.total)} />
+        <StatCard label="Confirmed" value={formatNumber(b.confirmed)} color="text-success" />
+        <StatCard
+          label="Unconfirmed"
+          value={formatNumber(b.unconfirmed)}
+          color={reorgRisk ? 'text-warning' : 'text-success'}
+        />
+        <StatCard label="Reorg Window" value={`${b.reorgWindow} blocks`} />
+      </div>
+      {reorgRisk && b.earliestUnconfirmed && (
+        <div className="mt-3 bg-warning/10 border border-warning/20 rounded-lg px-4 py-2 text-sm text-warning">
+          {b.unconfirmed} unconfirmed block{b.unconfirmed !== 1 ? 's' : ''} starting at block {formatNumber(b.earliestUnconfirmed)}.
+          These may be affected by a chain reorganization.
+        </div>
+      )}
+      {!reorgRisk && (
+        <p className="mt-3 text-xs text-text-secondary">
+          No unconfirmed blocks — no pending reorg risk.
+        </p>
+      )}
+    </div>
+  )
+}
+
+function StatCard({ label, value, color }: { label: string; value: string; color?: string }) {
+  return (
+    <div className="bg-surface border border-primary/10 rounded-lg p-3">
+      <p className="text-xs text-text-secondary uppercase">{label}</p>
+      <p className={`text-lg font-bold font-mono mt-1 ${color ?? 'text-text'}`}>{value}</p>
+    </div>
+  )
+}
+
+function SectionSkeleton({ title, rows }: { title: string; rows: number }) {
+  return (
+    <div>
+      <h2 className="text-sm font-bold text-text mb-3">{title}</h2>
+      <div className="space-y-2 animate-pulse">
+        {Array.from({ length: rows }).map((_, i) => (
+          <div key={i} className="h-10 bg-surface rounded-lg" />
+        ))}
       </div>
     </div>
   )

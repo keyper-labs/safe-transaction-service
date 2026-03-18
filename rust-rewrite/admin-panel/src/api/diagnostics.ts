@@ -63,6 +63,53 @@ export function useDeployments() {
   });
 }
 
+export interface IndexerCursor {
+  name: string;
+  indexingType: number;
+  blockNumber: number;
+  shardId: number;
+  behind: number;
+}
+
+export interface ProxyFactoryInfo {
+  address: string;
+  initialBlock: number;
+  currentBlock: number | null;
+  behind: number;
+}
+
+export interface MasterCopyInfo {
+  address: string;
+  version: string;
+  l2: boolean;
+  initialBlock: number;
+  currentBlock: number | null;
+  behind: number;
+}
+
+export interface IndexersDetail {
+  chainHead: number | null;
+  indexingCursors: IndexerCursor[];
+  proxyFactories: ProxyFactoryInfo[];
+  masterCopies: MasterCopyInfo[];
+  blocks: {
+    total: number;
+    confirmed: number;
+    unconfirmed: number;
+    earliestUnconfirmed: number | null;
+    reorgWindow: number;
+  };
+}
+
+export function useIndexersDetail(refetchInterval?: number) {
+  const chainId = getChainId();
+  return useQuery({
+    queryKey: [chainId, 'indexers-detail'],
+    queryFn: () => adminFetch<IndexersDetail>('/api/v1/admin/indexers'),
+    refetchInterval: refetchInterval ?? 15_000,
+  });
+}
+
 export function useRpcInfo() {
   const chainId = getChainId();
   return useQuery({

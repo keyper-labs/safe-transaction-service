@@ -151,6 +151,7 @@ pub fn admin_router() -> Router<AppState> {
         .route("/jobs/reprocess-safes", post(reprocess_safes))
         // Diagnostics
         .route("/diagnostics", get(diagnostics))
+        .route("/indexers", get(indexers_detail))
 }
 
 // ── Contract handlers ───────────────────────────────────────────────────────
@@ -590,6 +591,137 @@ async fn diagnostics(
             debug: state.config.debug,
         },
     })
+    .into_response()
+}
+
+// ── Indexers detail handler ──────────────────────────────────────────────────
+
+async fn indexers_detail(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let pool = state.db.as_ref();
+
+    // Indexing status cursors (type 0=ERC20, 1=SafeEvents)
+    let indexing_rows: Vec<(i32, i64, i32)> = sqlx::query_as(
+        "SELECT indexing_type, block_number::bigint, shard_id FROM history_indexingstatus ORDER BY indexing_type, shard_id"
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    // ProxyFactory scan progress
+    let proxy_factories: Vec<(String, i32, Option<i32>)> = sqlx::query_as(
+        "SELECT encode(address,'hex'), initial_block_number, tx_block_number FROM history_proxyfactory ORDER BY initial_block_number"
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    // Master copy scan progress
+    let master_copies: Vec<(String, String, bool, i32, Option<i32>)> = sqlx::query_as(
+        "SELECT encode(address,'hex'), version, l2, initial_block_number, tx_block_number FROM history_safemastercopy ORDER BY version"
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    // Chain head + block stats
+    let (chain_head,): (Option<i64>,) = sqlx::query_as(
+        "SELECT MAX(number::bigint) FROM history_ethereumblock"
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or((None,));
+
+    let (total_blocks,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM history_ethereumblock"
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or((0,));
+
+    // Reorg stats: unconfirmed blocks
+    let (unconfirmed_blocks,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM history_ethereumblock WHERE confirmed = false"
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or((0,));
+
+    let (confirmed_blocks,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM history_ethereumblock WHERE confirmed = true"
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or((0,));
+
+    // Earliest unconfirmed block (reorg frontier)
+    let (earliest_unconfirmed,): (Option<i64>,) = sqlx::query_as(
+        "SELECT MIN(number::bigint) FROM history_ethereumblock WHERE confirmed = false"
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or((None,));
+
+    // Build response
+    let cursors: Vec<serde_json::Value> = indexing_rows
+        .iter()
+        .map(|(itype, block, shard)| {
+            let name = match itype {
+                0 => "ERC20",
+                1 => "SafeEvents",
+                _ => "Unknown",
+            };
+            serde_json::json!({
+                "name": name,
+                "indexingType": itype,
+                "blockNumber": block,
+                "shardId": shard,
+                "behind": chain_head.map(|h| h - block).unwrap_or(0),
+            })
+        })
+        .collect();
+
+    let factories: Vec<serde_json::Value> = proxy_factories
+        .iter()
+        .map(|(addr, initial, current)| {
+            serde_json::json!({
+                "address": format!("0x{addr}"),
+                "initialBlock": initial,
+                "currentBlock": current,
+                "behind": current.and_then(|c| chain_head.map(|h| h - c as i64)).unwrap_or(0),
+            })
+        })
+        .collect();
+
+    let singletons: Vec<serde_json::Value> = master_copies
+        .iter()
+        .map(|(addr, version, l2, initial, current)| {
+            serde_json::json!({
+                "address": format!("0x{addr}"),
+                "version": version,
+                "l2": l2,
+                "initialBlock": initial,
+                "currentBlock": current,
+                "behind": current.and_then(|c| chain_head.map(|h| h - c as i64)).unwrap_or(0),
+            })
+        })
+        .collect();
+
+    Json(serde_json::json!({
+        "chainHead": chain_head,
+        "indexingCursors": cursors,
+        "proxyFactories": factories,
+        "masterCopies": singletons,
+        "blocks": {
+            "total": total_blocks,
+            "confirmed": confirmed_blocks,
+            "unconfirmed": unconfirmed_blocks,
+            "earliestUnconfirmed": earliest_unconfirmed,
+            "reorgWindow": state.config.eth_reorg_blocks,
+        }
+    }))
     .into_response()
 }
 
