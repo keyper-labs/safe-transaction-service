@@ -453,287 +453,234 @@ class AdvancedAdminSearchMixin:
 
 ---
 
-## Plan: Replicating a Simplified Admin in Rust with Apalis
+## Rust Admin API — Implementation Status
 
-### Goal
+### Architecture
 
-Replicate the **operational admin functionality** (not the UI) of the Django admin in a Rust-based safe-transaction-service. The focus is on:
+The Rust indexer replaces Django's admin with a **REST API** at `/api/v1/admin/`, protected by an `X-Admin-Key` header. All admin operations are accessible via `curl` or any HTTP client — no UI needed.
 
-1. **CRUD operations** for configuration entities (Contracts, Tokens, Master Copies, etc.)
-2. **Periodic task scheduling** (replacing django-celery-beat with Apalis)
-3. **Admin actions** (reindex operations, token conversions)
+**Authentication**: Set `ADMIN_API_KEY` env var. When unset, all admin endpoints return 403.
 
-The assumption is that core indexing logic, database models, and API endpoints already exist in the Rust codebase.
+**Implementation**: `AdminAuth` extractor on each handler validates the key from `X-Admin-Key` header against `state.config.admin_api_key`.
 
 ---
 
-### Phase 1: Periodic Task Scheduler with Apalis
+### Implemented Endpoints (12 total)
 
-**Replaces**: `django-celery-beat` + `setup_service.py`
+All endpoints require `X-Admin-Key` header.
 
-This is the highest-value target because it directly replaces the most complex admin component.
-
-#### Architecture
+#### Contract CRUD
 
 ```
-┌─────────────────────────────────────────────────┐
-│                   Monitor                        │
-│  ┌─────────────┐  ┌──────────────────────────┐  │
-│  │ CronWorker  │  │ IntervalWorker           │  │
-│  │ (reorgs,    │  │ (index_internal_txs,     │  │
-│  │  sync,      │  │  index_safe_events,      │  │
-│  │  reindex)   │  │  index_erc20_events)     │  │
-│  └─────────────┘  └──────────────────────────┘  │
-│                                                  │
-│  Backend: PostgreSQL (apalis-sql)                │
-│  or CronStream for static schedules              │
-└─────────────────────────────────────────────────┘
+POST   /api/v1/admin/contracts               # Create or upsert contract
+PUT    /api/v1/admin/contracts/{address}      # Update contract fields
+DELETE /api/v1/admin/contracts/{address}      # Delete contract
+
+POST   /api/v1/admin/contract-abis           # Create ABI (returns { "id": N })
+PUT    /api/v1/admin/contract-abis/{id}      # Update ABI fields
+DELETE /api/v1/admin/contract-abis/{id}      # Delete ABI
 ```
 
-#### Rust Implementation Sketch
-
-```rust
-use apalis::prelude::*;
-use serde::{Deserialize, Serialize};
-use std::time::Duration;
-
-// -- Task definitions (mirrors CeleryTaskConfiguration) --
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CheckReorgsTask;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct IndexInternalTxsTask;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct IndexErc20EventsTask;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ProcessDecodedInternalTxsTask;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RemoveUntrustedMultisigTxsTask;
-
-// -- Task handlers --
-
-async fn check_reorgs(_task: CheckReorgsTask, ctx: Data<AppState>) -> Result<(), BoxDynError> {
-    ctx.indexer_service.check_reorgs().await?;
-    Ok(())
-}
-
-async fn index_internal_txs(_task: IndexInternalTxsTask, ctx: Data<AppState>) -> Result<(), BoxDynError> {
-    ctx.indexer_service.index_internal_txs().await?;
-    Ok(())
-}
-
-async fn index_erc20_events(_task: IndexErc20EventsTask, ctx: Data<AppState>) -> Result<(), BoxDynError> {
-    ctx.indexer_service.index_erc20_events().await?;
-    Ok(())
-}
-
-// -- Monitor setup (replaces setup_service.py) --
-
-#[tokio::main]
-async fn main() -> Result<(), MonitorError> {
-    let app_state = AppState::new().await;
-
-    // For interval-based tasks, use a loop-based backend or apalis-cron
-    let reorg_storage = /* CronStream or interval-based backend */;
-    let internal_tx_storage = /* 5-second interval backend */;
-    let erc20_storage = /* 14-second interval backend */;
-
-    Monitor::new()
-        .on_event(|ctx, event| {
-            tracing::info!("Worker {}: {:?}", ctx.name(), event);
-        })
-        .register(move |_| {
-            WorkerBuilder::new("check-reorgs")         // every minute
-                .backend(reorg_storage.clone())
-                .data(app_state.clone())
-                .build(check_reorgs)
-        })
-        .register(move |_| {
-            WorkerBuilder::new("index-internal-txs")   // every 5 seconds
-                .backend(internal_tx_storage.clone())
-                .data(app_state.clone())
-                .build(index_internal_txs)
-        })
-        .register(move |_| {
-            WorkerBuilder::new("index-erc20-events")   // every 14 seconds
-                .backend(erc20_storage.clone())
-                .data(app_state.clone())
-                .build(index_erc20_events)
-        })
-        .shutdown_timeout(Duration::from_secs(30))
-        .run()
-        .await?;
-
-    Ok(())
+**Create contract request:**
+```json
+{
+  "address": "0x9641d764fc13c8B624c04430C7356C1C7C8102e2",
+  "name": "MultiSendCallOnly",
+  "displayName": "Safe: MultiSendCallOnly 1.4.1",
+  "abiId": 1,
+  "trustedForDelegateCall": true
 }
 ```
 
-#### Task Schedule Mapping (Django -> Apalis)
-
-| Django Task | Schedule | Apalis Equivalent |
-|-------------|----------|-------------------|
-| `check_reorgs_task` | Cron `* * * * *` | `CronStream` with `"* * * * *"` or `tokio::time::interval(60s)` |
-| `check_sync_status_task` | Cron `*/10 * * * *` | `CronStream` with `"*/10 * * * *"` |
-| `index_internal_txs_task` | Every 5 seconds | `tokio::time::interval(5s)` + push to backend |
-| `index_safe_events_task` | Every 5 seconds (L2 only) | Conditional registration based on config |
-| `index_erc20_events_task` | Every 14 seconds | `tokio::time::interval(14s)` + push to backend |
-| `reindex_mastercopies_last_hours_task` | Cron `0 */2 * * *` | `CronStream` |
-| `reindex_erc20_erc721_last_hours_task` | Cron `30 */2 * * *` | `CronStream` |
-| `process_decoded_internal_txs_task` | Cron `*/20 * * * *` | `CronStream` |
-| `remove_not_trusted_multisig_txs_task` | Cron `0 0 * * *` | `CronStream` |
-| `delete_expired_delegates_task` | Cron `0 * * * *` | `CronStream` |
-| `fix_pool_tokens_task` | Cron `0 * * * *` | `CronStream` |
-| `update_token_info_from_token_list_task` | Cron `0 0 * * *` | `CronStream` |
-| `get_transactions_per_safe_app_task` | Cron `0 0 * * 0` | `CronStream` |
-
-**Key crate**: `apalis-cron` provides `CronStream` for cron-expression-based scheduling.
-
----
-
-### Phase 2: Lightweight Admin API (REST)
-
-**Replaces**: Django ModelAdmin CRUD views
-
-Instead of replicating Django's full HTML admin, expose a **REST API** for admin operations using your existing web framework (e.g., Axum or Actix-web). This is simpler and more aligned with modern practices.
-
-#### Suggested Endpoints
-
-```
-# Contracts
-GET    /admin/api/contracts                    # list (paginated, filterable)
-GET    /admin/api/contracts/:address           # detail
-PUT    /admin/api/contracts/:address           # update
-POST   /admin/api/contracts                    # create
-DELETE /admin/api/contracts/:address           # delete
-
-# Contract ABIs
-GET    /admin/api/contract-abis                # list
-POST   /admin/api/contract-abis               # create
-PUT    /admin/api/contract-abis/:id           # update
-
-# Master Copies
-GET    /admin/api/master-copies               # list
-POST   /admin/api/master-copies               # create
-POST   /admin/api/master-copies/reindex       # action: reindex from initial block
-POST   /admin/api/master-copies/reindex-day   # action: reindex last 24h
-
-# Proxy Factories
-GET    /admin/api/proxy-factories             # list
-POST   /admin/api/proxy-factories             # create
-POST   /admin/api/proxy-factories/reindex     # action: reindex
-
-# Safe Contracts (read-only)
-GET    /admin/api/safe-contracts              # list (paginated)
-GET    /admin/api/safe-contracts/:address     # detail
-
-# Tokens
-GET    /admin/api/tokens                      # list (filterable: trusted, spam, erc20/721)
-PUT    /admin/api/tokens/:address             # update (set trusted/spam)
-
-# Token Lists
-GET    /admin/api/token-lists                 # list
-POST   /admin/api/token-lists                 # create
-DELETE /admin/api/token-lists/:id             # delete
-
-# Token Not Valid
-GET    /admin/api/tokens-not-valid            # list
-POST   /admin/api/tokens-not-valid            # create
-DELETE /admin/api/tokens-not-valid/:address   # delete
-
-# Chain & Indexing Status
-GET    /admin/api/chain                       # get chain info
-GET    /admin/api/indexing-status             # list indexing progress
-PUT    /admin/api/indexing-status/:type       # update block number
-
-# Periodic Tasks (read/manage apalis tasks)
-GET    /admin/api/tasks                       # list registered tasks + status
-POST   /admin/api/tasks/:name/toggle         # enable/disable a task
+**Create ABI request:**
+```json
+{
+  "description": "Safe MultiSendCallOnly",
+  "relevance": 100,
+  "abi": [{"name":"multiSend","type":"function","inputs":[{"name":"transactions","type":"bytes"}],"outputs":[],"stateMutability":"payable"}]
+}
 ```
 
-#### Rust Skeleton (Axum example)
+#### Token Management
 
-```rust
-use axum::{routing::{get, post, put, delete}, Router, middleware};
+```
+PUT    /api/v1/admin/tokens/{address}        # Update trust/spam/events_bugged flags
+```
 
-fn admin_router(state: AppState) -> Router {
-    Router::new()
-        // Contracts
-        .route("/contracts", get(list_contracts).post(create_contract))
-        .route("/contracts/:address", get(get_contract).put(update_contract).delete(delete_contract))
-        // Contract ABIs
-        .route("/contract-abis", get(list_contract_abis).post(create_contract_abi))
-        .route("/contract-abis/:id", put(update_contract_abi))
-        // Master Copies
-        .route("/master-copies", get(list_master_copies).post(create_master_copy))
-        .route("/master-copies/reindex", post(reindex_master_copies))
-        // Proxy Factories
-        .route("/proxy-factories", get(list_proxy_factories).post(create_proxy_factory))
-        .route("/proxy-factories/reindex", post(reindex_proxy_factories))
-        // Safe Contracts (read-only)
-        .route("/safe-contracts", get(list_safe_contracts))
-        .route("/safe-contracts/:address", get(get_safe_contract))
-        // Tokens
-        .route("/tokens", get(list_tokens))
-        .route("/tokens/:address", put(update_token))
-        // Token Lists
-        .route("/token-lists", get(list_token_lists).post(create_token_list))
-        .route("/token-lists/:id", delete(delete_token_list))
-        // Token Not Valid
-        .route("/tokens-not-valid", get(list_tokens_not_valid).post(create_token_not_valid))
-        .route("/tokens-not-valid/:address", delete(delete_token_not_valid))
-        // Chain & Indexing
-        .route("/chain", get(get_chain))
-        .route("/indexing-status", get(list_indexing_status))
-        .route("/indexing-status/:type", put(update_indexing_status))
-        // Tasks
-        .route("/tasks", get(list_tasks))
-        .route("/tasks/:name/toggle", post(toggle_task))
-        // Auth middleware
-        .layer(middleware::from_fn_with_state(state.clone(), require_admin_auth))
-        .with_state(state)
+**Request:**
+```json
+{
+  "trusted": true,
+  "spam": false,
+  "eventsBugged": false
+}
+```
+
+All fields optional — only provided fields are updated.
+
+#### Job Control
+
+```
+GET    /api/v1/admin/jobs                         # Indexing status + table counts
+POST   /api/v1/admin/jobs/reindex-safe-events     # Reset SafeEvents cursor
+POST   /api/v1/admin/jobs/reindex-erc20           # Reset ERC20 cursor
+POST   /api/v1/admin/jobs/reprocess-safes         # Rebuild SafeStatus
+```
+
+**Reindex request:**
+```json
+{ "fromBlock": 1200000 }
+```
+
+**Reprocess request:**
+```json
+{ "addresses": [] }
+```
+Empty array = all Safes. Specific addresses = per-Safe reprocess.
+
+Job triggers modify the database directly (same as CLI commands). The running worker picks up the change on its next 5-second cycle.
+
+#### Diagnostics
+
+```
+GET    /api/v1/admin/diagnostics              # Health summary
+```
+
+**Response:**
+```json
+{
+  "indexing": {
+    "currentBlockNumber": 65500000,
+    "erc20BlockNumber": 65500000,
+    "erc20Synced": true,
+    "masterCopiesBlockNumber": 65500000,
+    "masterCopiesSynced": true,
+    "synced": true
+  },
+  "tableCounts": {
+    "safeContracts": 6604,
+    "multisigTransactions": 207427,
+    "contracts": 5,
+    "contractAbis": 3,
+    "tokens": 3052
+  },
+  "config": {
+    "chainId": "146",
+    "ethL2Network": true,
+    "ethReorgBlocks": 200,
+    "ethEventsBlockProcessLimit": 50000,
+    "ethErc20BlockProcessLimit": 5000,
+    "workerShardId": 0,
+    "totalShards": 1,
+    "debug": false
+  }
 }
 ```
 
 ---
 
-### Phase 3: Optional — Minimal Web UI
+### Files
 
-If a web UI is desired, the lowest-effort approaches are:
+| File | Purpose |
+|------|---------|
+| `crates/api/src/routes/admin.rs` | All 12 endpoint handlers + router |
+| `crates/api/src/middleware/admin_auth.rs` | `AdminAuth` extractor (X-Admin-Key validation) |
+| `crates/common/src/config.rs` | `admin_api_key: Option<String>` field |
+| `crates/common/src/repositories/contract.rs` | `upsert()`, `update()`, `delete()` for Contract + ABI |
+| `crates/common/src/repositories/token.rs` | `update_flags()` for Token |
+| `crates/api/tests/test_admin.rs` | 13 integration tests |
+| `scripts/seed_safe_contracts.sql` | MultiSend + SafeMigration ABIs seed script |
 
-1. **Frontend SPA**: Use an off-the-shelf admin UI like [React Admin](https://marmelab.com/react-admin/) pointing at the Phase 2 REST API. Zero Rust code needed for the UI.
-2. **Embedded templates**: Use `askama` or `tera` for server-rendered HTML with Axum, but this requires significant effort for little gain.
-3. **Existing admin panels**: Use tools like [AdminJS](https://adminjs.co/) or [Forest Admin](https://www.forestadmin.com/) that can connect to PostgreSQL directly.
+### Testing
 
-**Recommendation**: Option 1 (React Admin + REST API) provides the most Django-admin-like experience with the least Rust-side effort.
+```bash
+# Start test infrastructure
+docker compose -f docker-compose.test.yml up -d
+
+# Run admin tests
+DATABASE_URL=postgres://postgres:postgres@localhost:5435/safe_tx_test \
+REDIS_URL=redis://localhost:6381 \
+  cargo test -p api --test test_admin -- --include-ignored
+```
+
+13 tests covering: auth (4), diagnostics (1), contract CRUD (2), ABI CRUD (1), contract+ABI linked (1), token flags (2), job status (1), reindex (1), reprocess (1).
+
+### Periodic Task Scheduler (Apalis) — Already Implemented
+
+17 background jobs running via `tokio::spawn` (core indexers) + Apalis cron (support jobs):
+
+| Job | Schedule | Type |
+|-----|----------|------|
+| SafeEvents indexer | 5s loop | tokio::spawn |
+| ERC20 indexer | 5s loop | tokio::spawn |
+| ProxyFactory indexer | 5s loop | tokio::spawn |
+| InternalTx indexer (L1) | 5s loop | tokio::spawn |
+| Check reorgs | 60s cron | Apalis |
+| Check sync status | 10min cron | Apalis |
+| Process decoded txs | 10s cron | Apalis |
+| Reindex master copies | 2h cron | Apalis |
+| Reindex ERC20 | 2h cron | Apalis |
+| Remove untrusted txs | 1h cron | Apalis |
+| Delete expired delegates | 1h cron | Apalis |
+| Update token list | daily cron | Apalis |
+| Fix pool tokens | 1h cron | Apalis |
+| Retry token metadata | 1h cron | Apalis |
+| Discover tokens from transfers | 10min cron | Apalis |
+| Analytics per safe app | weekly cron | Apalis |
+
+See `crates/worker/src/worker.rs` for registration.
 
 ---
 
-### Implementation Priority
+### Not Implemented (deferred)
 
-| Priority | Component | Effort | Value |
-|----------|-----------|--------|-------|
-| **P0** | Periodic task scheduler (Apalis) | Medium | Critical — service won't index without it |
-| **P1** | Admin REST API for Master Copies + Proxy Factories | Low | Needed for reindex operations |
-| **P1** | Admin REST API for Indexing Status | Low | Needed for monitoring |
-| **P2** | Admin REST API for Contracts + ABIs | Low | Needed for contract metadata management |
-| **P2** | Admin REST API for Tokens | Low | Needed for spam/trust management |
-| **P3** | Admin REST API for Chain, Token Lists, Token Not Valid | Very Low | Simple CRUD, rarely changed |
-| **P3** | Safe Contracts read-only view | Very Low | Diagnostic only |
-| **P4** | Web UI (React Admin or similar) | Medium | Nice-to-have, REST API alone may suffice |
+| Feature | Reason |
+|---------|--------|
+| Web UI | REST API + `curl` sufficient. React Admin can be added later. |
+| Periodic task CRUD | Tasks are static in code. No need for dynamic scheduling. |
+| Safe Contract admin CRUD | Read-only sufficient. Operators never manually create Safes. |
+| Master Copy / Proxy Factory CRUD | Seed scripts sufficient. Rarely changes. |
+| Contract ABI fetcher job | Handled by external decoder service (`safe-decoder-service`). |
 
-### Cargo Dependencies
+---
 
-```toml
-[dependencies]
-apalis = { version = "0.7", features = ["tokio-comp"] }
-apalis-cron = "0.7"          # For cron-based scheduling
-apalis-sql = "0.7"           # For PostgreSQL-backed task persistence (optional)
-tokio = { version = "1", features = ["full"] }
-serde = { version = "1", features = ["derive"] }
-tracing = "0.1"
-tracing-subscriber = "0.3"
+### Usage Examples
+
+```bash
+# Set admin key
+export ADMIN_KEY="your-secret-key"
+
+# Seed a MultiSend contract + ABI
+ABI_ID=$(curl -s -X POST http://localhost:8000/api/v1/admin/contract-abis \
+  -H "X-Admin-Key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"description":"Safe MultiSendCallOnly","relevance":100,"abi":[{"name":"multiSend","type":"function","inputs":[{"name":"transactions","type":"bytes"}],"outputs":[],"stateMutability":"payable"}]}' \
+  | jq -r '.id')
+
+curl -X POST http://localhost:8000/api/v1/admin/contracts \
+  -H "X-Admin-Key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"address\":\"0x9641d764fc13c8B624c04430C7356C1C7C8102e2\",\"name\":\"MultiSendCallOnly\",\"displayName\":\"Safe: MultiSendCallOnly 1.4.1\",\"abiId\":$ABI_ID,\"trustedForDelegateCall\":true}"
+
+# Mark a token as trusted
+curl -X PUT http://localhost:8000/api/v1/admin/tokens/0x29219dd400f2Bf60E5a23d13Be72B486D4038894 \
+  -H "X-Admin-Key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"trusted": true, "spam": false}'
+
+# Reindex SafeEvents from block 0
+curl -X POST http://localhost:8000/api/v1/admin/jobs/reindex-safe-events \
+  -H "X-Admin-Key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"fromBlock": 0}'
+
+# Reprocess all Safes (rebuild SafeStatus)
+curl -X POST http://localhost:8000/api/v1/admin/jobs/reprocess-safes \
+  -H "X-Admin-Key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"addresses": []}'
+
+# Check diagnostics
+curl -s http://localhost:8000/api/v1/admin/diagnostics \
+  -H "X-Admin-Key: $ADMIN_KEY" | jq .
 ```
