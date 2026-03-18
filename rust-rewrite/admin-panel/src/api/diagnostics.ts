@@ -144,6 +144,26 @@ export interface WorkerStatus {
   adaptiveLimits: AdaptiveLimit[];
 }
 
+export interface RecentError {
+  jobName: string;
+  error: string;
+  timestamp: string;
+}
+
+export interface RecentErrorsResponse {
+  count: number;
+  errors: RecentError[];
+}
+
+export function useRecentErrors(refetchInterval?: number) {
+  const chainId = getChainId();
+  return useQuery({
+    queryKey: [chainId, 'recent-errors'],
+    queryFn: () => adminFetch<RecentErrorsResponse>('/api/v1/admin/errors'),
+    refetchInterval: refetchInterval ?? 15_000,
+  });
+}
+
 export function useWorkerStatus(refetchInterval?: number) {
   const chainId = getChainId();
   return useQuery({

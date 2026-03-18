@@ -56,6 +56,38 @@ pub async fn report_job_run(
             tracing::debug!(job_name, error = %e, "heartbeat: redis connection failed (non-critical)");
         }
     }
+
+    // Push to recent errors feed if this was an error
+    if status == "error" {
+        if let Some(err_msg) = error {
+            push_error(redis, job_name, err_msg).await;
+        }
+    }
+}
+
+/// Push an error to the recent errors feed (Redis list, max 50 entries).
+/// Called automatically by `report_job_run` when status is "error".
+async fn push_error(redis: &redis::Client, job_name: &str, error: &str) {
+    let entry = serde_json::json!({
+        "jobName": job_name,
+        "error": error,
+        "timestamp": Utc::now().to_rfc3339(),
+    });
+    let value = match serde_json::to_string(&entry) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+
+    match redis.get_multiplexed_async_connection().await {
+        Ok(mut conn) => {
+            let _: Result<(), _> = redis::pipe()
+                .cmd("LPUSH").arg("worker:errors").arg(&value)
+                .cmd("LTRIM").arg("worker:errors").arg(0i64).arg(49i64)
+                .query_async(&mut conn)
+                .await;
+        }
+        Err(_) => {}
+    }
 }
 
 /// Report a worker-level heartbeat (the worker process itself is alive).

@@ -153,6 +153,7 @@ pub fn admin_router() -> Router<AppState> {
         .route("/diagnostics", get(diagnostics))
         .route("/indexers", get(indexers_detail))
         .route("/worker", get(worker_status))
+        .route("/errors", get(recent_errors))
 }
 
 // ── Contract handlers ───────────────────────────────────────────────────────
@@ -707,6 +708,43 @@ async fn worker_status(
         "jobs": jobs,
         "heartbeats": heartbeats,
         "adaptiveLimits": adaptive_limits,
+    }))
+    .into_response()
+}
+
+// ── Recent errors handler ────────────────────────────────────────────────────
+
+async fn recent_errors(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let redis_url = &state.config.redis_url;
+    let client = match redis::Client::open(redis_url.as_str()) {
+        Ok(c) => c,
+        Err(e) => return ApiError::internal(format!("Redis: {e}")).into_response(),
+    };
+    let mut conn = match client.get_multiplexed_async_connection().await {
+        Ok(c) => c,
+        Err(e) => return ApiError::internal(format!("Redis: {e}")).into_response(),
+    };
+
+    // Read last 50 errors from the list
+    let errors: Vec<String> = redis::cmd("LRANGE")
+        .arg("worker:errors")
+        .arg(0i64)
+        .arg(49i64)
+        .query_async(&mut conn)
+        .await
+        .unwrap_or_default();
+
+    let parsed: Vec<serde_json::Value> = errors
+        .iter()
+        .filter_map(|e| serde_json::from_str(e).ok())
+        .collect();
+
+    Json(serde_json::json!({
+        "count": parsed.len(),
+        "errors": parsed,
     }))
     .into_response()
 }

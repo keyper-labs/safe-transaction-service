@@ -1,5 +1,6 @@
 import { NavLink } from 'react-router-dom'
 import { LayoutDashboard, FileCode, Coins, Cog, Info } from 'lucide-react'
+import { useRecentErrors } from '../../api/diagnostics'
 
 const navItems = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard },
@@ -13,6 +14,9 @@ const bottomItems = [
 ]
 
 export default function Sidebar() {
+  const { data: errData } = useRecentErrors(30_000)
+  const errorCount = errData?.count ?? 0
+
   return (
     <aside className="w-[200px] bg-surface-alt flex flex-col shrink-0 h-full">
       <nav className="flex-1 py-4">
@@ -32,6 +36,11 @@ export default function Sidebar() {
               >
                 <item.icon className="w-4 h-4" />
                 {item.label}
+                {item.to === '/' && errorCount > 0 && (
+                  <span className="ml-auto text-xs bg-danger/20 text-danger px-1.5 py-0.5 rounded-full font-mono">
+                    {errorCount > 99 ? '99+' : errorCount}
+                  </span>
+                )}
               </NavLink>
             </li>
           ))}
