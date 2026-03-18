@@ -682,7 +682,28 @@ async fn worker_status(
         }));
     }
 
+    // Static schedule of all registered jobs (matches worker.rs build_monitor)
+    let schedule = serde_json::json!([
+        { "jobName": "index_safe_events", "schedule": "5s loop", "queue": "indexing", "type": "tokio::spawn" },
+        { "jobName": "index_erc20_events", "schedule": "5s loop", "queue": "indexing", "type": "tokio::spawn" },
+        { "jobName": "index_new_proxies", "schedule": "5s loop", "queue": "indexing", "type": "tokio::spawn" },
+        { "jobName": "index_internal_txs", "schedule": "5s loop (L1 only)", "queue": "indexing", "type": "tokio::spawn" },
+        { "jobName": "check_reorgs", "schedule": "every 60s", "queue": "indexing", "type": "cron" },
+        { "jobName": "check_sync_status", "schedule": "every 10min", "queue": "indexing", "type": "cron" },
+        { "jobName": "reindex_mastercopies_last_hours", "schedule": "every 2h at :00", "queue": "indexing", "type": "cron" },
+        { "jobName": "reindex_erc20_last_hours", "schedule": "every 2h at :30", "queue": "indexing", "type": "cron" },
+        { "jobName": "process_decoded_txs", "schedule": "every 10s", "queue": "processing", "type": "cron" },
+        { "jobName": "remove_not_trusted_txs", "schedule": "hourly", "queue": "cleanup", "type": "cron" },
+        { "jobName": "delete_expired_delegates", "schedule": "hourly", "queue": "cleanup", "type": "cron" },
+        { "jobName": "update_token_info_from_list", "schedule": "daily midnight", "queue": "tokens", "type": "cron" },
+        { "jobName": "fix_pool_tokens", "schedule": "hourly", "queue": "tokens", "type": "cron" },
+        { "jobName": "retry_get_metadata", "schedule": "hourly", "queue": "tokens", "type": "cron" },
+        { "jobName": "discover_tokens_from_transfers", "schedule": "every 10min", "queue": "tokens", "type": "cron" },
+        { "jobName": "transactions_per_safe_app", "schedule": "weekly (Sunday)", "queue": "analytics", "type": "cron" },
+    ]);
+
     Json(serde_json::json!({
+        "schedule": schedule,
         "jobs": jobs,
         "heartbeats": heartbeats,
         "adaptiveLimits": adaptive_limits,

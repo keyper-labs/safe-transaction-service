@@ -35,7 +35,6 @@ function WorkerStatusSection() {
   if (error) return <ErrorState error={error} onRetry={() => refetch()} />
   if (isLoading || !data) return <SectionSkeleton title="Worker Status" rows={4} />
 
-  const hasJobs = data.jobs.length > 0
   const hasHeartbeats = data.heartbeats.length > 0
 
   function timeSince(isoStr: string): string {
@@ -84,34 +83,44 @@ function WorkerStatusSection() {
         </div>
       )}
 
-      {hasJobs ? (
-        <div className="bg-surface rounded-lg border border-primary/10 overflow-hidden">
-          <table className="w-full">
-            <thead>
-              <tr className="bg-surface-alt">
-                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Job</th>
-                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Schedule</th>
-                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Last Run</th>
-                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Duration</th>
-                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-center">Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.jobs.map((job) => (
-                <tr key={job.jobName} className="hover:bg-primary/5 transition-colors" title={job.error || undefined}>
-                  <td className="px-4 py-2.5 text-sm border-t border-primary/10 text-text font-mono">{job.jobName}</td>
-                  <td className="px-4 py-2.5 text-xs border-t border-primary/10 text-text-secondary">{job.schedule}</td>
-                  <td className="px-4 py-2.5 text-xs border-t border-primary/10 text-text-secondary text-right">{timeSince(job.lastRun)}</td>
-                  <td className="px-4 py-2.5 text-xs border-t border-primary/10 text-text-secondary font-mono text-right">{job.durationMs}ms</td>
-                  <td className="px-4 py-2.5 text-sm border-t border-primary/10 text-center">{statusBadge(job.status)}</td>
+      {/* Full schedule merged with run data */}
+      <div className="bg-surface rounded-lg border border-primary/10 overflow-hidden">
+        <table className="w-full">
+          <thead>
+            <tr className="bg-surface-alt">
+              <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Job</th>
+              <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Schedule</th>
+              <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Queue</th>
+              <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Last Run</th>
+              <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Duration</th>
+              <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-center">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(data.schedule ?? []).map((entry) => {
+              const run = data.jobs.find((j) => j.jobName === entry.jobName)
+              return (
+                <tr key={entry.jobName} className="hover:bg-primary/5 transition-colors" title={run?.error || undefined}>
+                  <td className="px-4 py-2.5 text-sm border-t border-primary/10 text-text font-mono">{entry.jobName}</td>
+                  <td className="px-4 py-2.5 text-xs border-t border-primary/10 text-text-secondary">{entry.schedule}</td>
+                  <td className="px-4 py-2.5 border-t border-primary/10">
+                    <span className="text-xs bg-primary/10 text-primary px-1.5 py-0.5 rounded">{entry.queue}</span>
+                  </td>
+                  <td className="px-4 py-2.5 text-xs border-t border-primary/10 text-text-secondary text-right">
+                    {run ? timeSince(run.lastRun) : <span className="text-text-secondary/50">—</span>}
+                  </td>
+                  <td className="px-4 py-2.5 text-xs border-t border-primary/10 text-text-secondary font-mono text-right">
+                    {run ? `${run.durationMs}ms` : <span className="text-text-secondary/50">—</span>}
+                  </td>
+                  <td className="px-4 py-2.5 text-sm border-t border-primary/10 text-center">
+                    {run ? statusBadge(run.status) : <span className="text-xs text-text-secondary/50">Pending</span>}
+                  </td>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <p className="text-xs text-text-secondary">No job runs recorded yet. Jobs report after their first cycle.</p>
-      )}
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
 
       <p className="text-xs text-text-secondary mt-2">Auto-refresh: 10s</p>
     </div>

@@ -130,7 +130,15 @@ export interface AdaptiveLimit {
   currentLimit: number | null;
 }
 
+export interface ScheduleEntry {
+  jobName: string;
+  schedule: string;
+  queue: string;
+  type: string;
+}
+
 export interface WorkerStatus {
+  schedule: ScheduleEntry[];
   jobs: JobRun[];
   heartbeats: WorkerHeartbeat[];
   adaptiveLimits: AdaptiveLimit[];
