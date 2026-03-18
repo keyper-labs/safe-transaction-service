@@ -10,6 +10,7 @@ const Contracts = lazy(() => import('./pages/Contracts'))
 const Tokens = lazy(() => import('./pages/Tokens'))
 const Jobs = lazy(() => import('./pages/Jobs'))
 const SystemInfo = lazy(() => import('./pages/SystemInfo'))
+const SafeLookup = lazy(() => import('./pages/SafeLookup'))
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -56,6 +57,7 @@ export default function App() {
               <Route path="/contracts" element={<Contracts />} />
               <Route path="/tokens" element={<Tokens />} />
               <Route path="/jobs" element={<Jobs />} />
+              <Route path="/safe" element={<SafeLookup />} />
               <Route path="/system" element={<SystemInfo />} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />

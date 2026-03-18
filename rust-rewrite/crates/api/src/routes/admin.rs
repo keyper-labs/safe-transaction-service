@@ -14,6 +14,7 @@ use crate::state::AppState;
 use common::repositories::contract::{ContractAbiRepo, ContractRepo};
 use common::repositories::indexing::IndexingRepo;
 use common::repositories::token::TokenRepo;
+use indexer::provider::RpcClient;
 
 // ── Request / Response types ────────────────────────────────────────────────
 
@@ -154,6 +155,11 @@ pub fn admin_router() -> Router<AppState> {
         .route("/indexers", get(indexers_detail))
         .route("/worker", get(worker_status))
         .route("/errors", get(recent_errors))
+        .route("/rpc-health", get(rpc_health))
+        // Database stats
+        .route("/db-stats", get(db_stats))
+        // Safe lookup
+        .route("/safe/{address}", get(safe_lookup))
 }
 
 // ── Contract handlers ───────────────────────────────────────────────────────
@@ -749,6 +755,115 @@ async fn recent_errors(
     .into_response()
 }
 
+// ── RPC health handler ──────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcEndpointHealth {
+    pub url: String,
+    pub block_number: Option<u64>,
+    pub latency_ms: u64,
+    pub chain_id: Option<u64>,
+    pub client_version: Option<String>,
+    pub error: Option<String>,
+    pub healthy: bool,
+}
+
+/// Mask an RPC URL to only show the domain part, hiding API keys.
+/// E.g. `https://winter-warmhearted-aura.sonic-mainnet.quiknode.pro/0df2599a...`
+/// becomes `quiknode.pro`.
+fn mask_rpc_url(url: &str) -> String {
+    // Try to parse host from URL
+    if let Some(start) = url.find("://") {
+        let after_scheme = &url[start + 3..];
+        let host = after_scheme.split('/').next().unwrap_or(after_scheme);
+        // Strip port if present
+        let host = host.split(':').next().unwrap_or(host);
+        // Extract registrable domain (last two parts)
+        let parts: Vec<&str> = host.split('.').collect();
+        if parts.len() >= 2 {
+            return parts[parts.len() - 2..].join(".");
+        }
+        return host.to_string();
+    }
+    "unknown".to_string()
+}
+
+async fn rpc_health(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let rpc_url = match state.config.ethereum_node_url.as_deref() {
+        Some(url) if !url.is_empty() => url.to_string(),
+        _ => {
+            return Json(serde_json::json!({
+                "endpoints": [],
+                "error": "No Ethereum node URL configured"
+            }))
+            .into_response();
+        }
+    };
+
+    let urls: Vec<&str> = rpc_url.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+
+    let mut handles = Vec::with_capacity(urls.len());
+    for url in &urls {
+        let url_owned = url.to_string();
+        handles.push(tokio::spawn(async move {
+            let client = RpcClient::new(&url_owned);
+            let masked = mask_rpc_url(&url_owned);
+            let start = std::time::Instant::now();
+
+            // Call block_number (also serves as latency measurement)
+            let block_result = client.block_number().await;
+            let latency = start.elapsed().as_millis() as u64;
+
+            // Call chain_id and client_version concurrently
+            let (chain_id_result, version_result) =
+                tokio::join!(client.chain_id(), client.client_version());
+
+            match block_result {
+                Ok(block_number) => RpcEndpointHealth {
+                    url: masked,
+                    block_number: Some(block_number),
+                    latency_ms: latency,
+                    chain_id: chain_id_result.ok(),
+                    client_version: version_result.ok(),
+                    error: None,
+                    healthy: true,
+                },
+                Err(e) => RpcEndpointHealth {
+                    url: masked,
+                    block_number: None,
+                    latency_ms: latency,
+                    chain_id: chain_id_result.ok(),
+                    client_version: version_result.ok(),
+                    error: Some(e.to_string()),
+                    healthy: false,
+                },
+            }
+        }));
+    }
+
+    let mut endpoints = Vec::with_capacity(handles.len());
+    for handle in handles {
+        match handle.await {
+            Ok(health) => endpoints.push(health),
+            Err(e) => endpoints.push(RpcEndpointHealth {
+                url: "unknown".to_string(),
+                block_number: None,
+                latency_ms: 0,
+                chain_id: None,
+                client_version: None,
+                error: Some(format!("Task failed: {e}")),
+                healthy: false,
+            }),
+        }
+    }
+
+    Json(serde_json::json!({ "endpoints": endpoints })).into_response()
+}
+
 // ── Indexers detail handler ──────────────────────────────────────────────────
 
 async fn indexers_detail(
@@ -877,6 +992,221 @@ async fn indexers_detail(
             "reorgWindow": state.config.eth_reorg_blocks,
         }
     }))
+    .into_response()
+}
+
+// ── Safe lookup handler ──────────────────────────────────────────────────────
+
+async fn safe_lookup(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(addr): Path<String>,
+) -> impl IntoResponse {
+    let address = match parse_address(&addr) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+
+    let pool = state.db.as_ref();
+
+    // SafeLastStatus
+    let last_status: Option<(
+        i64,                   // internal_tx_id
+        Vec<Vec<u8>>,         // owners
+        i64,                   // threshold
+        i64,                   // nonce
+        Vec<u8>,              // master_copy
+        Option<Vec<u8>>,      // fallback_handler
+        Option<Vec<u8>>,      // guard
+        Option<Vec<Vec<u8>>>, // enabled_modules
+    )> = sqlx::query_as(
+        r#"
+        SELECT internal_tx_id, owners, threshold, nonce, master_copy,
+               fallback_handler, guard, enabled_modules
+        FROM history_safelaststatus
+        WHERE address = $1
+        "#,
+    )
+    .bind(address.as_slice())
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None);
+
+    // SafeContract creation info
+    let creation_info: Option<(
+        chrono::DateTime<chrono::Utc>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    )> = sqlx::query_as(
+        r#"
+        SELECT sc.created, sc.ethereum_tx_id, sc.factory_address, sc.master_copy, sc.setup_data
+        FROM history_safecontract sc
+        WHERE sc.address = $1
+        "#,
+    )
+    .bind(address.as_slice())
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None);
+
+    if last_status.is_none() && creation_info.is_none() {
+        return ApiError::not_found("Safe not found").into_response();
+    }
+
+    // MultisigTransaction count
+    let (multisig_tx_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM history_multisigtransaction WHERE safe = $1",
+    )
+    .bind(address.as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap_or((0,));
+
+    // ERC20 transfer count
+    let (erc20_transfer_count,): (i64,) = sqlx::query_as(
+        r#"SELECT COUNT(*) FROM history_erc20transfer WHERE _from = $1 OR "to" = $1"#,
+    )
+    .bind(address.as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap_or((0,));
+
+    // Last activity
+    let (last_activity,): (Option<chrono::DateTime<chrono::Utc>>,) = sqlx::query_as(
+        "SELECT MAX(modified) FROM history_multisigtransaction WHERE safe = $1",
+    )
+    .bind(address.as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap_or((None,));
+
+    // Build response
+    let checksum = crate::address::to_checksum_hex(&address);
+
+    let status_json = last_status.map(
+        |(_, owners, threshold, nonce, master_copy, fallback, guard, modules)| {
+            let owners_hex: Vec<String> = owners
+                .iter()
+                .map(|o| crate::address::to_checksum_hex(o))
+                .collect();
+            let modules_hex: Vec<String> = modules
+                .unwrap_or_default()
+                .iter()
+                .map(|m| crate::address::to_checksum_hex(m))
+                .collect();
+            serde_json::json!({
+                "nonce": nonce,
+                "threshold": threshold,
+                "owners": owners_hex,
+                "modules": modules_hex,
+                "masterCopy": crate::address::to_checksum_hex(&master_copy),
+                "guard": guard.as_deref().map(crate::address::to_checksum_hex),
+                "fallbackHandler": fallback.as_deref().map(crate::address::to_checksum_hex),
+            })
+        },
+    );
+
+    let creation_json = creation_info.map(
+        |(created, tx_hash, factory, master_copy, setup_data)| {
+            serde_json::json!({
+                "created": created.to_rfc3339(),
+                "transactionHash": tx_hash.as_deref().map(|h| format!("0x{}", hex::encode(h))),
+                "factoryAddress": factory.as_deref().map(crate::address::to_checksum_hex),
+                "masterCopy": master_copy.as_deref().map(crate::address::to_checksum_hex),
+                "setupData": setup_data.as_deref().map(|d| format!("0x{}", hex::encode(d))),
+            })
+        },
+    );
+
+    Json(serde_json::json!({
+        "safe": checksum,
+        "status": status_json,
+        "creation": creation_json,
+        "activity": {
+            "multisigTransactionCount": multisig_tx_count,
+            "erc20TransferCount": erc20_transfer_count,
+            "lastActivity": last_activity.map(|d| d.to_rfc3339()),
+        }
+    }))
+    .into_response()
+}
+
+// ── Database stats handler ────────────────────────────────────────────────
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DbTableSize {
+    name: String,
+    total_bytes: i64,
+    data_bytes: i64,
+    index_bytes: i64,
+    row_count: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DbStatsResponse {
+    db_size: i64,
+    active_connections: i64,
+    tables: Vec<DbTableSize>,
+}
+
+async fn db_stats(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let pool = state.db.as_ref();
+
+    // Total database size
+    let db_size: i64 = sqlx::query_as::<_, (i64,)>(
+        "SELECT pg_database_size(current_database())"
+    )
+    .fetch_one(pool)
+    .await
+    .map(|r| r.0)
+    .unwrap_or(0);
+
+    // Active connections
+    let active_connections: i64 = sqlx::query_as::<_, (i64,)>(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+    )
+    .fetch_one(pool)
+    .await
+    .map(|r| r.0)
+    .unwrap_or(0);
+
+    // Top 15 tables by total size
+    let table_rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT relname::text, \
+                pg_total_relation_size(relid)::bigint, \
+                pg_relation_size(relid)::bigint, \
+                n_live_tup::bigint \
+         FROM pg_stat_user_tables \
+         ORDER BY pg_total_relation_size(relid) DESC \
+         LIMIT 15"
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let tables: Vec<DbTableSize> = table_rows
+        .into_iter()
+        .map(|(name, total_bytes, data_bytes, row_count)| DbTableSize {
+            name,
+            total_bytes,
+            data_bytes,
+            index_bytes: total_bytes - data_bytes,
+            row_count,
+        })
+        .collect();
+
+    Json(DbStatsResponse {
+        db_size,
+        active_connections,
+        tables,
+    })
     .into_response()
 }
 

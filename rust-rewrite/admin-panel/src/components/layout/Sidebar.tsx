@@ -1,5 +1,5 @@
 import { NavLink } from 'react-router-dom'
-import { LayoutDashboard, FileCode, Coins, Cog, Info } from 'lucide-react'
+import { LayoutDashboard, FileCode, Coins, Cog, Info, Search } from 'lucide-react'
 import { useRecentErrors } from '../../api/diagnostics'
 
 const navItems = [
@@ -7,6 +7,7 @@ const navItems = [
   { to: '/contracts', label: 'Contracts', icon: FileCode },
   { to: '/tokens', label: 'Tokens', icon: Coins },
   { to: '/jobs', label: 'Jobs', icon: Cog },
+  { to: '/safe', label: 'Safe Lookup', icon: Search },
 ]
 
 const bottomItems = [

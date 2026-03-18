@@ -181,6 +181,30 @@ export function useRpcInfo() {
   });
 }
 
+export interface RpcEndpointHealth {
+  url: string;
+  blockNumber: number | null;
+  latencyMs: number;
+  chainId: number | null;
+  clientVersion: string | null;
+  error: string | null;
+  healthy: boolean;
+}
+
+export interface RpcHealthResponse {
+  endpoints: RpcEndpointHealth[];
+  error?: string;
+}
+
+export function useRpcHealth(refetchInterval?: number) {
+  const chainId = getChainId();
+  return useQuery({
+    queryKey: [chainId, 'rpc-health'],
+    queryFn: () => adminFetch<RpcHealthResponse>('/api/v1/admin/rpc-health'),
+    refetchInterval: refetchInterval ?? 30_000,
+  });
+}
+
 export interface DiagnosticsResponse {
   indexers: {
     name: string;
@@ -222,6 +246,31 @@ export function useIndexingStatus(refetchInterval?: number) {
     queryKey: [chainId, 'indexing'],
     queryFn: () => adminFetch<IndexingStatusResponse>('/api/v1/about/indexing'),
     refetchInterval: refetchInterval ?? 15_000,
+  });
+}
+
+// ── Database Stats ──────────────────────────────────────────────────────────
+
+export interface DbTableSize {
+  name: string;
+  totalBytes: number;
+  dataBytes: number;
+  indexBytes: number;
+  rowCount: number;
+}
+
+export interface DbStatsResponse {
+  dbSize: number;
+  activeConnections: number;
+  tables: DbTableSize[];
+}
+
+export function useDbStats(refetchInterval?: number) {
+  const chainId = getChainId();
+  return useQuery({
+    queryKey: [chainId, 'db-stats'],
+    queryFn: () => adminFetch<DbStatsResponse>('/api/v1/admin/db-stats'),
+    refetchInterval: refetchInterval ?? 30_000,
   });
 }
 
