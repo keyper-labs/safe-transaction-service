@@ -558,6 +558,24 @@ impl<'a> MultisigTransactionRepo<'a> {
         Ok(count)
     }
 
+    /// Marks an untrusted transaction as trusted and updates its modified timestamp.
+    /// Mirrors Django's `post_save` signal on MultisigConfirmation which auto-trusts
+    /// the parent transaction when a confirmation is added.
+    /// No-op if the transaction is already trusted.
+    pub async fn mark_trusted(&self, safe_tx_hash: &[u8]) -> Result<(), AppError> {
+        sqlx::query(
+            r#"
+            UPDATE history_multisigtransaction
+            SET trusted = true, modified = NOW()
+            WHERE safe_tx_hash = $1 AND trusted = false
+            "#,
+        )
+        .bind(safe_tx_hash)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Deletes a multisig transaction by its safe_tx_hash.
     /// Returns true if a row was deleted, false if no row matched.
     pub async fn delete_by_hash(&self, safe_tx_hash: &[u8]) -> Result<bool, AppError> {

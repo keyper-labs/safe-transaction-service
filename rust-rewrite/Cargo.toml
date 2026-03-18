@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
     "crates/common",
-    "crates/safe-protocol",
     "crates/indexer",
     "crates/api",
     "crates/worker",
@@ -90,5 +89,5 @@ dotenvy = "0.15"
 
 # ─── Internal crates ──────────────────────────────────────────────────────────
 common        = { path = "crates/common" }
-safe-protocol = { path = "crates/safe-protocol" }
+safe-protocol = { path = "vendor/safe-protocol" }
 indexer       = { path = "crates/indexer" }

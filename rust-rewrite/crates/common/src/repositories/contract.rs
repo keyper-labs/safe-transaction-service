@@ -86,6 +86,103 @@ impl<'a> ContractRepo<'a> {
         Ok(contracts)
     }
 
+    /// Upserts a contract — inserts or updates on conflict.
+    pub async fn upsert(
+        &self,
+        address: &[u8],
+        name: &str,
+        display_name: &str,
+        abi_id: Option<i32>,
+        trusted: bool,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            r#"
+            INSERT INTO contracts_contract (address, name, display_name, logo, contract_abi_id, trusted_for_delegate_call)
+            VALUES ($1, $2, $3, '', $4, $5)
+            ON CONFLICT (address) DO UPDATE SET
+                name = EXCLUDED.name,
+                display_name = EXCLUDED.display_name,
+                contract_abi_id = EXCLUDED.contract_abi_id,
+                trusted_for_delegate_call = EXCLUDED.trusted_for_delegate_call
+            "#,
+        )
+        .bind(address)
+        .bind(name)
+        .bind(display_name)
+        .bind(abi_id)
+        .bind(trusted)
+        .execute(self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Updates a contract's fields dynamically — only SET fields that are Some.
+    pub async fn update(
+        &self,
+        address: &[u8],
+        name: Option<&str>,
+        display_name: Option<&str>,
+        abi_id: Option<Option<i32>>,
+        trusted: Option<bool>,
+    ) -> Result<u64, AppError> {
+        let mut sets = Vec::new();
+        let mut idx = 2u32; // $1 = address
+
+        if name.is_some() {
+            sets.push(format!("name = ${idx}"));
+            idx += 1;
+        }
+        if display_name.is_some() {
+            sets.push(format!("display_name = ${idx}"));
+            idx += 1;
+        }
+        if abi_id.is_some() {
+            sets.push(format!("contract_abi_id = ${idx}"));
+            idx += 1;
+        }
+        if trusted.is_some() {
+            sets.push(format!("trusted_for_delegate_call = ${idx}"));
+            // idx += 1; // last field
+        }
+
+        if sets.is_empty() {
+            return Ok(0);
+        }
+
+        let sql = format!(
+            "UPDATE contracts_contract SET {} WHERE address = $1",
+            sets.join(", ")
+        );
+
+        let mut query = sqlx::query(&sql).bind(address);
+        if let Some(v) = name {
+            query = query.bind(v);
+        }
+        if let Some(v) = display_name {
+            query = query.bind(v);
+        }
+        if let Some(v) = abi_id {
+            query = query.bind(v);
+        }
+        if let Some(v) = trusted {
+            query = query.bind(v);
+        }
+
+        let result = query.execute(self.pool).await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Deletes a contract by address. Returns number of rows affected.
+    pub async fn delete(&self, address: &[u8]) -> Result<u64, AppError> {
+        let result = sqlx::query("DELETE FROM contracts_contract WHERE address = $1")
+            .bind(address)
+            .execute(self.pool)
+            .await?;
+
+        Ok(result.rows_affected())
+    }
+
     /// Returns total count of contracts, optionally filtered.
     pub async fn count(
         &self,
@@ -151,6 +248,87 @@ impl<'a> ContractAbiRepo<'a> {
         .await?;
 
         Ok(abi)
+    }
+
+    /// Inserts a new contract ABI. Returns the auto-generated id.
+    pub async fn insert(
+        &self,
+        description: &str,
+        relevance: i16,
+        abi_json: &serde_json::Value,
+    ) -> Result<i32, AppError> {
+        let id: i32 = sqlx::query_scalar(
+            r#"
+            INSERT INTO contracts_contractabi (description, relevance, abi)
+            VALUES ($1, $2, $3)
+            RETURNING id
+            "#,
+        )
+        .bind(description)
+        .bind(relevance)
+        .bind(abi_json)
+        .fetch_one(self.pool)
+        .await?;
+
+        Ok(id)
+    }
+
+    /// Updates an ABI's fields dynamically — only SET fields that are Some.
+    pub async fn update(
+        &self,
+        id: i32,
+        description: Option<&str>,
+        relevance: Option<i16>,
+        abi_json: Option<&serde_json::Value>,
+    ) -> Result<u64, AppError> {
+        let mut sets = Vec::new();
+        let mut idx = 2u32; // $1 = id
+
+        if description.is_some() {
+            sets.push(format!("description = ${idx}"));
+            idx += 1;
+        }
+        if relevance.is_some() {
+            sets.push(format!("relevance = ${idx}"));
+            idx += 1;
+        }
+        if abi_json.is_some() {
+            sets.push(format!("abi = ${idx}"));
+            // idx += 1; // last field
+        }
+
+        if sets.is_empty() {
+            return Ok(0);
+        }
+
+        let sql = format!(
+            "UPDATE contracts_contractabi SET {} WHERE id = $1",
+            sets.join(", ")
+        );
+
+        let mut query = sqlx::query(&sql).bind(id);
+        if let Some(v) = description {
+            query = query.bind(v);
+        }
+        if let Some(v) = relevance {
+            query = query.bind(v);
+        }
+        if let Some(v) = abi_json {
+            query = query.bind(v);
+        }
+
+        let result = query.execute(self.pool).await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Deletes a contract ABI by id. Returns number of rows affected.
+    pub async fn delete(&self, id: i32) -> Result<u64, AppError> {
+        let result = sqlx::query("DELETE FROM contracts_contractabi WHERE id = $1")
+            .bind(id)
+            .execute(self.pool)
+            .await?;
+
+        Ok(result.rows_affected())
     }
 
     /// Returns all ABIs ordered by relevance (lower = more relevant), then id.

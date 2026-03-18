@@ -1102,6 +1102,7 @@ dependencies = [
  "chrono",
  "config",
  "dotenvy",
+ "futures-lite 2.6.1",
  "hex",
  "lapin",
  "redis",

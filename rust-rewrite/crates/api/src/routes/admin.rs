@@ -1,0 +1,559 @@
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{delete, get, post, put},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::address::parse_address;
+use crate::errors::ApiError;
+use crate::middleware::admin_auth::AdminAuth;
+use crate::state::AppState;
+use common::repositories::contract::{ContractAbiRepo, ContractRepo};
+use common::repositories::indexing::IndexingRepo;
+use common::repositories::token::TokenRepo;
+
+// ── Request / Response types ────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertContractBody {
+    pub address: String,
+    pub name: String,
+    pub display_name: String,
+    pub abi_id: Option<i32>,
+    #[serde(default)]
+    pub trusted_for_delegate_call: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateContractBody {
+    pub name: Option<String>,
+    pub display_name: Option<String>,
+    pub abi_id: Option<Option<i32>>,
+    pub trusted_for_delegate_call: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAbiBody {
+    pub description: String,
+    pub relevance: i16,
+    pub abi: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAbiBody {
+    pub description: Option<String>,
+    pub relevance: Option<i16>,
+    pub abi: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedAbiResponse {
+    pub id: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateTokenBody {
+    pub trusted: Option<bool>,
+    pub spam: Option<bool>,
+    pub events_bugged: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReindexBody {
+    pub from_block: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReprocessBody {
+    #[serde(default)]
+    pub addresses: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobStatusResponse {
+    pub indexing: IndexingStatusJson,
+    pub table_counts: TableCounts,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexingStatusJson {
+    pub current_block_number: Option<i64>,
+    pub erc20_block_number: Option<i64>,
+    pub erc20_synced: bool,
+    pub master_copies_block_number: Option<i64>,
+    pub master_copies_synced: bool,
+    pub synced: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableCounts {
+    pub safe_contracts: i64,
+    pub multisig_transactions: i64,
+    pub contracts: i64,
+    pub contract_abis: i64,
+    pub tokens: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsResponse {
+    pub indexing: IndexingStatusJson,
+    pub table_counts: TableCounts,
+    pub config: ConfigSummary,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSummary {
+    pub chain_id: String,
+    pub eth_l2_network: bool,
+    pub eth_reorg_blocks: u64,
+    pub eth_events_block_process_limit: u64,
+    pub eth_erc20_block_process_limit: u64,
+    pub worker_shard_id: u64,
+    pub total_shards: u64,
+    pub debug: bool,
+}
+
+// ── Router ──────────────────────────────────────────────────────────────────
+
+pub fn admin_router() -> Router<AppState> {
+    Router::new()
+        // Contract CRUD
+        .route("/contracts", post(upsert_contract))
+        .route("/contracts/{address}", put(update_contract))
+        .route("/contracts/{address}", delete(delete_contract))
+        // Contract ABI CRUD
+        .route("/contract-abis", post(create_abi))
+        .route("/contract-abis/{id}", put(update_abi))
+        .route("/contract-abis/{id}", delete(delete_abi))
+        // Token flag updates
+        .route("/tokens/{address}", put(update_token))
+        // Job control
+        .route("/jobs", get(job_status))
+        .route("/jobs/reindex-safe-events", post(reindex_safe_events))
+        .route("/jobs/reindex-erc20", post(reindex_erc20))
+        .route("/jobs/reprocess-safes", post(reprocess_safes))
+        // Diagnostics
+        .route("/diagnostics", get(diagnostics))
+}
+
+// ── Contract handlers ───────────────────────────────────────────────────────
+
+async fn upsert_contract(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(body): Json<UpsertContractBody>,
+) -> impl IntoResponse {
+    let address = match parse_address(&body.address) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+
+    let repo = ContractRepo { pool: &state.db };
+    match repo
+        .upsert(
+            &address,
+            &body.name,
+            &body.display_name,
+            body.abi_id,
+            body.trusted_for_delegate_call,
+        )
+        .await
+    {
+        Ok(()) => StatusCode::CREATED.into_response(),
+        Err(e) => ApiError::internal(e.to_string()).into_response(),
+    }
+}
+
+async fn update_contract(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(addr): Path<String>,
+    Json(body): Json<UpdateContractBody>,
+) -> impl IntoResponse {
+    let address = match parse_address(&addr) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+
+    let repo = ContractRepo { pool: &state.db };
+    match repo
+        .update(
+            &address,
+            body.name.as_deref(),
+            body.display_name.as_deref(),
+            body.abi_id,
+            body.trusted_for_delegate_call,
+        )
+        .await
+    {
+        Ok(rows) if rows == 0 => ApiError::not_found("Contract not found").into_response(),
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => ApiError::internal(e.to_string()).into_response(),
+    }
+}
+
+async fn delete_contract(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(addr): Path<String>,
+) -> impl IntoResponse {
+    let address = match parse_address(&addr) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+
+    let repo = ContractRepo { pool: &state.db };
+    match repo.delete(&address).await {
+        Ok(rows) if rows == 0 => ApiError::not_found("Contract not found").into_response(),
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => ApiError::internal(e.to_string()).into_response(),
+    }
+}
+
+// ── ABI handlers ────────────────────────────────────────────────────────────
+
+async fn create_abi(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(body): Json<CreateAbiBody>,
+) -> impl IntoResponse {
+    let repo = ContractAbiRepo { pool: &state.db };
+    match repo.insert(&body.description, body.relevance, &body.abi).await {
+        Ok(id) => (StatusCode::CREATED, Json(CreatedAbiResponse { id })).into_response(),
+        Err(e) => ApiError::internal(e.to_string()).into_response(),
+    }
+}
+
+async fn update_abi(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+    Json(body): Json<UpdateAbiBody>,
+) -> impl IntoResponse {
+    let repo = ContractAbiRepo { pool: &state.db };
+    match repo
+        .update(
+            id,
+            body.description.as_deref(),
+            body.relevance,
+            body.abi.as_ref(),
+        )
+        .await
+    {
+        Ok(rows) if rows == 0 => ApiError::not_found("Contract ABI not found").into_response(),
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => ApiError::internal(e.to_string()).into_response(),
+    }
+}
+
+async fn delete_abi(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+) -> impl IntoResponse {
+    let repo = ContractAbiRepo { pool: &state.db };
+    match repo.delete(id).await {
+        Ok(rows) if rows == 0 => ApiError::not_found("Contract ABI not found").into_response(),
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => ApiError::internal(e.to_string()).into_response(),
+    }
+}
+
+// ── Token handler ───────────────────────────────────────────────────────────
+
+async fn update_token(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(addr): Path<String>,
+    Json(body): Json<UpdateTokenBody>,
+) -> impl IntoResponse {
+    let address = match parse_address(&addr) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+
+    let repo = TokenRepo { pool: &state.db };
+    match repo
+        .update_flags(&address, body.trusted, body.spam, body.events_bugged)
+        .await
+    {
+        Ok(rows) if rows == 0 => ApiError::not_found("Token not found").into_response(),
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => ApiError::internal(e.to_string()).into_response(),
+    }
+}
+
+// ── Job control handlers ────────────────────────────────────────────────────
+
+async fn job_status(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let indexing_repo = IndexingRepo { pool: &state.db };
+    let status = match indexing_repo
+        .get_status(state.config.eth_reorg_blocks)
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => return ApiError::internal(e.to_string()).into_response(),
+    };
+
+    let counts = match get_table_counts(&state.db).await {
+        Ok(c) => c,
+        Err(e) => return ApiError::internal(e.to_string()).into_response(),
+    };
+
+    Json(JobStatusResponse {
+        indexing: IndexingStatusJson {
+            current_block_number: status.current_block_number,
+            erc20_block_number: status.erc20_block_number,
+            erc20_synced: status.erc20_synced,
+            master_copies_block_number: status.master_copies_block_number,
+            master_copies_synced: status.master_copies_synced,
+            synced: status.synced,
+        },
+        table_counts: counts,
+    })
+    .into_response()
+}
+
+async fn reindex_safe_events(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(body): Json<ReindexBody>,
+) -> impl IntoResponse {
+    // indexing_type=1 is safe events
+    match sqlx::query("UPDATE history_indexingstatus SET block_number = $1 WHERE indexing_type = 1")
+        .bind(body.from_block as i32)
+        .execute(state.db.as_ref())
+        .await
+    {
+        Ok(result) => {
+            let msg = format!(
+                "Reset safe events indexing to block {}. {} rows updated.",
+                body.from_block,
+                result.rows_affected()
+            );
+            (StatusCode::OK, Json(serde_json::json!({ "detail": msg }))).into_response()
+        }
+        Err(e) => ApiError::internal(e.to_string()).into_response(),
+    }
+}
+
+async fn reindex_erc20(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(body): Json<ReindexBody>,
+) -> impl IntoResponse {
+    // indexing_type=0 is ERC20
+    match sqlx::query("UPDATE history_indexingstatus SET block_number = $1 WHERE indexing_type = 0")
+        .bind(body.from_block as i32)
+        .execute(state.db.as_ref())
+        .await
+    {
+        Ok(result) => {
+            let msg = format!(
+                "Reset ERC20 indexing to block {}. {} rows updated.",
+                body.from_block,
+                result.rows_affected()
+            );
+            (StatusCode::OK, Json(serde_json::json!({ "detail": msg }))).into_response()
+        }
+        Err(e) => ApiError::internal(e.to_string()).into_response(),
+    }
+}
+
+async fn reprocess_safes(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(body): Json<ReprocessBody>,
+) -> impl IntoResponse {
+    let pool = state.db.as_ref();
+
+    if body.addresses.is_empty() {
+        // Global reprocess: clear all safe status and mark decoded txs as unprocessed
+        let mut tx = match pool.begin().await {
+            Ok(tx) => tx,
+            Err(e) => return ApiError::internal(e.to_string()).into_response(),
+        };
+
+        let queries = [
+            "DELETE FROM history_safelaststatus",
+            "DELETE FROM history_safestatus",
+            "UPDATE history_internaltxdecoded SET processed = false",
+        ];
+
+        for sql in &queries {
+            if let Err(e) = sqlx::query(sql).execute(&mut *tx).await {
+                return ApiError::internal(e.to_string()).into_response();
+            }
+        }
+
+        match tx.commit().await {
+            Ok(()) => {
+                let msg = "Global reprocess: cleared all SafeStatus/SafeLastStatus, marked decoded txs as unprocessed.";
+                (StatusCode::OK, Json(serde_json::json!({ "detail": msg }))).into_response()
+            }
+            Err(e) => ApiError::internal(e.to_string()).into_response(),
+        }
+    } else {
+        // Per-address reprocess
+        let mut total_deleted = 0u64;
+        for addr_str in &body.addresses {
+            let address = match parse_address(addr_str) {
+                Ok(a) => a,
+                Err(e) => return e.into_response(),
+            };
+
+            let mut tx = match pool.begin().await {
+                Ok(tx) => tx,
+                Err(e) => return ApiError::internal(e.to_string()).into_response(),
+            };
+
+            // Delete SafeLastStatus for this address
+            if let Err(e) = sqlx::query("DELETE FROM history_safelaststatus WHERE address = $1")
+                .bind(address.as_slice())
+                .execute(&mut *tx)
+                .await
+            {
+                return ApiError::internal(e.to_string()).into_response();
+            }
+
+            // Delete SafeStatus for this address
+            let result =
+                match sqlx::query("DELETE FROM history_safestatus WHERE address = $1")
+                    .bind(address.as_slice())
+                    .execute(&mut *tx)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => return ApiError::internal(e.to_string()).into_response(),
+                };
+            total_deleted += result.rows_affected();
+
+            // Mark decoded txs as unprocessed for this address
+            if let Err(e) = sqlx::query(
+                r#"
+                UPDATE history_internaltxdecoded SET processed = false
+                WHERE internal_tx_id IN (
+                    SELECT id FROM history_internaltx
+                    WHERE _from = $1 OR "to" = $1
+                )
+                "#,
+            )
+            .bind(address.as_slice())
+            .execute(&mut *tx)
+            .await
+            {
+                return ApiError::internal(e.to_string()).into_response();
+            }
+
+            if let Err(e) = tx.commit().await {
+                return ApiError::internal(e.to_string()).into_response();
+            }
+        }
+
+        let msg = format!(
+            "Reprocessed {} address(es). {} SafeStatus rows deleted.",
+            body.addresses.len(),
+            total_deleted
+        );
+        (StatusCode::OK, Json(serde_json::json!({ "detail": msg }))).into_response()
+    }
+}
+
+// ── Diagnostics handler ─────────────────────────────────────────────────────
+
+async fn diagnostics(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let indexing_repo = IndexingRepo { pool: &state.db };
+    let status = match indexing_repo
+        .get_status(state.config.eth_reorg_blocks)
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => return ApiError::internal(e.to_string()).into_response(),
+    };
+
+    let counts = match get_table_counts(&state.db).await {
+        Ok(c) => c,
+        Err(e) => return ApiError::internal(e.to_string()).into_response(),
+    };
+
+    Json(DiagnosticsResponse {
+        indexing: IndexingStatusJson {
+            current_block_number: status.current_block_number,
+            erc20_block_number: status.erc20_block_number,
+            erc20_synced: status.erc20_synced,
+            master_copies_block_number: status.master_copies_block_number,
+            master_copies_synced: status.master_copies_synced,
+            synced: status.synced,
+        },
+        table_counts: counts,
+        config: ConfigSummary {
+            chain_id: state.config.chain_id.clone(),
+            eth_l2_network: state.config.eth_l2_network,
+            eth_reorg_blocks: state.config.eth_reorg_blocks,
+            eth_events_block_process_limit: state.config.eth_events_block_process_limit,
+            eth_erc20_block_process_limit: state.config.eth_erc20_block_process_limit,
+            worker_shard_id: state.config.worker_shard_id,
+            total_shards: state.config.total_shards,
+            debug: state.config.debug,
+        },
+    })
+    .into_response()
+}
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+async fn get_table_counts(pool: &sqlx::PgPool) -> Result<TableCounts, common::errors::AppError> {
+    let (safe_contracts,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM history_safecontract")
+            .fetch_one(pool)
+            .await?;
+
+    let (multisig_transactions,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM history_multisigtransaction")
+            .fetch_one(pool)
+            .await?;
+
+    let (contracts,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM contracts_contract")
+            .fetch_one(pool)
+            .await?;
+
+    let (contract_abis,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM contracts_contractabi")
+            .fetch_one(pool)
+            .await?;
+
+    let (tokens,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM tokens_token")
+        .fetch_one(pool)
+        .await?;
+
+    Ok(TableCounts {
+        safe_contracts,
+        multisig_transactions,
+        contracts,
+        contract_abis,
+        tokens,
+    })
+}

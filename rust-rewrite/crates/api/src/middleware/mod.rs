@@ -1,3 +1,4 @@
+pub mod admin_auth;
 pub mod caching;
 pub mod metrics;
 pub mod trailing_slash;

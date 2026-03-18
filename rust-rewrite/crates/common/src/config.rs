@@ -98,6 +98,10 @@ pub struct AppConfig {
     pub enable_analytics: bool,
 
     // ── Security ──────────────────────────────────────────────────────────
+    /// API key required to access admin endpoints (contract CRUD, job control, etc.).
+    /// When unset or empty, admin endpoints return 403.
+    /// Env: `ADMIN_API_KEY`
+    pub admin_api_key: Option<String>,
     /// Banned EOA addresses that cannot propose or confirm transactions.
     /// Django: `BANNED_EOAS` (default empty set).
     /// Env: comma-separated checksummed addresses, e.g. "0xABC...,0xDEF..."
@@ -274,6 +278,8 @@ impl AppConfig {
             .unwrap_or(false);
 
         // ── Security ────────────────────────────────────────────────────
+        let admin_api_key = env::var("ADMIN_API_KEY").ok().filter(|k| !k.is_empty());
+
         let banned_eoas = env::var("BANNED_EOAS")
             .map(|v| parse_address_list(&v))
             .unwrap_or_default();
@@ -341,6 +347,7 @@ impl AppConfig {
             tokens_erc20_get_balances_batch,
             debug,
             enable_analytics,
+            admin_api_key,
             banned_eoas,
             disable_delegate_call_operations,
             cache_page_default_timeout,
@@ -395,6 +402,7 @@ impl AppConfig {
             tokens_erc20_get_balances_batch: 2_000,
             debug: false,
             enable_analytics: false,
+            admin_api_key: None,
             banned_eoas: vec![],
             disable_delegate_call_operations: false,
             cache_page_default_timeout: 15,

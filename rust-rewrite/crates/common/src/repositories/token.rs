@@ -125,6 +125,55 @@ impl<'a> TokenRepo<'a> {
         self.count_filtered(&TokenFilter::default()).await
     }
 
+    /// Updates token flags dynamically — only SET fields that are Some.
+    /// Returns number of rows affected (0 if address not found).
+    pub async fn update_flags(
+        &self,
+        address: &[u8],
+        trusted: Option<bool>,
+        spam: Option<bool>,
+        events_bugged: Option<bool>,
+    ) -> Result<u64, AppError> {
+        let mut sets = Vec::new();
+        let mut idx = 2u32; // $1 = address
+
+        if trusted.is_some() {
+            sets.push(format!("trusted = ${idx}"));
+            idx += 1;
+        }
+        if spam.is_some() {
+            sets.push(format!("spam = ${idx}"));
+            idx += 1;
+        }
+        if events_bugged.is_some() {
+            sets.push(format!("events_bugged = ${idx}"));
+            // idx += 1; // last field
+        }
+
+        if sets.is_empty() {
+            return Ok(0);
+        }
+
+        let sql = format!(
+            "UPDATE tokens_token SET {} WHERE address = $1",
+            sets.join(", ")
+        );
+
+        let mut query = sqlx::query(&sql).bind(address);
+        if let Some(v) = trusted {
+            query = query.bind(v);
+        }
+        if let Some(v) = spam {
+            query = query.bind(v);
+        }
+        if let Some(v) = events_bugged {
+            query = query.bind(v);
+        }
+
+        let result = query.execute(self.pool).await?;
+        Ok(result.rows_affected())
+    }
+
     /// Finds multiple tokens by their addresses.
     pub async fn find_by_addresses(
         &self,

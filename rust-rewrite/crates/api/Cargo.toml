@@ -29,7 +29,7 @@ hex              = { workspace = true }
 k256             = { workspace = true }
 chrono           = { workspace = true }
 indexer          = { path = "../indexer" }
-safe-protocol    = { path = "../safe-protocol" }
+safe-protocol    = { workspace = true }
 metrics          = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 utoipa            = { workspace = true }

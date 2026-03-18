@@ -1,5 +1,6 @@
 pub mod about;
 pub mod account_abstraction;
+pub mod admin;
 pub mod contracts;
 pub mod health;
 pub mod multisig_txs;
@@ -243,6 +244,7 @@ pub fn router() -> Router<AppState> {
             swagger
         })
         .route("/check", get(health::health_check))
+        .nest("/api/v1/admin", admin::admin_router())
         .nest("/api/v1", v1_router())
         .nest("/api/v2", v2_router())
         .merge(metrics_route)
