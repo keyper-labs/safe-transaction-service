@@ -51,7 +51,12 @@ import requests
 # ── Defaults ──────────────────────────────────────────────────────────────────
 
 PYTHON_BASE = "https://prod.sonic.keypersafe.xyz"
-RUST_BASE = "http://localhost:8000"
+RUST_BASE = "https://prod.sonic-test-rust.keypersafe.xyz"
+
+# DB defaults — two Rust namespaces exist:
+#   sonic-test-rust: postgres://postgres:1BHpJj3wBoDJxDx5UietSYr5lpPfUWtX@10.73.176.189:5432/postgres_sonic-test-rust  (VPC only)
+#   sonic-rust:      postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@10.73.176.184:5432/sonic_rust                (VPC only)
+# External IPs (Google Cloud SQL proxies) for local access:
 PYTHON_DSN = "postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@104.199.5.23:5432/postgres_sonic_migration"
 RUST_DSN = "postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@34.38.61.238:5432/sonic_rust"
 
@@ -2840,11 +2845,11 @@ def run_agent(args) -> int:
     # Discover test Safes
     debug_categories = args.debug.split(",") if getattr(args, "debug", None) else []
     safes = list(args.safes) if args.safes else []
+    target_safes = getattr(args, "target_safes", None) or (50 if debug_categories else 10)
     if not args.no_discover:
-        if debug_categories:
-            # Debug mode: discover up to 50 Safes for broader coverage
-            print(dim(f"\n  Debug mode: discovering Safes (up to 50)..."))
-            discovered = _discover_many_safes(client, CANDIDATE_SAFES, args.rust_dsn, target=50)
+        if target_safes > len(CANDIDATE_SAFES) or debug_categories:
+            print(dim(f"\n  Discovering Safes (target {target_safes})..."))
+            discovered = _discover_many_safes(client, CANDIDATE_SAFES, args.rust_dsn, target=target_safes)
         else:
             print(dim(f"\n  Discovering Safes known to both services..."))
             discovered = discover_safes(client, CANDIDATE_SAFES)
@@ -2994,6 +2999,9 @@ def main():
     parser.add_argument("--non-erc20", action="store_true",
                         help="Only test endpoints unaffected by ERC20 reindex "
                              "(skip transfers/, all-transactions/)")
+    parser.add_argument("--target-safes", type=int, default=None, metavar="N",
+                        help="Number of Safes to discover and test (default: 10, "
+                             "queries Rust DB for more if > 10)")
     parser.add_argument("--debug", metavar="CATEGORIES",
                         help="Targeted debug mode: compare specific field categories "
                              "across 40 Safes. Comma-separated list of: "

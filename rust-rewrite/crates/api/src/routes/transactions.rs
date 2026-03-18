@@ -125,13 +125,15 @@ pub fn transfer_row_to_response_with_token(
 
 /// Batch-load token info for a set of transfer rows.
 /// Returns a map from token address bytes to TokenInfoResponse.
+///
+/// Uses a single `WHERE address = ANY($1)` query to batch-load all token
+/// metadata, avoiding the N+1 pattern of individual `find_by_address` calls.
 pub async fn batch_load_token_info(
     pool: &sqlx::PgPool,
     rows: &[common::repositories::transfer::TransferRow],
     logo_base_uri: Option<&str>,
 ) -> std::collections::HashMap<Vec<u8>, TokenInfoResponse> {
     use std::collections::{HashMap, HashSet};
-    let token_repo = common::repositories::token::TokenRepo { pool };
 
     // Collect unique token addresses
     let addrs: HashSet<&Vec<u8>> = rows
@@ -139,28 +141,44 @@ pub async fn batch_load_token_info(
         .filter_map(|r| r.token_address.as_ref())
         .collect();
 
-    let mut map = HashMap::new();
-    for addr in addrs {
-        if let Ok(Some(token)) = token_repo.find_by_address(addr).await {
-            let logo_uri = token.get_full_logo_uri(logo_base_uri);
-            let token_type = if token.decimals.is_some() {
-                "ERC20".to_string()
-            } else {
-                "ERC721".to_string()
-            };
-            map.insert(
-                addr.clone(),
-                TokenInfoResponse {
-                    token_type,
-                    address: to_checksum_hex(addr),
-                    name: token.name,
-                    symbol: token.symbol,
-                    decimals: token.decimals,
-                    logo_uri,
-                    trusted: token.trusted,
-                },
-            );
-        }
+    if addrs.is_empty() {
+        return HashMap::new();
+    }
+
+    let addr_list: Vec<Vec<u8>> = addrs.into_iter().cloned().collect();
+
+    // Single batch query
+    let tokens: Vec<common::models::token::Token> = sqlx::query_as(
+        r#"SELECT address, name, symbol, decimals, logo, logo_uri, events_bugged, trusted, spam, copy_price
+           FROM tokens_token
+           WHERE address = ANY($1)"#,
+    )
+    .bind(&addr_list)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut map = HashMap::with_capacity(tokens.len());
+    for token in tokens {
+        let logo_uri = token.get_full_logo_uri(logo_base_uri);
+        let token_type = if token.decimals.is_some() {
+            "ERC20".to_string()
+        } else {
+            "ERC721".to_string()
+        };
+        let addr = token.address.clone();
+        map.insert(
+            addr.clone(),
+            TokenInfoResponse {
+                token_type,
+                address: to_checksum_hex(&addr),
+                name: token.name,
+                symbol: token.symbol,
+                decimals: token.decimals,
+                logo_uri,
+                trusted: token.trusted,
+            },
+        );
     }
     map
 }
@@ -257,8 +275,12 @@ impl TransferFilters {
         }
     }
 
-    /// Check if any filters (beyond pagination) are set.
-    fn has_filters(&self) -> bool {
+    /// Check if any SQL-level filters (beyond pagination and type selection) are set.
+    ///
+    /// Type filters (erc20/erc721/ether) are excluded because they only control
+    /// which UNION ALL members to include — they don't need the NULL-coalescing
+    /// filtered SQL path that prevents PostgreSQL from using indexes.
+    fn has_sql_filters(&self) -> bool {
         self.from_addr.is_some()
             || self.to.is_some()
             || self.token_address.is_some()
@@ -273,9 +295,11 @@ impl TransferFilters {
             || self.value.is_some()
             || self.value__gt.is_some()
             || self.value__lt.is_some()
-            || self.erc20.is_some()
-            || self.erc721.is_some()
-            || self.ether.is_some()
+    }
+
+    /// Check if any type filters are set (erc20/erc721/ether).
+    fn has_type_filters(&self) -> bool {
+        self.erc20.is_some() || self.erc721.is_some() || self.ether.is_some()
     }
 }
 
@@ -394,14 +418,21 @@ pub async fn list_transfers(
     let repo = TransferRepo { pool: &state.db };
 
     let per_type_limit = state.config.tx_service_all_txs_endpoint_limit_transfers;
-    let (count, rows) = if filters.has_filters() {
+    let (count, rows) = if filters.has_sql_filters() {
+        // Use the filtered SQL path (NULL-coalescing) only when real SQL filters exist
         let query_filter = filters.to_query_filter();
         match repo.list_for_safe_filtered(&addr_bytes, &query_filter, limit, offset, per_type_limit).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
     } else {
-        match repo.list_for_safe(&addr_bytes, limit, offset, per_type_limit).await {
+        // Use the fast unfiltered path; type filters control which UNION members to include
+        let type_filter = if filters.has_type_filters() {
+            Some(filters.to_query_filter())
+        } else {
+            None
+        };
+        match repo.list_for_safe(&addr_bytes, limit, offset, per_type_limit, type_filter.as_ref()).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
@@ -485,14 +516,19 @@ pub async fn list_incoming_transfers(
     let repo = TransferRepo { pool: &state.db };
     let per_type_limit = state.config.tx_service_all_txs_endpoint_limit_transfers;
 
-    let (count, rows) = if filters.has_filters() {
+    let (count, rows) = if filters.has_sql_filters() {
         let query_filter = filters.to_query_filter();
         match repo.incoming_for_safe_filtered(&addr_bytes, &query_filter, limit, offset, per_type_limit).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
     } else {
-        match repo.incoming_for_safe(&addr_bytes, limit, offset, per_type_limit).await {
+        let type_filter = if filters.has_type_filters() {
+            Some(filters.to_query_filter())
+        } else {
+            None
+        };
+        match repo.incoming_for_safe(&addr_bytes, limit, offset, per_type_limit, type_filter.as_ref()).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
@@ -1367,22 +1403,34 @@ mod tests {
     }
 
     #[test]
-    fn transfer_filters_has_filters_false_when_only_pagination() {
+    fn transfer_filters_has_sql_filters_false_when_only_pagination() {
         let filters = TransferFilters {
             limit: Some(10),
             offset: Some(5),
             ..Default::default()
         };
-        assert!(!filters.has_filters());
+        assert!(!filters.has_sql_filters());
+        assert!(!filters.has_type_filters());
     }
 
     #[test]
-    fn transfer_filters_has_filters_true_with_erc20() {
+    fn transfer_filters_type_only_not_sql_filter() {
+        // Type filters should NOT trigger the slow SQL-filtered path
         let filters = TransferFilters {
             erc20: Some(true),
             ..Default::default()
         };
-        assert!(filters.has_filters());
+        assert!(!filters.has_sql_filters());
+        assert!(filters.has_type_filters());
+    }
+
+    #[test]
+    fn transfer_filters_address_is_sql_filter() {
+        let filters = TransferFilters {
+            from_addr: Some("0xAAAA000000000000000000000000000000000000".to_string()),
+            ..Default::default()
+        };
+        assert!(filters.has_sql_filters());
     }
 
     #[test]

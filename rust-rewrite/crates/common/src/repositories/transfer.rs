@@ -19,6 +19,42 @@ pub struct TransferRow {
     pub trace_address: Option<String>,      // for ether transfers from InternalTx
 }
 
+/// Transfer row with total count from `COUNT(*) OVER()` window function.
+/// Used internally to avoid running the UNION query twice (once for count, once for data).
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct TransferRowWithCount {
+    pub transfer_type: String,
+    pub ethereum_tx_id: Vec<u8>,
+    pub timestamp: DateTime<Utc>,
+    pub block_number: i32,
+    pub from_addr: Vec<u8>,
+    pub to_addr: Option<Vec<u8>>,
+    pub token_address: Option<Vec<u8>>,
+    pub value: Option<BigDecimal>,
+    pub token_id: Option<BigDecimal>,
+    pub log_index: Option<i32>,
+    pub trace_address: Option<String>,
+    pub total_count: i64,
+}
+
+impl TransferRowWithCount {
+    fn into_row(self) -> TransferRow {
+        TransferRow {
+            transfer_type: self.transfer_type,
+            ethereum_tx_id: self.ethereum_tx_id,
+            timestamp: self.timestamp,
+            block_number: self.block_number,
+            from_addr: self.from_addr,
+            to_addr: self.to_addr,
+            token_address: self.token_address,
+            value: self.value,
+            token_id: self.token_id,
+            log_index: self.log_index,
+            trace_address: self.trace_address,
+        }
+    }
+}
+
 /// Filter parameters for transfer queries, matching Django's TransferListFilter.
 #[derive(Debug, Default)]
 pub struct TransferQueryFilter {
@@ -69,7 +105,7 @@ impl TransferQueryFilter {
     /// - If any type is set to `true`, only include those types.
     /// - If a type is set to `false`, exclude it.
     /// - If no type filters are set, include all.
-    fn included_types(&self) -> (bool, bool, bool) {
+    pub fn included_types(&self) -> (bool, bool, bool) {
         let any_true = self.erc20 == Some(true)
             || self.erc721 == Some(true)
             || self.ether == Some(true);
@@ -101,12 +137,17 @@ pub struct TransferRepo<'a> {
 ///
 /// Django applies `[:TX_SERVICE_ALL_TXS_ENDPOINT_LIMIT_TRANSFERS]` to each
 /// queryset member before the UNION, capping each type independently.
-fn build_transfers_union_sql(per_type_limit: i64) -> String {
-    format!(
-        r#"SELECT transfer_type, ethereum_tx_id, timestamp, block_number, from_addr, to_addr,
-       token_address, value, token_id, log_index, trace_address
-FROM (
-    (SELECT 'ERC20_TRANSFER'::text AS transfer_type,
+///
+/// When `types` is provided, only the specified transfer types are included
+/// in the UNION (used for type-only filter requests like `?erc20=true`).
+fn build_transfers_union_sql(per_type_limit: i64, types: Option<(bool, bool, bool)>) -> String {
+    let (inc_erc20, inc_erc721, inc_ether) = types.unwrap_or((true, true, true));
+
+    let mut members = Vec::new();
+
+    if inc_erc20 {
+        members.push(format!(
+            r#"(SELECT 'ERC20_TRANSFER'::text AS transfer_type,
            ethereum_tx_id, timestamp, block_number,
            _from AS from_addr, "to" AS to_addr,
            address AS token_address,
@@ -116,35 +157,64 @@ FROM (
            NULL::text AS trace_address
     FROM history_erc20transfer
     WHERE _from = $1 OR "to" = $1
-    ORDER BY timestamp DESC LIMIT {per_type_limit})
-    UNION ALL
-    (SELECT 'ERC721_TRANSFER'::text,
+    ORDER BY timestamp DESC, log_index DESC LIMIT {per_type_limit})"#
+        ));
+    }
+
+    if inc_erc721 {
+        members.push(format!(
+            r#"(SELECT 'ERC721_TRANSFER'::text,
            ethereum_tx_id, timestamp, block_number,
            _from, "to", address,
            NULL::numeric, token_id::numeric, log_index, NULL::text
     FROM history_erc721transfer
     WHERE _from = $1 OR "to" = $1
-    ORDER BY timestamp DESC LIMIT {per_type_limit})
-    UNION ALL
-    (SELECT 'ETHER_TRANSFER'::text,
+    ORDER BY timestamp DESC, log_index DESC LIMIT {per_type_limit})"#
+        ));
+    }
+
+    if inc_ether {
+        members.push(format!(
+            r#"(SELECT 'ETHER_TRANSFER'::text,
            ethereum_tx_id, timestamp, block_number,
            _from, "to", NULL::bytea,
            value::numeric, NULL::numeric, NULL::int4, trace_address
     FROM history_internaltx
     WHERE ("to" = $1 OR _from = $1) AND value > 0 AND tx_type = 0 AND call_type = 0
-    ORDER BY timestamp DESC LIMIT {per_type_limit})
-) transfers
-ORDER BY timestamp DESC
-"#
-    )
-}
+    ORDER BY timestamp DESC, trace_address DESC LIMIT {per_type_limit})"#
+        ));
+    }
 
-fn build_incoming_transfers_union_sql(per_type_limit: i64) -> String {
+    if members.is_empty() {
+        // No types selected — return empty result set with correct columns
+        return "SELECT NULL::text AS transfer_type, NULL::bytea AS ethereum_tx_id, \
+                NULL::timestamptz AS timestamp, NULL::int8 AS block_number, \
+                NULL::bytea AS from_addr, NULL::bytea AS to_addr, \
+                NULL::bytea AS token_address, NULL::numeric AS value, \
+                NULL::numeric AS token_id, NULL::int4 AS log_index, \
+                NULL::text AS trace_address WHERE false".to_string();
+    }
+
     format!(
         r#"SELECT transfer_type, ethereum_tx_id, timestamp, block_number, from_addr, to_addr,
        token_address, value, token_id, log_index, trace_address
 FROM (
-    (SELECT 'ERC20_TRANSFER'::text AS transfer_type,
+    {}
+) transfers
+ORDER BY timestamp DESC, log_index DESC NULLS LAST, trace_address DESC NULLS LAST, ethereum_tx_id DESC
+"#,
+        members.join("\n    UNION ALL\n    ")
+    )
+}
+
+fn build_incoming_transfers_union_sql(per_type_limit: i64, types: Option<(bool, bool, bool)>) -> String {
+    let (inc_erc20, inc_erc721, inc_ether) = types.unwrap_or((true, true, true));
+
+    let mut members = Vec::new();
+
+    if inc_erc20 {
+        members.push(format!(
+            r#"(SELECT 'ERC20_TRANSFER'::text AS transfer_type,
            ethereum_tx_id, timestamp, block_number,
            _from AS from_addr, "to" AS to_addr,
            address AS token_address,
@@ -154,26 +224,52 @@ FROM (
            NULL::text AS trace_address
     FROM history_erc20transfer
     WHERE "to" = $1
-    ORDER BY timestamp DESC LIMIT {per_type_limit})
-    UNION ALL
-    (SELECT 'ERC721_TRANSFER'::text,
+    ORDER BY timestamp DESC, log_index DESC LIMIT {per_type_limit})"#
+        ));
+    }
+
+    if inc_erc721 {
+        members.push(format!(
+            r#"(SELECT 'ERC721_TRANSFER'::text,
            ethereum_tx_id, timestamp, block_number,
            _from, "to", address,
            NULL::numeric, token_id::numeric, log_index, NULL::text
     FROM history_erc721transfer
     WHERE "to" = $1
-    ORDER BY timestamp DESC LIMIT {per_type_limit})
-    UNION ALL
-    (SELECT 'ETHER_TRANSFER'::text,
+    ORDER BY timestamp DESC, log_index DESC LIMIT {per_type_limit})"#
+        ));
+    }
+
+    if inc_ether {
+        members.push(format!(
+            r#"(SELECT 'ETHER_TRANSFER'::text,
            ethereum_tx_id, timestamp, block_number,
            _from, "to", NULL::bytea,
            value::numeric, NULL::numeric, NULL::int4, trace_address
     FROM history_internaltx
     WHERE "to" = $1 AND value > 0 AND tx_type = 0 AND call_type = 0
-    ORDER BY timestamp DESC LIMIT {per_type_limit})
+    ORDER BY timestamp DESC, trace_address DESC LIMIT {per_type_limit})"#
+        ));
+    }
+
+    if members.is_empty() {
+        return "SELECT NULL::text AS transfer_type, NULL::bytea AS ethereum_tx_id, \
+                NULL::timestamptz AS timestamp, NULL::int8 AS block_number, \
+                NULL::bytea AS from_addr, NULL::bytea AS to_addr, \
+                NULL::bytea AS token_address, NULL::numeric AS value, \
+                NULL::numeric AS token_id, NULL::int4 AS log_index, \
+                NULL::text AS trace_address WHERE false".to_string();
+    }
+
+    format!(
+        r#"SELECT transfer_type, ethereum_tx_id, timestamp, block_number, from_addr, to_addr,
+       token_address, value, token_id, log_index, trace_address
+FROM (
+    {}
 ) transfers
-ORDER BY timestamp DESC
-"#
+ORDER BY timestamp DESC, log_index DESC NULLS LAST, trace_address DESC NULLS LAST, ethereum_tx_id DESC
+"#,
+        members.join("\n    UNION ALL\n    ")
     )
 }
 
@@ -206,7 +302,7 @@ FROM (
     FROM history_internaltx
     WHERE ethereum_tx_id = ANY($1::bytea[]) AND value > 0 AND tx_type = 0 AND call_type = 0
 ) transfers
-ORDER BY timestamp DESC
+ORDER BY timestamp DESC, log_index DESC NULLS LAST, trace_address DESC NULLS LAST, ethereum_tx_id DESC
 "#;
 
 /// Build a filtered UNION ALL SQL for transfers.
@@ -279,7 +375,7 @@ fn build_filtered_union_sql(filter: &TransferQueryFilter, incoming_only: bool, p
            NULL::text AS trace_address
     FROM history_erc20transfer
     WHERE {safe_clause_both}{common_filters}{token_addr_filter}{value_filters}
-    ORDER BY timestamp DESC LIMIT {per_type_limit})"#
+    ORDER BY timestamp DESC, log_index DESC LIMIT {per_type_limit})"#
         ));
     }
 
@@ -295,7 +391,7 @@ fn build_filtered_union_sql(filter: &TransferQueryFilter, incoming_only: bool, p
            NULL::text AS trace_address
     FROM history_erc721transfer
     WHERE {safe_clause_both}{common_filters}{token_addr_filter}{no_value_filters}
-    ORDER BY timestamp DESC LIMIT {per_type_limit})"#
+    ORDER BY timestamp DESC, log_index DESC LIMIT {per_type_limit})"#
         ));
     }
 
@@ -311,7 +407,7 @@ fn build_filtered_union_sql(filter: &TransferQueryFilter, incoming_only: bool, p
            trace_address
     FROM history_internaltx
     WHERE {safe_clause_ether} AND value > 0 AND tx_type = 0 AND call_type = 0{common_filters}{no_token_addr_filter}{value_filters}
-    ORDER BY timestamp DESC LIMIT {per_type_limit})"#
+    ORDER BY timestamp DESC, trace_address DESC LIMIT {per_type_limit})"#
         ));
     }
 
@@ -337,7 +433,7 @@ ORDER BY timestamp DESC"#.to_string();
 FROM (
 {union_body}
 ) transfers
-ORDER BY timestamp DESC"#
+ORDER BY timestamp DESC, log_index DESC NULLS LAST, trace_address DESC NULLS LAST, ethereum_tx_id DESC"#
     )
 }
 
@@ -388,6 +484,10 @@ impl<'a> TransferRepo<'a> {
     /// `per_type_limit` caps each UNION member independently (matching Django's
     /// `TX_SERVICE_ALL_TXS_ENDPOINT_LIMIT_TRANSFERS`).
     ///
+    /// When `type_filter` is provided, only the specified transfer types are
+    /// included in the UNION (e.g., `?erc20=true` only includes ERC20 members).
+    /// This avoids the slow NULL-coalescing filtered SQL path.
+    ///
     /// Returns `(total_count, rows)`.
     pub async fn list_for_safe(
         &self,
@@ -395,26 +495,26 @@ impl<'a> TransferRepo<'a> {
         limit: i64,
         offset: i64,
         per_type_limit: i64,
+        type_filter: Option<&TransferQueryFilter>,
     ) -> Result<(i64, Vec<TransferRow>), AppError> {
-        let union_sql = build_transfers_union_sql(per_type_limit);
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM ({}) AS counted",
-            union_sql
+        let types = type_filter.map(|f| f.included_types());
+        let union_sql = build_transfers_union_sql(per_type_limit, types);
+
+        // Single query: COUNT(*) OVER() embeds total count in each row,
+        // avoiding a separate COUNT query that re-executes the entire UNION.
+        let sql = format!(
+            "SELECT *, COUNT(*) OVER() AS total_count FROM ({union_sql}) _t LIMIT $2 OFFSET $3"
         );
 
-        let (count,): (i64,) = sqlx::query_as(&count_sql)
-            .bind(safe)
-            .fetch_one(self.pool)
-            .await?;
-
-        let paginated_sql = format!("{} LIMIT $2 OFFSET $3", union_sql);
-
-        let rows = sqlx::query_as::<_, TransferRow>(&paginated_sql)
+        let rows_with_count = sqlx::query_as::<_, TransferRowWithCount>(&sql)
             .bind(safe)
             .bind(limit)
             .bind(offset)
             .fetch_all(self.pool)
             .await?;
+
+        let count = rows_with_count.first().map(|r| r.total_count).unwrap_or(0);
+        let rows: Vec<TransferRow> = rows_with_count.into_iter().map(|r| r.into_row()).collect();
 
         Ok((count, rows))
     }
@@ -565,26 +665,24 @@ impl<'a> TransferRepo<'a> {
         limit: i64,
         offset: i64,
         per_type_limit: i64,
+        type_filter: Option<&TransferQueryFilter>,
     ) -> Result<(i64, Vec<TransferRow>), AppError> {
-        let union_sql = build_incoming_transfers_union_sql(per_type_limit);
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM ({}) AS counted",
-            union_sql
+        let types = type_filter.map(|f| f.included_types());
+        let union_sql = build_incoming_transfers_union_sql(per_type_limit, types);
+
+        let sql = format!(
+            "SELECT *, COUNT(*) OVER() AS total_count FROM ({union_sql}) _t LIMIT $2 OFFSET $3"
         );
 
-        let (count,): (i64,) = sqlx::query_as(&count_sql)
-            .bind(safe)
-            .fetch_one(self.pool)
-            .await?;
-
-        let paginated_sql = format!("{} LIMIT $2 OFFSET $3", union_sql);
-
-        let rows = sqlx::query_as::<_, TransferRow>(&paginated_sql)
+        let rows_with_count = sqlx::query_as::<_, TransferRowWithCount>(&sql)
             .bind(safe)
             .bind(limit)
             .bind(offset)
             .fetch_all(self.pool)
             .await?;
+
+        let count = rows_with_count.first().map(|r| r.total_count).unwrap_or(0);
+        let rows: Vec<TransferRow> = rows_with_count.into_iter().map(|r| r.into_row()).collect();
 
         Ok((count, rows))
     }

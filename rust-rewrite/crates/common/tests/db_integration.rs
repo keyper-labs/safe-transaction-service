@@ -1578,42 +1578,42 @@ async fn test_ether_and_token_transfers(pool: PgPool) {
     let repo = TransferRepo { pool: &pool };
 
     // Initially empty
-    let (count, _) = repo.list_for_safe(&safe_addr, 100, 0, 1000).await.unwrap();
+    let (count, _) = repo.list_for_safe(&safe_addr, 100, 0, 1000, None).await.unwrap();
     assert_eq!(count, 0);
 
     // Ether transfer TO safe_addr (value=5)
     let tx1 = hash(0x01);
     insert_tx(&pool, &tx1, 1).await;
     insert_internal_tx_with_value(&pool, &tx1, &other_addr, &safe_addr, 5, 1, "0").await;
-    let (count, _) = repo.list_for_safe(&safe_addr, 100, 0, 1000).await.unwrap();
+    let (count, _) = repo.list_for_safe(&safe_addr, 100, 0, 1000, None).await.unwrap();
     assert_eq!(count, 1);
 
     // Ether transfer FROM safe_addr (value=5)
     let tx2 = hash(0x02);
     insert_tx(&pool, &tx2, 1).await;
     insert_internal_tx_with_value(&pool, &tx2, &safe_addr, &other_addr, 5, 1, "0").await;
-    let (count, _) = repo.list_for_safe(&safe_addr, 100, 0, 1000).await.unwrap();
+    let (count, _) = repo.list_for_safe(&safe_addr, 100, 0, 1000, None).await.unwrap();
     assert_eq!(count, 2);
 
     // Random ether transfer (should not appear)
     let tx_rand = hash(0x03);
     insert_tx(&pool, &tx_rand, 1).await;
     insert_internal_tx_with_value(&pool, &tx_rand, &addr(0xD1), &addr(0xD2), 5, 1, "0").await;
-    let (count, _) = repo.list_for_safe(&safe_addr, 100, 0, 1000).await.unwrap();
+    let (count, _) = repo.list_for_safe(&safe_addr, 100, 0, 1000, None).await.unwrap();
     assert_eq!(count, 2, "random ether transfer should not appear");
 
     // ERC20 transfer TO safe_addr (value=10)
     let tx4 = hash(0x04);
     insert_tx(&pool, &tx4, 1).await;
     insert_erc20_transfer(&pool, &tx4, &other_addr, &safe_addr, &addr(0xCC), 10, 1, 0).await;
-    let (count, _) = repo.list_for_safe(&safe_addr, 100, 0, 1000).await.unwrap();
+    let (count, _) = repo.list_for_safe(&safe_addr, 100, 0, 1000, None).await.unwrap();
     assert_eq!(count, 3);
 
     // ERC20 transfer FROM safe_addr (value=10)
     let tx5 = hash(0x05);
     insert_tx(&pool, &tx5, 1).await;
     insert_erc20_transfer(&pool, &tx5, &safe_addr, &other_addr, &addr(0xCC), 10, 1, 0).await;
-    let (count, rows) = repo.list_for_safe(&safe_addr, 100, 0, 1000).await.unwrap();
+    let (count, rows) = repo.list_for_safe(&safe_addr, 100, 0, 1000, None).await.unwrap();
     assert_eq!(count, 4);
     assert_eq!(rows.len(), 4);
 
@@ -1640,28 +1640,28 @@ async fn test_incoming_transfers(pool: PgPool) {
     let repo = TransferRepo { pool: &pool };
 
     // Initially empty
-    let (count, _) = repo.incoming_for_safe(&safe_addr, 100, 0, 1000).await.unwrap();
+    let (count, _) = repo.incoming_for_safe(&safe_addr, 100, 0, 1000, None).await.unwrap();
     assert_eq!(count, 0);
 
     // Ether incoming to safe_addr
     let tx1 = hash(0x01);
     insert_tx(&pool, &tx1, 1).await;
     insert_internal_tx_with_value(&pool, &tx1, &other_addr, &safe_addr, 5, 1, "0").await;
-    let (count, _) = repo.incoming_for_safe(&safe_addr, 100, 0, 1000).await.unwrap();
+    let (count, _) = repo.incoming_for_safe(&safe_addr, 100, 0, 1000, None).await.unwrap();
     assert_eq!(count, 1);
 
     // ERC20 incoming to safe_addr
     let tx2 = hash(0x02);
     insert_tx(&pool, &tx2, 1).await;
     insert_erc20_transfer(&pool, &tx2, &other_addr, &safe_addr, &addr(0xCC), 10, 1, 0).await;
-    let (count, _) = repo.incoming_for_safe(&safe_addr, 100, 0, 1000).await.unwrap();
+    let (count, _) = repo.incoming_for_safe(&safe_addr, 100, 0, 1000, None).await.unwrap();
     assert_eq!(count, 2);
 
     // Outgoing transfer should NOT appear
     let tx3 = hash(0x03);
     insert_tx(&pool, &tx3, 1).await;
     insert_internal_tx_with_value(&pool, &tx3, &safe_addr, &other_addr, 5, 1, "0").await;
-    let (count, _) = repo.incoming_for_safe(&safe_addr, 100, 0, 1000).await.unwrap();
+    let (count, _) = repo.incoming_for_safe(&safe_addr, 100, 0, 1000, None).await.unwrap();
     assert_eq!(count, 2, "outgoing should not appear in incoming");
 }
 

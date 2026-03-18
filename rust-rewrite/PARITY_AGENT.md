@@ -53,6 +53,32 @@ python3 scripts/parity_agent.py --no-rpc
 
 ---
 
+## Databases
+
+Two Rust namespaces exist on the DigitalOcean K8s cluster, each with its own database:
+
+| Namespace | DB Host (VPC) | DB Name | Ingress URL |
+|-----------|---------------|---------|-------------|
+| `sonic-test-rust` | `10.73.176.189:5432` | `postgres_sonic-test-rust` | `https://prod.sonic-test-rust.keypersafe.xyz` |
+| `sonic-rust` | `10.73.176.184:5432` | `sonic_rust` | *(no public ingress)* |
+
+**VPC-only access**: Both DBs are on private DigitalOcean IPs. To query from local machine, use `kubectl run` with a psql pod, or use the external Google Cloud SQL proxy IPs below.
+
+| Service | External IP (Google Cloud SQL) | DSN |
+|---------|-------------------------------|-----|
+| Python (Django) | `104.199.5.23:5432` | `postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@104.199.5.23:5432/postgres_sonic_migration` |
+| Rust (`sonic-rust`) | `34.38.61.238:5432` | `postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@34.38.61.238:5432/sonic_rust` |
+| Rust (`sonic-test-rust`) | *(VPC only)* | `postgres://postgres:1BHpJj3wBoDJxDx5UietSYr5lpPfUWtX@10.73.176.189:5432/postgres_sonic-test-rust` |
+
+The default `--rust-dsn` points to the `sonic-rust` DB (external IP). To target `sonic-test-rust` instead, use:
+
+```bash
+python3 scripts/parity_agent.py --rust-url https://prod.sonic-test-rust.keypersafe.xyz
+# For DB suite, use kubectl port-forward or run psql inside the cluster
+```
+
+---
+
 ## Test Suites
 
 The agent organizes checks into 7 independent suites. Run all of them or pick specific ones with `--suite`.
@@ -170,10 +196,10 @@ python3 scripts/parity_agent.py [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--python-url URL` | `https://prod.sonic.keypersafe.xyz` | Python service base URL |
-| `--rust-url URL` | `http://localhost:8000` | Rust service base URL |
-| `--python-dsn DSN` | *(Creator Testnet Cloud SQL)* | Python PostgreSQL connection string |
-| `--rust-dsn DSN` | `postgres://...@localhost:5433/safe_tx_test` | Rust PostgreSQL connection string |
+| `--python-url URL` | `https://prod.sonic.keypersafe.xyz` | Python (Django) service base URL |
+| `--rust-url URL` | `https://prod.sonic-test-rust.keypersafe.xyz` | Rust service base URL |
+| `--python-dsn DSN` | `postgres://...@104.199.5.23:5432/postgres_sonic_migration` | Python PostgreSQL connection string |
+| `--rust-dsn DSN` | `postgres://...@34.38.61.238:5432/sonic_rust` | Rust PostgreSQL connection string |
 | `--suite SUITES` | all | Comma-separated: `api,db,filters,errors,pagination,writes,perf` |
 | `--safe ADDRESS` | *(auto-discover)* | Safe address to test (repeatable) |
 | `--no-discover` | false | Skip auto-discovery, only use `--safe` addresses |

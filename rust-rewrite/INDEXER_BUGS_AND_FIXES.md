@@ -1935,6 +1935,119 @@ Confirmation creation also simplified — iterates `parsed_signatures` with corr
 
 ---
 
+---
+
+## Bug 38: Transfers Endpoint — Type Filters Cause 502 Timeout
+
+**Severity:** P0
+**Affected files:** `crates/api/src/routes/transactions.rs`, `crates/common/src/repositories/transfer.rs`
+**Discovered:** 2026-03-18, parity agent performance suite (30-safe run)
+
+### Symptom
+
+`GET /api/v1/safes/{addr}/transfers/?erc20=true` returned 502 (gateway timeout after 60s+). Same for `?ether=false` and any type-only filter combination.
+
+### Root Cause
+
+`has_filters()` included type booleans (`erc20`, `erc721`, `ether`), routing requests to `list_for_safe_filtered()` which uses 14 NULL-coalescing clauses (`$N::type IS NULL OR column op $N`). When all 14 params are NULL, PostgreSQL cannot optimize them away at plan time, forcing sequential scans on multi-million-row tables.
+
+### Fix
+
+1. Split `has_filters()` into `has_sql_filters()` (real SQL WHERE filters) and `has_type_filters()` (type booleans only)
+2. Type filters now control which UNION ALL members to include via `build_transfers_union_sql(types)` — no NULL-coalescing needed
+3. `build_transfers_union_sql()` and `build_incoming_transfers_union_sql()` accept `Option<(bool, bool, bool)>` to conditionally build UNION members
+
+**Result:** `?erc20=true` from 60s+ timeout to 3.4s. `?ether=false` from 60s+ timeout to 3.8s.
+
+---
+
+## Bug 39: Transfers Endpoint — Double COUNT Query
+
+**Severity:** P1
+**Affected files:** `crates/common/src/repositories/transfer.rs`
+**Discovered:** 2026-03-18, same performance investigation
+
+### Symptom
+
+Default transfers endpoint for heavy Safes (1200+ transfers) took 15.9s cold. The entire 3-table UNION ALL was executed twice: once for `COUNT(*)` and once for `LIMIT/OFFSET` data.
+
+### Fix
+
+Replaced separate `COUNT(*)` query with `COUNT(*) OVER()` window function in a single query:
+
+```sql
+-- Before: two queries
+SELECT COUNT(*) FROM (UNION ALL ...) AS counted;
+SELECT * FROM (UNION ALL ...) LIMIT $2 OFFSET $3;
+
+-- After: single query
+SELECT *, COUNT(*) OVER() AS total_count FROM (UNION ALL ...) _t LIMIT $2 OFFSET $3;
+```
+
+Added `TransferRowWithCount` internal struct to extract the count from the first row.
+
+**Result:** Cold path from 15.9s to 9.8s (38% faster). Small safes now faster than Python (0.4s vs 1.2s).
+
+---
+
+## Bug 40: Token Info N+1 Query
+
+**Severity:** P2
+**Affected file:** `crates/api/src/routes/transactions.rs`
+**Discovered:** 2026-03-18, same performance investigation
+
+### Symptom
+
+`batch_load_token_info()` iterated unique token addresses in a serial loop, calling `find_by_address()` one at a time (12 individual queries for a typical Safe).
+
+### Fix
+
+Replaced N individual queries with a single batch query:
+
+```rust
+// Before: N queries in a loop
+for addr in addrs {
+    if let Ok(Some(token)) = token_repo.find_by_address(addr).await { ... }
+}
+
+// After: 1 batch query
+SELECT ... FROM tokens_token WHERE address = ANY($1)
+```
+
+---
+
+## Bug 41: Pagination Duplicate — Non-Deterministic ORDER BY
+
+**Severity:** P1
+**Affected file:** `crates/common/src/repositories/transfer.rs`
+**Discovered:** 2026-03-18, parity agent pagination suite
+
+### Symptom
+
+1 duplicate `transferId` found across pagination pages for a Safe with many same-timestamp transfers.
+
+### Root Cause
+
+`ORDER BY timestamp DESC` with no tiebreaker. When multiple transfers share the same timestamp, PostgreSQL returns them in arbitrary order across separate paginated queries.
+
+### Fix
+
+Added deterministic tiebreakers to all 4 SQL query builders:
+
+```sql
+-- Before
+ORDER BY timestamp DESC
+
+-- After
+ORDER BY timestamp DESC, log_index DESC NULLS LAST, trace_address DESC NULLS LAST, ethereum_tx_id DESC
+```
+
+`NULLS LAST` handles the fact that `log_index` is NULL for ether transfers and `trace_address` is NULL for token transfers.
+
+**Note:** Python/Django has the same bug (`.order_by("-block")` with no tiebreaker).
+
+---
+
 ### Summary of Action Items
 
 | Priority | Issue | Bug # | Status |
@@ -1957,4 +2070,8 @@ Confirmation creation also simplified — iterates `parsed_signatures` with corr
 | **P0** | Propose: nonce as string rejected | 35 | **FIXED** |
 | **P0** | Propose: contractTransactionHash field name mismatch | 36 | **FIXED** |
 | **P0** | Propose: packed multi-signatures treated as ERC-1271 | 37 | **FIXED** |
+| **P0** | Transfers: type filters cause 502 timeout | 38 | **FIXED** |
+| **P1** | Transfers: double COUNT query | 39 | **FIXED** |
+| **P2** | Token info N+1 query | 40 | **FIXED** |
+| **P1** | Pagination: non-deterministic ORDER BY | 41 | **FIXED** |
 | **—** | Extra ERC20/blocks/tokens | — | Rust is more thorough, acceptable |
