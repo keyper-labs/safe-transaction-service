@@ -1,0 +1,135 @@
+import { useQuery } from '@tanstack/react-query';
+import { adminFetch, getChainId } from './client';
+
+export interface ServiceInfo {
+  name: string;
+  version: string;
+  api_implementation: string;
+  secure: boolean;
+  settings: {
+    ETH_L2_NETWORK: boolean;
+    ETH_REORG_BLOCKS: number;
+    ETHEREUM_NODE_URL: string;
+    ETHEREUM_TRACING_NODE_URL: string | null;
+  };
+}
+
+export interface Singleton {
+  address: string;
+  version: string;
+  l2: boolean;
+  deployer: string;
+  lastIndexedBlockNumber: number;
+}
+
+export interface Deployment {
+  version: string;
+  contracts: string[];
+}
+
+export interface RpcInfo {
+  blockNumber: number;
+  chainId: number;
+  syncing: boolean;
+  nodeUrl: string;
+}
+
+export function useServiceInfo() {
+  const chainId = getChainId();
+  return useQuery({
+    queryKey: [chainId, 'about'],
+    queryFn: () => adminFetch<ServiceInfo>('/api/v1/about/'),
+  });
+}
+
+export function useSingletons() {
+  const chainId = getChainId();
+  return useQuery({
+    queryKey: [chainId, 'singletons'],
+    queryFn: () => adminFetch<Singleton[]>('/api/v1/about/singletons'),
+  });
+}
+
+export function useDeployments() {
+  const chainId = getChainId();
+  return useQuery({
+    queryKey: [chainId, 'deployments'],
+    queryFn: () => adminFetch<Deployment[]>('/api/v1/about/deployments'),
+  });
+}
+
+export function useRpcInfo() {
+  const chainId = getChainId();
+  return useQuery({
+    queryKey: [chainId, 'ethereum-rpc'],
+    queryFn: () => adminFetch<RpcInfo>('/api/v1/about/ethereum-rpc'),
+  });
+}
+
+export interface DiagnosticsResponse {
+  indexers: {
+    name: string;
+    currentBlock: number;
+    chainHead: number;
+    behind: number;
+    status: 'synced' | 'behind' | 'stalled';
+  }[];
+  database: {
+    safes: number;
+    multisigTransactions: number;
+    tokens: number;
+    contracts: number;
+    contractAbis: number;
+  };
+}
+
+export interface IndexingStatusResponse {
+  currentBlockNumber: number;
+  erc20BlockNumber: number;
+  erc20Synced: boolean;
+  masterCopiesBlockNumber: number;
+  masterCopiesSynced: boolean;
+  synced: boolean;
+}
+
+export function useDiagnostics(refetchInterval?: number) {
+  const chainId = getChainId();
+  return useQuery({
+    queryKey: [chainId, 'diagnostics'],
+    queryFn: () => adminFetch<DiagnosticsResponse>('/api/v1/admin/diagnostics'),
+    refetchInterval: refetchInterval ?? 15_000,
+  });
+}
+
+export function useIndexingStatus(refetchInterval?: number) {
+  const chainId = getChainId();
+  return useQuery({
+    queryKey: [chainId, 'indexing'],
+    queryFn: () => adminFetch<IndexingStatusResponse>('/api/v1/about/indexing'),
+    refetchInterval: refetchInterval ?? 15_000,
+  });
+}
+
+export function testConnection(): Promise<ServiceInfo> {
+  return adminFetch<ServiceInfo>('/api/v1/about/');
+}
+
+/**
+ * Test connection with explicit URL and key (for login/system page).
+ * Does NOT use localStorage — caller provides credentials.
+ */
+export async function testConnectionWithKey(apiUrl: string, apiKey: string): Promise<ServiceInfo> {
+  const res = await fetch(`${apiUrl}/api/v1/admin/diagnostics`, {
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Admin-Key': apiKey,
+    },
+  });
+
+  if (!res.ok) {
+    const body = await res.text();
+    throw new (await import('./client')).ApiError(res.status, body);
+  }
+
+  return res.json();
+}
