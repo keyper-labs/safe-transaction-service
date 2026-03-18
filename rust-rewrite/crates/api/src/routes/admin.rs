@@ -152,6 +152,7 @@ pub fn admin_router() -> Router<AppState> {
         // Diagnostics
         .route("/diagnostics", get(diagnostics))
         .route("/indexers", get(indexers_detail))
+        .route("/worker", get(worker_status))
 }
 
 // ── Contract handlers ───────────────────────────────────────────────────────
@@ -591,6 +592,101 @@ async fn diagnostics(
             debug: state.config.debug,
         },
     })
+    .into_response()
+}
+
+// ── Worker status handler (reads heartbeat from Redis) ──────────────────────
+
+async fn worker_status(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let redis_url = &state.config.redis_url;
+    let client = match redis::Client::open(redis_url.as_str()) {
+        Ok(c) => c,
+        Err(e) => return ApiError::internal(format!("Redis connection failed: {e}")).into_response(),
+    };
+    let mut conn = match client.get_multiplexed_async_connection().await {
+        Ok(c) => c,
+        Err(e) => return ApiError::internal(format!("Redis connection failed: {e}")).into_response(),
+    };
+
+    // Read all worker:job:* keys
+    let job_keys: Vec<String> = redis::cmd("KEYS")
+        .arg("worker:job:*")
+        .query_async(&mut conn)
+        .await
+        .unwrap_or_default();
+
+    let mut jobs: Vec<serde_json::Value> = Vec::new();
+    for key in &job_keys {
+        let value: Option<String> = redis::cmd("GET")
+            .arg(key)
+            .query_async(&mut conn)
+            .await
+            .unwrap_or(None);
+        if let Some(v) = value {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&v) {
+                jobs.push(parsed);
+            }
+        }
+    }
+
+    // Sort by job_name for stable ordering
+    jobs.sort_by(|a, b| {
+        let a_name = a.get("jobName").and_then(|v| v.as_str()).unwrap_or("").replace('_', " ");
+        let b_name = b.get("jobName").and_then(|v| v.as_str()).unwrap_or("").replace('_', " ");
+        a_name.cmp(&b_name)
+    });
+
+    // Read worker heartbeats
+    let heartbeat_keys: Vec<String> = redis::cmd("KEYS")
+        .arg("worker:heartbeat:*")
+        .query_async(&mut conn)
+        .await
+        .unwrap_or_default();
+
+    let mut heartbeats: Vec<serde_json::Value> = Vec::new();
+    for key in &heartbeat_keys {
+        let value: Option<String> = redis::cmd("GET")
+            .arg(key)
+            .query_async(&mut conn)
+            .await
+            .unwrap_or(None);
+        let shard_id = key.strip_prefix("worker:heartbeat:").unwrap_or("?");
+        heartbeats.push(serde_json::json!({
+            "shardId": shard_id,
+            "lastSeen": value,
+            "alive": value.is_some(),
+        }));
+    }
+
+    // Read adaptive batch limits from Redis
+    let limit_keys: Vec<String> = redis::cmd("KEYS")
+        .arg("indexer:adaptive_limit:*")
+        .query_async(&mut conn)
+        .await
+        .unwrap_or_default();
+
+    let mut adaptive_limits: Vec<serde_json::Value> = Vec::new();
+    for key in &limit_keys {
+        let value: Option<String> = redis::cmd("GET")
+            .arg(key)
+            .query_async(&mut conn)
+            .await
+            .unwrap_or(None);
+        let indexer_name = key.strip_prefix("indexer:adaptive_limit:").unwrap_or("?");
+        adaptive_limits.push(serde_json::json!({
+            "indexer": indexer_name,
+            "currentLimit": value.and_then(|v| v.parse::<u64>().ok()),
+        }));
+    }
+
+    Json(serde_json::json!({
+        "jobs": jobs,
+        "heartbeats": heartbeats,
+        "adaptiveLimits": adaptive_limits,
+    }))
     .into_response()
 }
 

@@ -519,7 +519,7 @@ For destructive actions. Optional `typeToConfirm` prop requires user to type a s
 | Contracts | `GET /contracts/`, `POST /admin/contracts`, `PUT /admin/contracts/{addr}`, `DELETE /admin/contracts/{addr}`, `POST /admin/contract-abis`, `PUT /admin/contract-abis/{id}`, `DELETE /admin/contract-abis/{id}` |
 | Tokens | `GET /tokens/`, `POST /admin/tokens`, `PUT /admin/tokens/{addr}` |
 | Jobs | `GET /admin/jobs`, `POST /admin/jobs/reindex-safe-events`, `POST /admin/jobs/reindex-erc20`, `POST /admin/jobs/reprocess-safes` |
-| System Info | `GET /about/`, `GET /about/singletons`, `GET /about/deployments` |
+| System Info | `GET /about/`, `GET /about/singletons`, `GET /about/deployments`, `GET /admin/indexers`, `GET /admin/worker` |
 
 ---
 
@@ -701,6 +701,10 @@ Response: 200 | 404
 **POST /api/v1/admin/jobs/reprocess-safes** — `{ "addresses": [] }`
 
 **GET /api/v1/admin/diagnostics** — Full system health
+
+**GET /api/v1/admin/indexers** — Per-indexer cursors, proxy factories, master copies, block stats, reorg data
+
+**GET /api/v1/admin/worker** — Worker heartbeats, job run history (from Redis), adaptive batch limits
 
 ### Public Endpoints (no auth)
 

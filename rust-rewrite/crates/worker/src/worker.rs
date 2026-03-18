@@ -65,9 +65,16 @@ pub fn spawn_indexing_tasks(state: &WorkerState) -> Vec<JoinHandle<()>> {
         handles.push(tokio::spawn(async move {
             tracing::info!("indexer-loop: safe_events started");
             loop {
+                let start = std::time::Instant::now();
                 let job = IndexSafeEventsJob;
-                if let Err(e) = index_safe_events(job, Data::new(s.clone())).await {
-                    tracing::error!(error = %e, "indexer-loop: safe_events failed");
+                let result = index_safe_events(job, Data::new(s.clone())).await;
+                let ms = start.elapsed().as_millis() as u64;
+                match &result {
+                    Ok(_) => crate::heartbeat::report_job_run(&s.redis, "index_safe_events", "5s loop", ms, "ok", None).await,
+                    Err(e) => {
+                        tracing::error!(error = %e, "indexer-loop: safe_events failed");
+                        crate::heartbeat::report_job_run(&s.redis, "index_safe_events", "5s loop", ms, "error", Some(&e.to_string())).await;
+                    }
                 }
                 tokio::time::sleep(interval).await;
             }
@@ -78,13 +85,19 @@ pub fn spawn_indexing_tasks(state: &WorkerState) -> Vec<JoinHandle<()>> {
     {
         let s = state.clone();
         handles.push(tokio::spawn(async move {
-            // Stagger start so not all indexers hit RPC simultaneously.
             tokio::time::sleep(Duration::from_secs(2)).await;
             tracing::info!("indexer-loop: erc20_events started");
             loop {
+                let start = std::time::Instant::now();
                 let job = IndexErc20EventsJob;
-                if let Err(e) = index_erc20_events(job, Data::new(s.clone())).await {
-                    tracing::error!(error = %e, "indexer-loop: erc20_events failed");
+                let result = index_erc20_events(job, Data::new(s.clone())).await;
+                let ms = start.elapsed().as_millis() as u64;
+                match &result {
+                    Ok(_) => crate::heartbeat::report_job_run(&s.redis, "index_erc20_events", "5s loop", ms, "ok", None).await,
+                    Err(e) => {
+                        tracing::error!(error = %e, "indexer-loop: erc20_events failed");
+                        crate::heartbeat::report_job_run(&s.redis, "index_erc20_events", "5s loop", ms, "error", Some(&e.to_string())).await;
+                    }
                 }
                 tokio::time::sleep(interval).await;
             }
@@ -98,9 +111,16 @@ pub fn spawn_indexing_tasks(state: &WorkerState) -> Vec<JoinHandle<()>> {
             tokio::time::sleep(Duration::from_secs(4)).await;
             tracing::info!("indexer-loop: proxy_factory started");
             loop {
+                let start = std::time::Instant::now();
                 let job = IndexNewProxiesJob;
-                if let Err(e) = index_new_proxies(job, Data::new(s.clone())).await {
-                    tracing::error!(error = %e, "indexer-loop: proxy_factory failed");
+                let result = index_new_proxies(job, Data::new(s.clone())).await;
+                let ms = start.elapsed().as_millis() as u64;
+                match &result {
+                    Ok(_) => crate::heartbeat::report_job_run(&s.redis, "index_new_proxies", "5s loop", ms, "ok", None).await,
+                    Err(e) => {
+                        tracing::error!(error = %e, "indexer-loop: proxy_factory failed");
+                        crate::heartbeat::report_job_run(&s.redis, "index_new_proxies", "5s loop", ms, "error", Some(&e.to_string())).await;
+                    }
                 }
                 tokio::time::sleep(interval).await;
             }
@@ -114,11 +134,29 @@ pub fn spawn_indexing_tasks(state: &WorkerState) -> Vec<JoinHandle<()>> {
             tokio::time::sleep(Duration::from_secs(6)).await;
             tracing::info!("indexer-loop: internal_txs started");
             loop {
+                let start = std::time::Instant::now();
                 let job = IndexInternalTxsJob;
-                if let Err(e) = index_internal_txs(job, Data::new(s.clone())).await {
-                    tracing::error!(error = %e, "indexer-loop: internal_txs failed");
+                let result = index_internal_txs(job, Data::new(s.clone())).await;
+                let ms = start.elapsed().as_millis() as u64;
+                match &result {
+                    Ok(_) => crate::heartbeat::report_job_run(&s.redis, "index_internal_txs", "5s loop", ms, "ok", None).await,
+                    Err(e) => {
+                        tracing::error!(error = %e, "indexer-loop: internal_txs failed");
+                        crate::heartbeat::report_job_run(&s.redis, "index_internal_txs", "5s loop", ms, "error", Some(&e.to_string())).await;
+                    }
                 }
                 tokio::time::sleep(interval).await;
+            }
+        }));
+    }
+
+    // ── Worker heartbeat (reports every 30s that worker process is alive) ──
+    {
+        let s = state.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                crate::heartbeat::report_worker_heartbeat(&s.redis, s.config.worker_shard_id).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
             }
         }));
     }

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Check, X, Loader2, Eye, EyeOff } from 'lucide-react'
-import { useServiceInfo, useSingletons, useDeployments, useIndexersDetail, testConnection } from '../api/diagnostics'
+import { useServiceInfo, useSingletons, useDeployments, useIndexersDetail, useWorkerStatus, testConnection } from '../api/diagnostics'
 import { getApiBaseUrl, getChainId } from '../api/client'
 import Address from '../components/shared/Address'
 import ErrorState from '../components/shared/ErrorState'
@@ -13,6 +13,8 @@ export default function SystemInfo() {
       <div className="space-y-8">
         <ApiConnectionSection />
         <div className="border-t border-primary/10" />
+        <WorkerStatusSection />
+        <div className="border-t border-primary/10" />
         <IndexerCursorsSection />
         <div className="border-t border-primary/10" />
         <BlocksReorgSection />
@@ -23,6 +25,95 @@ export default function SystemInfo() {
         <div className="border-t border-primary/10" />
         <DeploymentsSection />
       </div>
+    </div>
+  )
+}
+
+function WorkerStatusSection() {
+  const { data, isLoading, error, refetch } = useWorkerStatus(10_000)
+
+  if (error) return <ErrorState error={error} onRetry={() => refetch()} />
+  if (isLoading || !data) return <SectionSkeleton title="Worker Status" rows={4} />
+
+  const hasJobs = data.jobs.length > 0
+  const hasHeartbeats = data.heartbeats.length > 0
+
+  function timeSince(isoStr: string): string {
+    const diff = Date.now() - new Date(isoStr).getTime()
+    if (diff < 1000) return 'just now'
+    if (diff < 60_000) return `${Math.floor(diff / 1000)}s ago`
+    if (diff < 3600_000) return `${Math.floor(diff / 60_000)}m ago`
+    return `${Math.floor(diff / 3600_000)}h ago`
+  }
+
+  function statusBadge(status: string) {
+    if (status === 'ok') return <span className="text-xs bg-success/10 text-success px-1.5 py-0.5 rounded">OK</span>
+    if (status === 'error') return <span className="text-xs bg-danger/10 text-danger px-1.5 py-0.5 rounded">Error</span>
+    return <span className="text-xs bg-warning/10 text-warning px-1.5 py-0.5 rounded">{status}</span>
+  }
+
+  return (
+    <div>
+      <h2 className="text-sm font-bold text-text mb-3">Worker Status</h2>
+
+      {hasHeartbeats ? (
+        <div className="flex items-center gap-4 mb-4">
+          {data.heartbeats.map((hb) => (
+            <div key={hb.shardId} className="flex items-center gap-2">
+              <span className={`inline-block w-2 h-2 rounded-full ${hb.alive ? 'bg-success animate-pulse' : 'bg-danger'}`} />
+              <span className="text-xs text-text-secondary">
+                Shard {hb.shardId}: {hb.alive && hb.lastSeen ? timeSince(hb.lastSeen) : 'offline'}
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <p className="text-xs text-text-secondary mb-4">No worker heartbeats detected. Is the worker running?</p>
+      )}
+
+      {data.adaptiveLimits.length > 0 && (
+        <div className="mb-4">
+          <p className="text-xs text-text-secondary mb-2">Adaptive Batch Limits</p>
+          <div className="flex items-center gap-3 flex-wrap">
+            {data.adaptiveLimits.map((al) => (
+              <span key={al.indexer} className="text-xs bg-surface border border-primary/10 rounded px-2 py-1 font-mono">
+                {al.indexer}: {al.currentLimit ? formatNumber(al.currentLimit) : '—'}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {hasJobs ? (
+        <div className="bg-surface rounded-lg border border-primary/10 overflow-hidden">
+          <table className="w-full">
+            <thead>
+              <tr className="bg-surface-alt">
+                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Job</th>
+                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-left">Schedule</th>
+                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Last Run</th>
+                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-right">Duration</th>
+                <th className="text-xs uppercase text-text-secondary font-medium px-4 py-2 text-center">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.jobs.map((job) => (
+                <tr key={job.jobName} className="hover:bg-primary/5 transition-colors" title={job.error || undefined}>
+                  <td className="px-4 py-2.5 text-sm border-t border-primary/10 text-text font-mono">{job.jobName}</td>
+                  <td className="px-4 py-2.5 text-xs border-t border-primary/10 text-text-secondary">{job.schedule}</td>
+                  <td className="px-4 py-2.5 text-xs border-t border-primary/10 text-text-secondary text-right">{timeSince(job.lastRun)}</td>
+                  <td className="px-4 py-2.5 text-xs border-t border-primary/10 text-text-secondary font-mono text-right">{job.durationMs}ms</td>
+                  <td className="px-4 py-2.5 text-sm border-t border-primary/10 text-center">{statusBadge(job.status)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p className="text-xs text-text-secondary">No job runs recorded yet. Jobs report after their first cycle.</p>
+      )}
+
+      <p className="text-xs text-text-secondary mt-2">Auto-refresh: 10s</p>
     </div>
   )
 }

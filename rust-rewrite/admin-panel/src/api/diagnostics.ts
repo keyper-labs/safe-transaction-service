@@ -110,6 +110,41 @@ export function useIndexersDetail(refetchInterval?: number) {
   });
 }
 
+export interface JobRun {
+  jobName: string;
+  schedule: string;
+  lastRun: string;
+  durationMs: number;
+  status: string;
+  error: string | null;
+}
+
+export interface WorkerHeartbeat {
+  shardId: string;
+  lastSeen: string | null;
+  alive: boolean;
+}
+
+export interface AdaptiveLimit {
+  indexer: string;
+  currentLimit: number | null;
+}
+
+export interface WorkerStatus {
+  jobs: JobRun[];
+  heartbeats: WorkerHeartbeat[];
+  adaptiveLimits: AdaptiveLimit[];
+}
+
+export function useWorkerStatus(refetchInterval?: number) {
+  const chainId = getChainId();
+  return useQuery({
+    queryKey: [chainId, 'worker-status'],
+    queryFn: () => adminFetch<WorkerStatus>('/api/v1/admin/worker'),
+    refetchInterval: refetchInterval ?? 10_000,
+  });
+}
+
 export function useRpcInfo() {
   const chainId = getChainId();
   return useQuery({
