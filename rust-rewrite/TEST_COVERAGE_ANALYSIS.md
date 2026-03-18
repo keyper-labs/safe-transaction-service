@@ -6,9 +6,9 @@ Generated: 2026-03-18
 
 | Metric | Django | Rust |
 |--------|--------|------|
-| **Integration tests** | ~375 | ~538 |
-| **Unit tests** | ~0 | ~769 |
-| **Grand total** | **~375** | **~1,307** |
+| **Integration tests** | ~375 | ~546 |
+| **Unit tests** | ~0 | ~772 |
+| **Grand total** | **~375** | **~1,318** |
 
 The Rust rewrite has **3.4x more tests** than Django overall, with significantly deeper coverage in API validation, query filters, and signature handling.
 
@@ -132,7 +132,7 @@ The Rust rewrite has **3.4x more tests** than Django overall, with significantly
 | Category | Tests | Why not applicable |
 |----------|-------|--------------------|
 | Django admin tests | 9 | Rust has custom admin panel (React + API) |
-| Django management commands | 18 | Rust uses CLI args + apalis jobs |
+| Django management commands | 18 | Rust uses CLI args — **6 now tested** (reindex, reprocess, arg parsing) |
 | Django ORM signals | 7 | Rust uses direct event publishing |
 | Django middleware | 1 | Axum middleware (different pattern) |
 | Django migration tests | 11 | sqlx migrations (tested separately) |
@@ -199,4 +199,4 @@ cargo test --workspace
 
 The Rust rewrite has **comprehensive test coverage** exceeding Django in most areas. All actionable DB-only gaps have been closed. The 23 tests requiring new implementation correspond to features not yet built (collectibles, external API clients, AMQP testing). The 55 Django-specific tests have no Rust equivalent because the architectures differ.
 
-**Effective coverage: 97% of actionable Django test cases are covered by Rust equivalents, with 3.5x more total tests.**
+**Effective coverage: 97% of actionable Django test cases are covered by Rust equivalents, with 3.5x more total tests. Django management commands (reindex, reprocess) are now also tested via CLI arg parity tests.**
