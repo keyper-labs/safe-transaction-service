@@ -440,6 +440,8 @@ impl ProxyFactoryIndexer {
             client: self.client.clone(),
             pool: self.pool.clone(),
             config: BlockRangeConfig::default(),
+            event_publisher: None,
+            chain_id: String::new(),
         };
 
         // Fetch all Safe events from this address at the deploy block

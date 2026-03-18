@@ -19,6 +19,7 @@ use crate::{
     routes::transactions::TransferResponse,
     state::AppState,
 };
+use common::events::SafeEvent;
 use common::repositories::{
     multisig_confirmation::MultisigConfirmationRepo,
     multisig_transaction::{MultisigTransactionRepo, MultisigTxQueryFilter, validate_ordering},
@@ -622,7 +623,16 @@ pub async fn delete_multisig_tx_v2(
 
     // Delete the transaction
     match tx_repo.delete_by_hash(&hash_bytes).await {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            // Emit DELETED_MULTISIG_TRANSACTION event (Django signal parity)
+            let event = SafeEvent::DeletedMultisigTransaction {
+                address: to_checksum_hex(&tx.safe),
+                safe_tx_hash: safe_tx_hash.clone(),
+                chain_id: state.config.chain_id.clone(),
+            };
+            let _ = state.event_publisher.publish(&event).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => ApiError::internal(&e.to_string()).into_response(),
     }
 }

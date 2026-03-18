@@ -125,6 +125,8 @@ impl TxProcessorService {
                 if is_module_tx {
                     if let Err(e) = insert_module_tx(&self.pool, decoded, safe_address).await {
                         warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e, "failed to insert ModuleTransaction (no state)");
+                    } else {
+                        self.emit_module_tx_event(decoded, safe_address).await;
                     }
                     if let Err(e) = insert_relevant_tx(&self.pool, decoded.internal_tx_id, safe_address).await {
                         warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e, "failed to insert SafeRelevantTransaction (no state)");
@@ -153,6 +155,8 @@ impl TxProcessorService {
                 if let Err(e) = insert_module_tx(&self.pool, decoded, safe_address).await {
                     warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e,
                         "failed to insert ModuleTransaction");
+                } else {
+                    self.emit_module_tx_event(decoded, safe_address).await;
                 }
                 if let Err(e) = insert_relevant_tx(&self.pool, decoded.internal_tx_id, safe_address).await {
                     warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e,
@@ -395,29 +399,127 @@ impl TxProcessorService {
             // Emit event if publisher is configured.
             if let Some(ref publisher) = self.event_publisher {
                 let addr_hex = hex_addr(safe_address);
+
+                // Fetch ethereum_tx_id, block_number, and timestamp from the last
+                // state-changing InternalTx (timestamp used for staleness filter).
+                let itx_meta: Option<(Vec<u8>, i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+                    "SELECT ethereum_tx_id, block_number, timestamp FROM history_internaltx WHERE id = $1",
+                )
+                .bind(last_state_change_itx_id)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten();
+
+                let tx_hash_hex = itx_meta
+                    .as_ref()
+                    .map(|(h, _, _)| hex_addr(h))
+                    .unwrap_or_default();
+                let block_num = itx_meta
+                    .as_ref()
+                    .map(|(_, b, _)| *b as i64)
+                    .unwrap_or(0);
+                let itx_timestamp = itx_meta
+                    .as_ref()
+                    .map(|(_, _, t)| *t)
+                    .unwrap_or_else(chrono::Utc::now);
+
                 let event = if is_new {
                     SafeEvent::SafeCreated {
                         address: addr_hex,
-                        tx_hash: String::new(),
-                        block_number: 0,
+                        tx_hash: tx_hash_hex,
+                        block_number: block_num,
                         chain_id: self.chain_id.clone(),
                     }
                 } else {
+                    // For ExecutedMultisigTransaction, fetch safe_tx_hash and failed
+                    // from the most recent MultisigTransaction for this Safe.
+                    let mtx_meta: Option<(Vec<u8>, Option<bool>)> = sqlx::query_as(
+                        "SELECT safe_tx_hash, failed FROM history_multisigtransaction \
+                         WHERE safe = $1 ORDER BY nonce DESC LIMIT 1",
+                    )
+                    .bind(safe_address)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .ok()
+                    .flatten();
+
+                    let safe_tx_hash_hex = mtx_meta
+                        .as_ref()
+                        .map(|(h, _)| hex_addr(h))
+                        .unwrap_or_default();
+                    let failed_str = mtx_meta
+                        .as_ref()
+                        .and_then(|(_, f)| *f)
+                        .unwrap_or(false)
+                        .to_string();
+
                     SafeEvent::ExecutedMultisigTransaction {
                         address: addr_hex,
-                        safe_tx_hash: String::new(),
-                        tx_hash: String::new(),
-                        failed: "false".to_string(),
+                        safe_tx_hash: safe_tx_hash_hex,
+                        tx_hash: tx_hash_hex,
+                        failed: failed_str,
                         chain_id: self.chain_id.clone(),
                     }
                 };
-                if let Err(e) = publisher.publish(&event).await {
+                let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
+                if let Err(e) = publisher.publish_if_recent(&event, itx_timestamp, max_age).await {
                     warn!(error = %e, "failed to publish event");
                 }
+
+                // Note: IncomingEther/OutgoingEther events are emitted directly by the
+                // SafeEventsIndexer (L2) and InternalTxIndexer (L1) at insertion time.
             }
         }
 
         Ok(processed)
+    }
+
+    /// Emit a `MODULE_TRANSACTION` event after a successful `insert_module_tx`.
+    async fn emit_module_tx_event(
+        &self,
+        decoded: &common::models::internal_tx_decoded::InternalTxDecoded,
+        safe_address: &[u8],
+    ) {
+        let Some(ref publisher) = self.event_publisher else { return };
+        let module_hex = decoded.arguments.get("module")
+            .and_then(|v| v.as_str())
+            .map(|s| {
+                let h = s.strip_prefix("0x").unwrap_or(s);
+                let bytes: Vec<u8> = (0..h.len()).step_by(2)
+                    .filter_map(|i| u8::from_str_radix(&h[i..i+2], 16).ok())
+                    .collect();
+                hex_addr(&bytes)
+            })
+            .unwrap_or_default();
+        let itx_meta: Option<(Vec<u8>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            "SELECT ethereum_tx_id, timestamp FROM history_internaltx WHERE id = $1",
+        )
+        .bind(decoded.internal_tx_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+
+        let tx_hash_hex = itx_meta
+            .as_ref()
+            .map(|(h, _)| hex_addr(h))
+            .unwrap_or_default();
+        let itx_timestamp = itx_meta
+            .as_ref()
+            .map(|(_, t)| *t)
+            .unwrap_or_else(chrono::Utc::now);
+
+        let event = SafeEvent::ModuleTransaction {
+            address: hex_addr(safe_address),
+            module: module_hex,
+            tx_hash: tx_hash_hex,
+            chain_id: self.chain_id.clone(),
+        };
+        let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
+        if let Err(e) = publisher.publish_if_recent(&event, itx_timestamp, max_age).await {
+            warn!(error = %e, "failed to publish ModuleTransaction event");
+        }
     }
 }
 
@@ -920,6 +1022,12 @@ async fn insert_multisig_tx(
     if !signatures_bytes.is_empty() {
         match SafeSignature::parse_signatures(&signatures_bytes, safe_tx_hash) {
             Ok(sigs) => {
+                // Filter out unrecoverable signatures (external safe-eth-rust crate
+                // maps ECDSA recovery failures to Address::ZERO instead of Err)
+                let sigs: Vec<_> = sigs
+                    .into_iter()
+                    .filter(|s| s.owner != alloy_primitives::Address::ZERO)
+                    .collect();
                 for sig in &sigs {
                     let sig_type_val: i16 = match sig.sig_type {
                         SafeSignatureType::Contract => 0,

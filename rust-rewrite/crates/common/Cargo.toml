@@ -26,3 +26,4 @@ lapin            = { workspace = true }
 # #[sqlx::test] is part of the default "macros" feature — no extra feature needed
 sqlx  = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+futures-lite = "2"

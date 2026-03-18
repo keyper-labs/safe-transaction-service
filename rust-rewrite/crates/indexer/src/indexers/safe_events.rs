@@ -6,6 +6,8 @@ use chrono::{DateTime, Utc};
 use sqlx::types::BigDecimal;
 use tracing::debug;
 
+use common::events::{EventPublisher, SafeEvent};
+
 use crate::{
     block_range::BlockRangeConfig,
     errors::IndexerError,
@@ -25,6 +27,8 @@ pub struct SafeEventsIndexer {
     pub client: Arc<RpcClient>,
     pub pool: sqlx::PgPool,
     pub config: BlockRangeConfig,
+    pub event_publisher: Option<Arc<EventPublisher>>,
+    pub chain_id: String,
 }
 
 impl SafeEventsIndexer {
@@ -273,6 +277,30 @@ impl SafeEventsIndexer {
                 .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
             }
 
+            // Emit INCOMING_ETHER event (SafeReceived = ether sent to this Safe)
+            if value_bd != BigDecimal::from(0u64) {
+                if let Some(ref publisher) = self.event_publisher {
+                    let tx_hash_hex = format!("0x{}", tx_hash_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                    let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
+                    let event = SafeEvent::IncomingEther {
+                        address: format!("0x{}", safe_addr_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        tx_hash: tx_hash_hex.clone(),
+                        value: value_bd.to_plain_string(),
+                        chain_id: self.chain_id.clone(),
+                    };
+                    let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
+
+                    // Also emit OUTGOING_ETHER for the sender
+                    let event = SafeEvent::OutgoingEther {
+                        address: format!("0x{}", sender_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        tx_hash: tx_hash_hex,
+                        value: value_bd.to_plain_string(),
+                        chain_id: self.chain_id.clone(),
+                    };
+                    let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
+                }
+            }
+
             return Ok(());
         }
 
@@ -466,6 +494,27 @@ impl SafeEventsIndexer {
                 .fetch_optional(&mut *conn)
                 .await
                 .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+
+                // Emit OUTGOING_ETHER (Safe sending ether) + INCOMING_ETHER (recipient)
+                if let Some(ref publisher) = self.event_publisher {
+                    let tx_hash_hex = format!("0x{}", tx_hash_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                    let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
+                    let event = SafeEvent::OutgoingEther {
+                        address: format!("0x{}", safe_addr_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        tx_hash: tx_hash_hex.clone(),
+                        value: child.value_bd.to_plain_string(),
+                        chain_id: self.chain_id.clone(),
+                    };
+                    let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
+
+                    let event = SafeEvent::IncomingEther {
+                        address: format!("0x{}", child.to_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        tx_hash: tx_hash_hex,
+                        value: child.value_bd.to_plain_string(),
+                        chain_id: self.chain_id.clone(),
+                    };
+                    let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
+                }
             }
         }
 

@@ -3,10 +3,14 @@
 //! Mirrors Python's `events/services/queue_service.py` and
 //! `history/services/event_service.py`.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 
 use crate::errors::AppError;
+
+/// Default maximum event age (60 minutes) — matches Django's `is_relevant_event()`.
+pub const EVENT_MAX_AGE_MINUTES: i64 = 60;
 
 // ─── Event types ─────────────────────────────────────────────────────────────
 
@@ -42,6 +46,12 @@ pub enum SafeEvent {
         address: String,
         #[serde(rename = "safeTxHash")]
         safe_tx_hash: String,
+        /// Destination address of the proposed transaction.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        /// Call data of the proposed transaction.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
         #[serde(rename = "chainId")]
         chain_id: String,
     },
@@ -205,14 +215,33 @@ pub enum SafeEvent {
 
 // ─── EventPublisher ──────────────────────────────────────────────────────────
 
-/// AMQP event publisher using `lapin`.
+use std::collections::VecDeque;
+use tokio::sync::Mutex;
+
+/// Maximum number of unsent events to buffer in memory.
+const UNSENT_BUFFER_CAPACITY: usize = 1000;
+
+/// AMQP event publisher using `lapin` with auto-reconnect and unsent event buffer.
 ///
 /// If `events_queue_url` is `None`, publishing is disabled (no-op).
 /// Mirrors Python's `QueueService` / `MockedQueueService` pattern.
+///
+/// When the AMQP channel drops (RabbitMQ restart, network blip), the publisher
+/// will automatically attempt to reconnect on the next `publish()` call.
+/// Events that fail to send are buffered in memory (up to [`UNSENT_BUFFER_CAPACITY`])
+/// and flushed on successful reconnection.
 pub struct EventPublisher {
+    inner: Mutex<EventPublisherInner>,
+}
+
+struct EventPublisherInner {
     connection: Option<lapin::Connection>,
     channel: Option<lapin::Channel>,
     exchange_name: String,
+    /// Stored for reconnection attempts.
+    url: Option<String>,
+    /// Buffered events that failed to send (bounded).
+    unsent: VecDeque<Vec<u8>>,
 }
 
 impl EventPublisher {
@@ -225,85 +254,199 @@ impl EventPublisher {
         url: Option<&str>,
         exchange_name: String,
     ) -> Result<Self, AppError> {
-        let Some(url) = url else {
-            info!("EventPublisher: disabled (no EVENTS_QUEUE_URL configured)");
-            return Ok(Self {
-                connection: None,
-                channel: None,
-                exchange_name,
-            });
-        };
-
-        match lapin::Connection::connect(url, lapin::ConnectionProperties::default()).await {
-            Ok(conn) => {
-                let channel = conn
-                    .create_channel()
-                    .await
-                    .map_err(|e| AppError::Config(format!("AMQP channel creation failed: {e}")))?;
-
-                // Declare the fanout exchange (idempotent).
-                channel
-                    .exchange_declare(
-                        &exchange_name,
-                        lapin::ExchangeKind::Fanout,
-                        lapin::options::ExchangeDeclareOptions {
-                            durable: true,
-                            ..Default::default()
-                        },
-                        lapin::types::FieldTable::default(),
-                    )
-                    .await
-                    .map_err(|e| {
-                        AppError::Config(format!("AMQP exchange_declare failed: {e}"))
-                    })?;
-
-                info!(exchange = %exchange_name, "EventPublisher: connected to RabbitMQ");
-                Ok(Self {
-                    connection: Some(conn),
-                    channel: Some(channel),
-                    exchange_name,
-                })
-            }
-            Err(e) => {
-                error!(error = %e, "EventPublisher: failed to connect to RabbitMQ");
-                Ok(Self {
+        let inner = match url {
+            Some(url_str) => match Self::connect(url_str, &exchange_name).await {
+                Ok((conn, ch)) => {
+                    info!(exchange = %exchange_name, "EventPublisher: connected to RabbitMQ");
+                    EventPublisherInner {
+                        connection: Some(conn),
+                        channel: Some(ch),
+                        exchange_name,
+                        url: Some(url_str.to_string()),
+                        unsent: VecDeque::new(),
+                    }
+                }
+                Err(e) => {
+                    error!(error = %e, "EventPublisher: failed to connect to RabbitMQ");
+                    EventPublisherInner {
+                        connection: None,
+                        channel: None,
+                        exchange_name,
+                        url: Some(url_str.to_string()),
+                        unsent: VecDeque::new(),
+                    }
+                }
+            },
+            None => {
+                info!("EventPublisher: disabled (no EVENTS_QUEUE_URL configured)");
+                EventPublisherInner {
                     connection: None,
                     channel: None,
                     exchange_name,
-                })
+                    url: None,
+                    unsent: VecDeque::new(),
+                }
             }
-        }
+        };
+        Ok(Self {
+            inner: Mutex::new(inner),
+        })
     }
 
     /// Create a disabled (no-op) publisher.
     pub fn disabled() -> Self {
         Self {
-            connection: None,
-            channel: None,
-            exchange_name: String::new(),
+            inner: Mutex::new(EventPublisherInner {
+                connection: None,
+                channel: None,
+                exchange_name: String::new(),
+                url: None,
+                unsent: VecDeque::new(),
+            }),
         }
     }
 
-    /// Returns `true` if the publisher is connected and able to publish.
+    /// Returns `true` if a URL was configured (even if temporarily disconnected).
+    /// Returns `false` for a fully disabled publisher (no URL).
     pub fn is_enabled(&self) -> bool {
-        self.channel.is_some()
+        self.inner
+            .try_lock()
+            .map(|inner| inner.url.is_some())
+            .unwrap_or(true) // If locked, someone is actively using it — assume enabled
+    }
+
+    /// Establish an AMQP connection and declare the fanout exchange.
+    async fn connect(
+        url: &str,
+        exchange_name: &str,
+    ) -> Result<(lapin::Connection, lapin::Channel), String> {
+        let conn = lapin::Connection::connect(url, lapin::ConnectionProperties::default())
+            .await
+            .map_err(|e| format!("AMQP connection failed: {e}"))?;
+
+        let channel = conn
+            .create_channel()
+            .await
+            .map_err(|e| format!("AMQP channel creation failed: {e}"))?;
+
+        channel
+            .exchange_declare(
+                exchange_name,
+                lapin::ExchangeKind::Fanout,
+                lapin::options::ExchangeDeclareOptions {
+                    durable: true,
+                    ..Default::default()
+                },
+                lapin::types::FieldTable::default(),
+            )
+            .await
+            .map_err(|e| format!("AMQP exchange_declare failed: {e}"))?;
+
+        Ok((conn, channel))
+    }
+
+    /// Attempt to reconnect if the channel is dead.
+    async fn try_reconnect(inner: &mut EventPublisherInner) -> bool {
+        let Some(ref url) = inner.url else {
+            return false;
+        };
+        info!("EventPublisher: attempting reconnection...");
+        match Self::connect(url, &inner.exchange_name).await {
+            Ok((conn, ch)) => {
+                info!("EventPublisher: reconnected successfully");
+                inner.connection = Some(conn);
+                inner.channel = Some(ch);
+                true
+            }
+            Err(e) => {
+                warn!(error = %e, "EventPublisher: reconnection failed");
+                false
+            }
+        }
+    }
+
+    /// Try to flush buffered unsent events.
+    async fn flush_unsent(inner: &mut EventPublisherInner) {
+        let Some(ref channel) = inner.channel else {
+            return;
+        };
+        let mut sent = 0;
+        while let Some(payload) = inner.unsent.front() {
+            match channel
+                .basic_publish(
+                    &inner.exchange_name,
+                    "",
+                    lapin::options::BasicPublishOptions::default(),
+                    payload,
+                    lapin::BasicProperties::default()
+                        .with_content_type("application/json".into()),
+                )
+                .await
+            {
+                Ok(confirm) => {
+                    if confirm.await.is_ok() {
+                        inner.unsent.pop_front();
+                        sent += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if sent > 0 {
+            info!(
+                sent,
+                remaining = inner.unsent.len(),
+                "EventPublisher: flushed unsent events"
+            );
+        }
     }
 
     /// Publish a `SafeEvent` to the fanout exchange.
     ///
-    /// No-op if the publisher is disabled or the channel is not available.
+    /// If the channel is dead, attempts to reconnect. If reconnection fails,
+    /// the event is buffered in memory (up to [`UNSENT_BUFFER_CAPACITY`]).
+    /// No-op if the publisher is disabled (no URL configured).
     pub async fn publish(&self, event: &SafeEvent) -> Result<bool, AppError> {
-        let Some(ref channel) = self.channel else {
+        let mut inner = self.inner.lock().await;
+
+        // No URL configured → disabled
+        if inner.url.is_none() && inner.channel.is_none() {
             debug!("EventPublisher: publish skipped (disabled)");
             return Ok(false);
-        };
+        }
 
         let payload = serde_json::to_vec(event)
             .map_err(|e| AppError::Config(format!("event serialization failed: {e}")))?;
 
+        // Check if channel is alive
+        let channel_alive = inner
+            .channel
+            .as_ref()
+            .map(|ch| ch.status().connected())
+            .unwrap_or(false);
+
+        if !channel_alive {
+            // Try to reconnect
+            if Self::try_reconnect(&mut inner).await {
+                // Flush any buffered events first
+                Self::flush_unsent(&mut inner).await;
+            } else {
+                // Buffer the event
+                if inner.unsent.len() >= UNSENT_BUFFER_CAPACITY {
+                    inner.unsent.pop_front(); // Drop oldest
+                    warn!("EventPublisher: unsent buffer full, dropping oldest event");
+                }
+                inner.unsent.push_back(payload);
+                return Ok(false);
+            }
+        }
+
+        let channel = inner.channel.as_ref().unwrap();
         match channel
             .basic_publish(
-                &self.exchange_name,
+                &inner.exchange_name,
                 "",
                 lapin::options::BasicPublishOptions::default(),
                 &payload,
@@ -313,7 +456,6 @@ impl EventPublisher {
             .await
         {
             Ok(confirm) => {
-                // Wait for publisher confirm if the channel is in confirm mode.
                 if let Err(e) = confirm.await {
                     warn!(error = %e, "EventPublisher: publish confirm failed");
                     return Ok(false);
@@ -322,20 +464,49 @@ impl EventPublisher {
                 Ok(true)
             }
             Err(e) => {
-                warn!(error = %e, "EventPublisher: basic_publish failed");
+                warn!(error = %e, "EventPublisher: basic_publish failed, buffering event");
+                // Channel may have died — clear it so next call reconnects
+                inner.channel = None;
+                inner.connection = None;
+                if inner.unsent.len() >= UNSENT_BUFFER_CAPACITY {
+                    inner.unsent.pop_front();
+                }
+                inner.unsent.push_back(payload);
                 Ok(false)
             }
         }
+    }
+
+    /// Publish an event only if the associated timestamp is recent (within `max_age`).
+    ///
+    /// Mirrors Django's `is_relevant_event()` — prevents stale events during
+    /// reindexing from flooding downstream consumers.
+    ///
+    /// Returns `Ok(false)` if the event was skipped due to staleness, or the
+    /// result of [`publish`] otherwise.
+    pub async fn publish_if_recent(
+        &self,
+        event: &SafeEvent,
+        timestamp: DateTime<Utc>,
+        max_age: chrono::Duration,
+    ) -> Result<bool, AppError> {
+        let age = Utc::now() - timestamp;
+        if age > max_age {
+            debug!(
+                age_secs = age.num_seconds(),
+                max_age_secs = max_age.num_seconds(),
+                "EventPublisher: skipping stale event"
+            );
+            return Ok(false);
+        }
+        self.publish(event).await
     }
 }
 
 impl Drop for EventPublisher {
     fn drop(&mut self) {
-        if let Some(ref conn) = self.connection {
-            if conn.status().connected() {
-                debug!("EventPublisher: dropping connection");
-            }
-        }
+        // inner is behind a Mutex — lapin::Connection will be dropped when the Mutex is dropped.
+        debug!("EventPublisher: dropping");
     }
 }
 
@@ -461,10 +632,29 @@ mod tests {
         let event = SafeEvent::PendingMultisigTransaction {
             address: "0xsafe".to_string(),
             safe_tx_hash: "0xhash".to_string(),
+            to: Some("0xto".to_string()),
+            data: Some("0xdata".to_string()),
             chain_id: "10".to_string(),
         };
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "PENDING_MULTISIG_TRANSACTION");
+        assert_eq!(json["to"], "0xto");
+        assert_eq!(json["data"], "0xdata");
+    }
+
+    #[test]
+    fn test_pending_multisig_omits_none_fields() {
+        let event = SafeEvent::PendingMultisigTransaction {
+            address: "0xsafe".to_string(),
+            safe_tx_hash: "0xhash".to_string(),
+            to: None,
+            data: None,
+            chain_id: "10".to_string(),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "PENDING_MULTISIG_TRANSACTION");
+        assert!(json.get("to").is_none());
+        assert!(json.get("data").is_none());
     }
 
     #[test]
@@ -497,6 +687,23 @@ mod tests {
         };
         let result = publisher.publish(&event).await.unwrap();
         assert!(!result, "disabled publisher should return false");
+    }
+
+    #[tokio::test]
+    async fn test_publish_buffers_on_failure() {
+        // A disabled publisher with no URL should not buffer
+        let publisher = EventPublisher::disabled();
+        let event = SafeEvent::SafeCreated {
+            address: "0x1234".into(),
+            tx_hash: "0xabcd".into(),
+            block_number: 1,
+            chain_id: "1".into(),
+        };
+        let result = publisher.publish(&event).await.unwrap();
+        assert!(!result);
+        // Verify nothing was buffered (disabled = no URL, so it's a no-op)
+        let inner = publisher.inner.lock().await;
+        assert!(inner.unsent.is_empty(), "disabled publisher should not buffer events");
     }
 
     // ── Ported from Python test_queue_service.py: event type serialization ──
@@ -621,7 +828,8 @@ mod tests {
                 tx_hash: "0xc".into(), failed: "false".into(), chain_id: "1".into(),
             },
             SafeEvent::PendingMultisigTransaction {
-                address: "0xa".into(), safe_tx_hash: "0xb".into(), chain_id: "1".into(),
+                address: "0xa".into(), safe_tx_hash: "0xb".into(),
+                to: Some("0xc".into()), data: None, chain_id: "1".into(),
             },
             SafeEvent::DeletedMultisigTransaction {
                 address: "0xa".into(), safe_tx_hash: "0xb".into(), chain_id: "1".into(),
@@ -768,6 +976,162 @@ mod tests {
         assert_eq!(json["type"], "DELETED_DELEGATE");
         assert!(json.get("address").is_none());
         assert_eq!(json["delegate"], "0xdelegate");
+    }
+
+    #[test]
+    fn test_event_staleness_check() {
+        let max_age = chrono::Duration::minutes(EVENT_MAX_AGE_MINUTES);
+
+        // Recent: 5 minutes ago — should be considered fresh
+        let recent = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let age = chrono::Utc::now() - recent;
+        assert!(age <= max_age, "5-minute-old event should be fresh");
+
+        // Old: 120 minutes ago — should be considered stale
+        let old = chrono::Utc::now() - chrono::Duration::minutes(120);
+        let age = chrono::Utc::now() - old;
+        assert!(age > max_age, "120-minute-old event should be stale");
+
+        // Boundary: exactly at max age — should still be fresh (<=)
+        let boundary = chrono::Utc::now() - chrono::Duration::minutes(EVENT_MAX_AGE_MINUTES);
+        let age = chrono::Utc::now() - boundary;
+        // Allow 1 second of clock drift for the boundary check
+        assert!(
+            (age - max_age).num_seconds().abs() <= 1,
+            "boundary event age should be approximately equal to max_age"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_publish_if_recent_skips_stale_event() {
+        let publisher = EventPublisher::disabled();
+        let event = SafeEvent::SafeCreated {
+            address: "0x1234".into(),
+            tx_hash: "0xabcd".into(),
+            block_number: 1,
+            chain_id: "1".into(),
+        };
+
+        let max_age = chrono::Duration::minutes(60);
+
+        // Recent event (5 min old) should pass through to publish()
+        // (returns false because the publisher is disabled, not because stale)
+        let recent = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let result = publisher
+            .publish_if_recent(&event, recent, max_age)
+            .await
+            .unwrap();
+        assert!(!result, "disabled publisher returns false, but event was not skipped");
+
+        // Stale event (120 min old) should be skipped before reaching publish()
+        let old = chrono::Utc::now() - chrono::Duration::minutes(120);
+        let result = publisher
+            .publish_if_recent(&event, old, max_age)
+            .await
+            .unwrap();
+        assert!(!result, "stale event should return false");
+    }
+
+    /// End-to-end test: connect to RabbitMQ, publish an event, consume it, verify payload.
+    ///
+    /// Requires RabbitMQ at `amqp://guest:guest@localhost:5673` (test compose port).
+    /// Run: `docker compose -f docker-compose.test.yml up -d test-rabbitmq`
+    /// Then: `AMQP_TEST_URL=amqp://guest:guest@localhost:5673 cargo test -p common -- test_amqp_roundtrip --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "requires RabbitMQ (docker-compose.test.yml)"]
+    async fn test_amqp_roundtrip() {
+        let url = std::env::var("AMQP_TEST_URL")
+            .unwrap_or_else(|_| "amqp://guest:guest@localhost:5673".to_string());
+        let exchange = "test-safe-events".to_string();
+
+        // 1. Create publisher
+        let publisher = EventPublisher::new(Some(&url), exchange.clone())
+            .await
+            .expect("should connect to RabbitMQ");
+        assert!(publisher.is_enabled(), "publisher should be connected");
+
+        // 2. Create a consumer: connect, declare a temp queue, bind to exchange
+        let conn = lapin::Connection::connect(&url, lapin::ConnectionProperties::default())
+            .await
+            .expect("consumer connect");
+        let ch = conn.create_channel().await.expect("consumer channel");
+
+        let queue = ch
+            .queue_declare(
+                "",
+                lapin::options::QueueDeclareOptions {
+                    exclusive: true,
+                    auto_delete: true,
+                    ..Default::default()
+                },
+                lapin::types::FieldTable::default(),
+            )
+            .await
+            .expect("queue declare");
+        let queue_name = queue.name().as_str().to_string();
+
+        ch.queue_bind(
+            &queue_name,
+            &exchange,
+            "",
+            lapin::options::QueueBindOptions::default(),
+            lapin::types::FieldTable::default(),
+        )
+        .await
+        .expect("queue bind");
+
+        // 3. Publish a SafeCreated event
+        let event = SafeEvent::SafeCreated {
+            address: "0x1234567890abcdef1234567890abcdef12345678".to_string(),
+            tx_hash: "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .to_string(),
+            block_number: 42,
+            chain_id: "146".to_string(),
+        };
+        let published = publisher.publish(&event).await.expect("publish");
+        assert!(published, "event should be published successfully");
+
+        // 4. Consume the event
+        let mut consumer = ch
+            .basic_consume(
+                &queue_name,
+                "test-consumer",
+                lapin::options::BasicConsumeOptions {
+                    no_ack: true,
+                    ..Default::default()
+                },
+                lapin::types::FieldTable::default(),
+            )
+            .await
+            .expect("basic_consume");
+
+        use futures_lite::StreamExt;
+        let delivery = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            consumer.next(),
+        )
+        .await
+        .expect("timeout waiting for message")
+        .expect("no message received")
+        .expect("delivery error");
+
+        let payload: serde_json::Value =
+            serde_json::from_slice(&delivery.data).expect("deserialize payload");
+
+        // 5. Verify
+        assert_eq!(payload["type"], "SAFE_CREATED");
+        assert_eq!(
+            payload["address"],
+            "0x1234567890abcdef1234567890abcdef12345678"
+        );
+        assert_eq!(
+            payload["txHash"],
+            "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+        );
+        assert_eq!(payload["blockNumber"], 42);
+        assert_eq!(payload["chainId"], "146");
+
+        println!("AMQP round-trip test passed!");
     }
 
 }

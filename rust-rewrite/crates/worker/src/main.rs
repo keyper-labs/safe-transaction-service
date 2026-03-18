@@ -7,6 +7,7 @@ use anyhow::Context;
 use apalis::prelude::Data;
 use common::config::AppConfig;
 use common::db::create_pool;
+use common::events::EventPublisher;
 use common::lock::{init_lock_registry, lock_registry};
 use indexer::cache::{BlockTimestampCache, ProcessedLogCache, SafeAddressCache};
 use indexer::provider::RpcClient;
@@ -170,11 +171,27 @@ async fn main() -> anyhow::Result<()> {
     // held keys for graceful shutdown cleanup.
     init_lock_registry(redis.clone());
 
+    // AMQP event publisher — matches the API server's initialization.
+    let event_publisher = if config.disable_service_events {
+        tracing::info!("Event publishing disabled (DISABLE_SERVICE_EVENTS=true)");
+        Arc::new(EventPublisher::disabled())
+    } else {
+        Arc::new(
+            EventPublisher::new(
+                config.events_queue_url.as_deref(),
+                config.events_queue_exchange_name.clone(),
+            )
+            .await
+            .context("failed to create event publisher")?,
+        )
+    };
+
     let state = WorkerState {
         pool,
         config: Arc::new(config),
         rpc,
         redis,
+        event_publisher,
         safe_address_cache: SafeAddressCache::new(),
         block_timestamp_cache: BlockTimestampCache::default(),
         processed_log_cache: ProcessedLogCache::default(),

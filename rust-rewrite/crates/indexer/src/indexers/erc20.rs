@@ -4,6 +4,8 @@ use std::sync::Arc;
 use sqlx::types::BigDecimal;
 use tracing::{debug, info, warn};
 
+use common::events::{EventPublisher, SafeEvent};
+
 use crate::{
     block_range::BlockRangeConfig,
     cache::{BlockTimestampCache, ProcessedLogCache},
@@ -39,6 +41,8 @@ pub struct Erc20EventsIndexer {
     pub client: Arc<RpcClient>,
     pub pool: sqlx::PgPool,
     pub config: BlockRangeConfig,
+    pub event_publisher: Option<Arc<EventPublisher>>,
+    pub chain_id: String,
 }
 
 impl Erc20EventsIndexer {
@@ -368,6 +372,46 @@ impl Erc20EventsIndexer {
                     processed_log_cache
                         .insert(tx_hash_bytes.clone(), log_index)
                         .await;
+
+                    // Emit token transfer events (Django signal parity)
+                    if let Some(ref publisher) = self.event_publisher {
+                        let tx_hash_hex = format!("0x{}", tx_hash_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                        let token_addr_hex = format!("0x{}", token_addr_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                        let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
+
+                        let (value_str, token_id_str) = if is_erc721 {
+                            let tid = parse_uint256_from_topic(&log.topics[3]);
+                            (None, Some(tid.to_plain_string()))
+                        } else {
+                            let val = parse_uint256_from_data(&log.data);
+                            (Some(val.to_plain_string()), None)
+                        };
+
+                        // Check if `to` is a Safe -> INCOMING_TOKEN
+                        if safe_existed_at_block(safe_addresses, &to_bytes, block_num as u64) {
+                            let event = SafeEvent::IncomingToken {
+                                address: format!("0x{}", to_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                                token_address: token_addr_hex.clone(),
+                                tx_hash: tx_hash_hex.clone(),
+                                value: value_str.clone(),
+                                token_id: token_id_str.clone(),
+                                chain_id: self.chain_id.clone(),
+                            };
+                            let _ = publisher.publish_if_recent(&event, timestamp, max_age).await;
+                        }
+                        // Check if `from` is a Safe -> OUTGOING_TOKEN
+                        if safe_existed_at_block(safe_addresses, &from_bytes, block_num as u64) {
+                            let event = SafeEvent::OutgoingToken {
+                                address: format!("0x{}", from_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                                token_address: token_addr_hex,
+                                tx_hash: tx_hash_hex,
+                                value: value_str,
+                                token_id: token_id_str,
+                                chain_id: self.chain_id.clone(),
+                            };
+                            let _ = publisher.publish_if_recent(&event, timestamp, max_age).await;
+                        }
+                    }
                 }
                 Ok(_) => {
                     // Already exists in DB — mark as processed so we skip next time.

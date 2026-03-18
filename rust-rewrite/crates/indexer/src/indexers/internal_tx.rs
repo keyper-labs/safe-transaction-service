@@ -4,6 +4,8 @@ use std::sync::Arc;
 use sqlx::types::BigDecimal;
 use tracing::{debug, info, warn};
 
+use common::events::{EventPublisher, SafeEvent};
+
 use crate::{
     block_range::BlockRangeConfig,
     errors::IndexerError,
@@ -36,6 +38,8 @@ pub struct InternalTxIndexer {
     pub client: Arc<RpcClient>,
     pub pool: sqlx::PgPool,
     pub config: BlockRangeConfig,
+    pub event_publisher: Option<Arc<EventPublisher>>,
+    pub chain_id: String,
 }
 
 /// InternalTxType enum values matching Python's `InternalTxType`.
@@ -340,7 +344,37 @@ impl InternalTxIndexer {
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
-        Ok(res.rows_affected() > 0)
+        let inserted = res.rows_affected() > 0;
+
+        // Emit IncomingEther/OutgoingEther for ether transfers (call_type=CALL, value>0)
+        if inserted && call_type == Some(0) && value > BigDecimal::from(0) {
+            if let Some(ref publisher) = self.event_publisher {
+                let tx_hash_hex = format!("0x{}", tx_hash_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
+                // INCOMING_ETHER for the recipient
+                if let Some(ref to) = to_bytes {
+                    let event = SafeEvent::IncomingEther {
+                        address: format!("0x{}", to.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        tx_hash: tx_hash_hex.clone(),
+                        value: value.to_plain_string(),
+                        chain_id: self.chain_id.clone(),
+                    };
+                    let _ = publisher.publish_if_recent(&event, timestamp, max_age).await;
+                }
+                // OUTGOING_ETHER for the sender
+                if let Some(ref from) = from_bytes {
+                    let event = SafeEvent::OutgoingEther {
+                        address: format!("0x{}", from.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        tx_hash: tx_hash_hex,
+                        value: value.to_plain_string(),
+                        chain_id: self.chain_id.clone(),
+                    };
+                    let _ = publisher.publish_if_recent(&event, timestamp, max_age).await;
+                }
+            }
+        }
+
+        Ok(inserted)
     }
 
     /// After inserting InternalTx rows for a transaction, find those with

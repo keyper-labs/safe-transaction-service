@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use apalis::prelude::Data;
 use chrono::{Duration, Utc};
+use common::events::EventPublisher;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
@@ -58,6 +59,7 @@ fn make_state(pool: PgPool) -> WorkerState {
         config: Arc::new(config),
         rpc: None,
         redis,
+        event_publisher: Arc::new(EventPublisher::disabled()),
         safe_address_cache: indexer::cache::SafeAddressCache::new(),
         block_timestamp_cache: indexer::cache::BlockTimestampCache::default(),
         processed_log_cache: indexer::cache::ProcessedLogCache::default(),
@@ -860,6 +862,7 @@ async fn test_analytics_transactions_per_safe_app_with_data() {
         config: Arc::new(config),
         rpc: None,
         redis: redis.clone(),
+        event_publisher: Arc::new(EventPublisher::disabled()),
         safe_address_cache: indexer::cache::SafeAddressCache::new(),
         block_timestamp_cache: indexer::cache::BlockTimestampCache::default(),
         processed_log_cache: indexer::cache::ProcessedLogCache::default(),
@@ -918,6 +921,7 @@ async fn test_analytics_disabled_skips_job() {
         config: Arc::new(config),
         rpc: None,
         redis: redis.clone(),
+        event_publisher: Arc::new(EventPublisher::disabled()),
         safe_address_cache: indexer::cache::SafeAddressCache::new(),
         block_timestamp_cache: indexer::cache::BlockTimestampCache::default(),
         processed_log_cache: indexer::cache::ProcessedLogCache::default(),
@@ -950,6 +954,7 @@ async fn test_analytics_empty_db_caches_empty_array() {
         config: Arc::new(config),
         rpc: None,
         redis: redis.clone(),
+        event_publisher: Arc::new(EventPublisher::disabled()),
         safe_address_cache: indexer::cache::SafeAddressCache::new(),
         block_timestamp_cache: indexer::cache::BlockTimestampCache::default(),
         processed_log_cache: indexer::cache::ProcessedLogCache::default(),

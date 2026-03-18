@@ -42,6 +42,17 @@ services:
       retries: 10
       start_period: 5s
 
+  rabbitmq:
+    image: rabbitmq:3-alpine
+    ports:
+      - "5672:5672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
   # One-shot init container: applies SQL migrations + seeds contract addresses
   migrate:
     image: postgres:16-alpine
@@ -67,10 +78,14 @@ services:
       ETH_L2_NETWORK: "true"
       ETH_REORG_BLOCKS: "200"
       PORT: "8000"
+      EVENTS_QUEUE_URL: amqp://guest:guest@rabbitmq:5672
+      EVENTS_QUEUE_EXCHANGE_NAME: safe-transaction-service-events
     depends_on:
       migrate:
         condition: service_completed_successfully
       redis:
+        condition: service_healthy
+      rabbitmq:
         condition: service_healthy
 
   worker:
@@ -88,11 +103,15 @@ services:
       ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX: "10000"
       ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX: "10000"
       ETH_PROXY_BLOCK_PROCESS_LIMIT: "200000"
+      EVENTS_QUEUE_URL: amqp://guest:guest@rabbitmq:5672
+      EVENTS_QUEUE_EXCHANGE_NAME: safe-transaction-service-events
       RUST_LOG: "info,indexer::tx_processor=debug,worker::jobs::processing=debug,common::repositories::internal_tx_decoded=debug"
     depends_on:
       migrate:
         condition: service_completed_successfully
       redis:
+        condition: service_healthy
+      rabbitmq:
         condition: service_healthy
 
 volumes:

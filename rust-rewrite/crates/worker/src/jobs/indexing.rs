@@ -7,6 +7,7 @@ use sqlx::PgPool;
 use apalis::prelude::Data;
 
 use common::config::AppConfig;
+use common::events::EventPublisher;
 use common::lock::{DistributedLock, sharded_lock_name};
 use common::repositories::indexing_status::IndexingStatusRepo;
 use indexer::block_range::{AdaptiveThresholds, BlockRangeConfig, sharded_redis_key, helper_redis_key, load_helper_cursor, save_helper_cursor};
@@ -27,6 +28,8 @@ pub struct WorkerState {
     pub rpc: Option<Arc<RpcClient>>,
     /// Redis client for distributed locking.
     pub redis: redis::Client,
+    /// AMQP event publisher for Safe transaction service events.
+    pub event_publisher: Arc<EventPublisher>,
     /// Cached Safe addresses from `history_safecontract` (incremental refresh).
     pub safe_address_cache: SafeAddressCache,
     /// Cached block timestamps (bounded, evicts oldest half when full).
@@ -163,6 +166,8 @@ pub async fn index_safe_events(
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             config: config.clone(),
+            event_publisher: Some(state.event_publisher.clone()),
+            chain_id: state.config.chain_id.clone(),
         };
 
         // Determine the block range to scan.
@@ -435,6 +440,8 @@ pub async fn index_erc20_events(
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             config: config.clone(),
+            event_publisher: Some(state.event_publisher.clone()),
+            chain_id: state.config.chain_id.clone(),
         };
 
         let current_block = rpc.block_number().await.map_err(|e| e.to_string())?;
@@ -708,6 +715,12 @@ pub async fn check_reorgs(
         match service.run().await {
             Ok(Some(block)) => {
                 tracing::info!(reorg_block = block, "check_reorgs: reorg detected and recovered");
+                // Emit REORG_DETECTED event
+                let event = common::events::SafeEvent::ReorgDetected {
+                    block_number: block as i64,
+                    chain_id: state.config.chain_id.clone(),
+                };
+                let _ = state.event_publisher.publish(&event).await;
                 Ok(())
             }
             Ok(None) => {
@@ -766,6 +779,8 @@ pub async fn index_internal_txs(
             client: Arc::clone(rpc),
             pool: state.pool.clone(),
             config: config.clone(),
+            event_publisher: Some(state.event_publisher.clone()),
+            chain_id: state.config.chain_id.clone(),
         };
 
         let addresses = indexer

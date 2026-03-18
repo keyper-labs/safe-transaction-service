@@ -8,6 +8,7 @@ use apalis::prelude::Data;
 use sqlx::postgres::PgPoolOptions;
 
 use common::config::AppConfig;
+use common::events::EventPublisher;
 use indexer::provider::RpcClient;
 use worker::jobs::cleanup::{
     delete_expired_delegates, remove_not_trusted_txs, DeleteExpiredDelegatesJob,
@@ -65,6 +66,7 @@ fn make_state(pool: sqlx::PgPool, l2: bool, rpc: Option<Arc<RpcClient>>) -> Work
         config: Arc::new(config),
         rpc,
         redis,
+        event_publisher: Arc::new(EventPublisher::disabled()),
         safe_address_cache: indexer::cache::SafeAddressCache::new(),
         block_timestamp_cache: indexer::cache::BlockTimestampCache::default(),
         processed_log_cache: indexer::cache::ProcessedLogCache::default(),
@@ -488,6 +490,8 @@ async fn test_safe_events_process_log_inserts_rows() {
         client: rpc,
         pool: pool.clone(),
         config: BlockRangeConfig::default(),
+        event_publisher: None,
+        chain_id: "1".to_string(),
     };
 
     // SafeSetup event from Python mock data
@@ -568,6 +572,8 @@ async fn test_safe_events_process_log_is_idempotent() {
         client: rpc,
         pool: pool.clone(),
         config: BlockRangeConfig::default(),
+        event_publisher: None,
+        chain_id: "1".to_string(),
     };
 
     // Use a unique tx hash for this test.

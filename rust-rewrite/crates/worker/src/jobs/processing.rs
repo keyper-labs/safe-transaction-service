@@ -23,7 +23,7 @@ pub async fn process_decoded_txs(
     let result = lock.run_exclusive(|| async {
         let processor = TxProcessorService {
             pool: state.pool.clone(),
-            event_publisher: None,
+            event_publisher: Some(state.event_publisher.clone()),
             chain_id: state.config.chain_id.clone(),
         };
         let batch_limit = state.config.eth_internal_tx_decoded_process_batch;

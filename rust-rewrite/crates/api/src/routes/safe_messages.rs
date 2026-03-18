@@ -13,6 +13,7 @@ use crate::{
     pagination::{LimitOffset, Page},
     state::AppState,
 };
+use common::events::SafeEvent;
 use common::repositories::safe_message::SafeMessageRepo;
 
 // ── Response types ───────────────────────────────────────────────────────────
@@ -363,6 +364,16 @@ pub async fn create_message(
         return ApiError::internal(&e.to_string()).into_response();
     }
 
+    // Emit MESSAGE_CREATED event (Django signal parity)
+    {
+        let event = SafeEvent::MessageCreated {
+            address: to_checksum_hex(&addr_bytes),
+            message_hash: bytes_to_hex(safe_message_hash.as_ref()),
+            chain_id: state.config.chain_id.clone(),
+        };
+        let _ = state.event_publisher.publish(&event).await;
+    }
+
     StatusCode::CREATED.into_response()
 }
 
@@ -492,7 +503,16 @@ pub async fn add_signature(
         .add_confirmation(&hash_bytes, &owner, &sig_bytes, signature_type)
         .await
     {
-        Ok(_) => StatusCode::CREATED.into_response(),
+        Ok(_) => {
+            // Emit MESSAGE_CONFIRMATION event (Django signal parity)
+            let event = SafeEvent::MessageConfirmation {
+                address: to_checksum_hex(&msg.safe),
+                message_hash: message_hash.clone(),
+                chain_id: state.config.chain_id.clone(),
+            };
+            let _ = state.event_publisher.publish(&event).await;
+            StatusCode::CREATED.into_response()
+        }
         Err(e) => ApiError::internal(&e.to_string()).into_response(),
     }
 }

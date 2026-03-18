@@ -5,7 +5,7 @@
 
 NAMESPACE   := sonic-test-rust
 IMAGE       := registry.digitalocean.com/palmera/safe-tx-service-rust
-TAG         := 0.5.5
+TAG         := 0.7.0
 
 .PHONY: help deploy-all configmap redis migrate app switch-ingress rollback-ingress status logs-api logs-worker restart-api restart-worker ship teardown
 

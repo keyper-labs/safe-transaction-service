@@ -16,6 +16,7 @@ use crate::{
     pagination::{LimitOffset, Page},
     state::AppState,
 };
+use common::events::SafeEvent;
 use common::repositories::{
     multisig_confirmation::MultisigConfirmationRepo,
     multisig_transaction::{MultisigTransactionRepo, MultisigTxQueryFilter, validate_ordering},
@@ -685,7 +686,12 @@ pub async fn propose_multisig_tx(
                             )
                             .into_response();
                         }
-                        parsed_signatures = sigs;
+                        // Filter out unrecoverable signatures (external safe-eth-rust
+                        // crate maps ECDSA recovery failures to Address::ZERO)
+                        parsed_signatures = sigs
+                            .into_iter()
+                            .filter(|s| s.owner != alloy_primitives::Address::ZERO)
+                            .collect();
                     }
                     Err(e) => {
                         return code_error(
@@ -715,13 +721,11 @@ pub async fn propose_multisig_tx(
     }
 
     // Sender must be an owner or an authorized delegate (matching Django's get_for_safe_and_delegate)
-    // Track whether sender is an owner so we can mark trusted=true (Django parity).
-    let sender_is_owner;
     {
         let status_repo = SafeLastStatusRepo { pool: &state.db };
         if let Ok(Some(owners)) = status_repo.owners_for_safe(&addr_bytes).await {
-            sender_is_owner = owners.iter().any(|o| o[..] == sender_bytes[..]);
-            if !sender_is_owner {
+            let is_owner = owners.iter().any(|o| o[..] == sender_bytes[..]);
+            if !is_owner {
                 // Check if sender is an authorized delegate for this Safe.
                 // Django logic: delegate must be linked to one of the Safe's owners,
                 // scoped to this Safe (or global), and not expired.
@@ -741,8 +745,6 @@ pub async fn propose_multisig_tx(
                     ).into_response();
                 }
             }
-        } else {
-            sender_is_owner = false;
         }
     }
 
@@ -752,14 +754,16 @@ pub async fn propose_multisig_tx(
         None => return code_error(1, "Invalid safe_tx_hash", vec![]).into_response(),
     };
 
-    // Nonce collision check — Django allows re-propose if same safeTxHash
-    // (to add new signatures) but blocks different safeTxHash with same nonce.
+    // Nonce collision check — Django only rejects proposals when an EXECUTED
+    // transaction with the same nonce already exists. Multiple pending proposals
+    // at the same nonce are allowed (replacement transactions / batch edits).
+    // See Django serializers.py: `.filter(safe=..., nonce=...).executed()`
     {
         let nonce_bd = BigDecimal::from(body.nonce);
         let existing: Option<(Vec<u8>,)> = sqlx::query_as(
             r#"
             SELECT safe_tx_hash FROM history_multisigtransaction
-            WHERE safe = $1 AND nonce = $2
+            WHERE safe = $1 AND nonce = $2 AND ethereum_tx_id IS NOT NULL
             LIMIT 1
             "#,
         )
@@ -772,7 +776,7 @@ pub async fn propose_multisig_tx(
 
         if let Some((existing_hash,)) = existing {
             if existing_hash != safe_tx_hash_bytes {
-                // Different tx with same nonce — reject
+                // Different tx with same nonce already executed — reject
                 return code_error(
                     1,
                     "Transaction with this nonce already exists",
@@ -822,7 +826,10 @@ pub async fn propose_multisig_tx(
         nonce: BigDecimal::from(body.nonce),
         failed: None,
         origin: body.origin.unwrap_or(serde_json::Value::Null),
-        trusted: !parsed_signatures.is_empty() || sender_is_owner,
+        // Django: trusted = bool(parsed_signatures) — only having a signature
+        // makes a proposal trusted, NOT being an owner. Untrusted txs are hidden
+        // from the default CGW query (?trusted=true) and cleaned up after 30 days.
+        trusted: !parsed_signatures.is_empty(),
         created: now,
         modified: now,
     };
@@ -862,25 +869,30 @@ pub async fn propose_multisig_tx(
 
     // ── Handle re-propose: update trusted flag if signature now provided ──
     // Django: if not created and trusted and not multisig_transaction.trusted,
-    // update origin and trusted. We do this with an UPDATE that's a no-op if
-    // the tx was just created (already has the right values).
+    // update origin and trusted.
     if body.signature.is_some() {
-        let _ = sqlx::query(
-            r#"
-            UPDATE history_multisigtransaction
-            SET trusted = true, modified = NOW()
-            WHERE safe_tx_hash = $1 AND trusted = false
-            "#,
-        )
-        .bind(&tx.safe_tx_hash)
-        .execute(state.db.as_ref())
-        .await;
+        if let Err(e) = repo.mark_trusted(&tx.safe_tx_hash).await {
+            tracing::warn!(error = %e, "failed to mark re-proposed tx as trusted");
+        }
     }
 
     // Invalidate cached multisig tx views for this Safe address
     if let Some(ref vc) = state.view_cache {
         invalidate_multisig_cache(vc, &address).await;
     }
+
+    // Emit PENDING_MULTISIG_TRANSACTION event (Django signal parity)
+    {
+        let event = SafeEvent::PendingMultisigTransaction {
+            address: to_checksum_hex(&addr_bytes),
+            safe_tx_hash: format!("0x{}", tx.safe_tx_hash.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            to: body.to.clone(),
+            data: body.data.clone(),
+            chain_id: state.config.chain_id.clone(),
+        };
+        let _ = state.event_publisher.publish(&event).await;
+    }
+
     StatusCode::CREATED.into_response()
 }
 
@@ -966,6 +978,15 @@ pub async fn add_confirmation(
         let safe_tx_hash_b256 = B256::from_slice(&hash_bytes);
         match safe_protocol::signatures::SafeSignature::parse_signatures(&sig_bytes, safe_tx_hash_b256) {
             Ok(sigs) if !sigs.is_empty() => {
+                // Filter out unrecoverable signatures (Address::ZERO sentinel)
+                let sigs: Vec<_> = sigs
+                    .into_iter()
+                    .filter(|s| s.owner != alloy_primitives::Address::ZERO)
+                    .collect();
+                if sigs.is_empty() {
+                    return code_error(22, "Failed to parse contract signature", vec![])
+                        .into_response();
+                }
                 let sig = &sigs[0];
                 let mut owner = [0u8; 20];
                 owner.copy_from_slice(sig.owner.as_slice());
@@ -1072,11 +1093,33 @@ pub async fn add_confirmation(
         .await
     {
         Ok(_) => {
+            // Django signal parity: when a confirmation is added, mark the
+            // parent MultisigTransaction as trusted=true + update modified.
+            // This mirrors signals.py bind_confirmation() post_save handler.
+            {
+                let tx_repo = MultisigTransactionRepo { pool: &state.db };
+                if let Err(e) = tx_repo.mark_trusted(&hash_bytes).await {
+                    tracing::warn!(error = %e, "failed to mark tx as trusted after confirmation");
+                }
+            }
+
             // Invalidate cached multisig tx views for this Safe address
             if let Some(ref vc) = state.view_cache {
                 let safe_addr_hex = to_checksum_hex(&tx.safe);
                 invalidate_multisig_cache(vc, &safe_addr_hex).await;
             }
+
+            // Emit NEW_CONFIRMATION event (Django signal parity)
+            {
+                let event = SafeEvent::NewConfirmation {
+                    address: to_checksum_hex(&tx.safe),
+                    owner: to_checksum_hex(&owner_bytes),
+                    safe_tx_hash: safe_tx_hash.clone(),
+                    chain_id: state.config.chain_id.clone(),
+                };
+                let _ = state.event_publisher.publish(&event).await;
+            }
+
             StatusCode::CREATED.into_response()
         }
         Err(e) => ApiError::internal(&e.to_string()).into_response(),
@@ -1209,7 +1252,16 @@ pub async fn delete_multisig_tx(
         .execute(&*state.db)
         .await
     {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            // Emit DELETED_MULTISIG_TRANSACTION event (Django signal parity)
+            let event = SafeEvent::DeletedMultisigTransaction {
+                address: to_checksum_hex(&tx.safe),
+                safe_tx_hash: safe_tx_hash.clone(),
+                chain_id: state.config.chain_id.clone(),
+            };
+            let _ = state.event_publisher.publish(&event).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => ApiError::internal(&e.to_string()).into_response(),
     }
 }
