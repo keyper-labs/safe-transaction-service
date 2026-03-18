@@ -1,53 +1,42 @@
 import { useState, useCallback } from 'react'
-import { Search, Loader2, AlertTriangle } from 'lucide-react'
+import { Search, AlertTriangle } from 'lucide-react'
 import { useSafeLookup } from '../api/safeLookup'
 import Address from '../components/shared/Address'
+import AddressInput, { ETH_ADDRESS_REGEX } from '../components/shared/AddressInput'
 import { formatNumber, formatDate } from '../lib/utils'
 
 export default function SafeLookup() {
   const [input, setInput] = useState('')
   const [searchAddress, setSearchAddress] = useState<string | null>(null)
 
+  const isValidAddress = ETH_ADDRESS_REGEX.test(input)
+
   const { data, isLoading, error } = useSafeLookup(searchAddress)
 
   const handleSearch = useCallback(() => {
-    const trimmed = input.trim()
-    if (trimmed) {
-      setSearchAddress(trimmed)
+    if (isValidAddress) {
+      setSearchAddress(input.trim())
     }
-  }, [input])
-
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === 'Enter') handleSearch()
-    },
-    [handleSearch],
-  )
+  }, [input, isValidAddress])
 
   return (
     <div>
       <h1 className="text-lg font-bold text-text mb-6">Safe Lookup</h1>
 
       {/* Search box */}
-      <div className="flex items-center gap-3 mb-6">
-        <div className="relative flex-1 max-w-xl">
-          <input
-            type="text"
+      <div className="flex items-start gap-3 mb-6">
+        <div className="flex-1 max-w-xl">
+          <AddressInput
             value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
+            onChange={setInput}
             placeholder="Paste Safe address (0x...)"
-            className="w-full bg-surface border border-primary/10 rounded-lg px-4 py-2.5 pr-10 text-sm font-mono text-text placeholder:text-text-secondary/50 focus:outline-none focus:border-primary/30 transition-colors"
           />
-          {isLoading && (
-            <Loader2 className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-text-secondary animate-spin" />
-          )}
         </div>
         <button
           type="button"
           onClick={handleSearch}
-          disabled={!input.trim() || isLoading}
-          className="bg-primary/10 text-primary border border-primary/20 rounded-lg px-4 py-2.5 text-sm font-medium transition-colors hover:bg-primary/20 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+          disabled={!isValidAddress || isLoading}
+          className="bg-primary/10 text-primary border border-primary/20 rounded-lg px-4 py-2.5 text-sm font-medium transition-colors hover:bg-primary/20 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 mt-0"
         >
           <Search className="w-4 h-4" />
           Search
