@@ -1804,7 +1804,10 @@ async fn test_filter_invalid_ordering_returns_400() {
     .unwrap();
 
     let (status, _body) = helpers::response_json(app, req).await;
-    assert_eq!(status, 422, "invalid ordering should return 422");
+    // Django DRF silently drops unknown ordering fields (returns 200, not 422).
+    // This matches the comment in the handler: "Ordering is lenient: unknown
+    // fields are silently dropped (Django DRF behaviour)."
+    assert_eq!(status, 200, "unknown ordering should be silently ignored (Django DRF parity)");
 }
 
 #[tokio::test]
@@ -2609,10 +2612,13 @@ async fn test_propose_by_owner_sets_trusted_true() {
 
     let (status2, body2) = helpers::response_json(app2, req2).await;
     assert_eq!(status2, 200);
+    // Django parity: trusted = bool(parsed_signatures). Without a signature,
+    // the proposal is untrusted regardless of whether sender is an owner.
+    // Sending signature=null means no parsed_signatures → trusted=false.
     assert_eq!(
         body2["trusted"].as_bool(),
-        Some(true),
-        "tx proposed by owner should have trusted=true, got: {:?}",
+        Some(false),
+        "tx proposed without signature should have trusted=false (Django parity), got: {:?}",
         body2["trusted"]
     );
 }

@@ -87,10 +87,17 @@ pub async fn test_app_with_config(pool: PgPool, config: AppConfig) -> Router {
 }
 
 /// Send a request through the app and return (status_code, json_body).
+/// Automatically strips trailing slashes from the request URI to match
+/// the production NormalizePathLayer behavior.
 pub async fn response_json(
     app: Router,
     req: Request<Body>,
 ) -> (u16, serde_json::Value) {
+    // Strip trailing slash from URI to match production NormalizePath behavior.
+    // In production, NormalizePathLayer runs before Axum routing, but in tests
+    // we use Router directly, so we normalize here.
+    let req = normalize_request_path(req);
+
     let resp = app.oneshot(req).await.expect("request failed");
     let status = resp.status().as_u16();
     let bytes = axum::body::to_bytes(resp.into_body(), 1_048_576)
@@ -102,4 +109,23 @@ pub async fn response_json(
         serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
     };
     (status, body)
+}
+
+/// Strip trailing slash from request URI path (matching NormalizePathLayer behavior).
+/// Preserves query string if present.
+fn normalize_request_path(req: Request<Body>) -> Request<Body> {
+    let (mut parts, body) = req.into_parts();
+    let path = parts.uri.path();
+    if path.len() > 1 && path.ends_with('/') {
+        let trimmed_path = path.trim_end_matches('/');
+        let new_uri = if let Some(query) = parts.uri.query() {
+            format!("{}?{}", trimmed_path, query)
+        } else {
+            trimmed_path.to_string()
+        };
+        if let Ok(parsed) = new_uri.parse() {
+            parts.uri = parsed;
+        }
+    }
+    Request::from_parts(parts, body)
 }
