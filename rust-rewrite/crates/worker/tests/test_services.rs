@@ -3385,3 +3385,421 @@ fn test_cli_parse_export_custom_filename() {
         .unwrap_or_else(|| "result.csv".to_string());
     assert_eq!(file_name, "/tmp/out.csv");
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Comprehensive edge-case tests for all CLI commands
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ── check_chainid: edge cases ──────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_check_chainid_idempotent_multiple_runs() {
+    let pool = test_pool().await;
+    let rpc = require_rpc();
+
+    sqlx::query("DELETE FROM history_chain").execute(&pool).await.unwrap();
+
+    // First run inserts
+    worker::commands::check_chainid::run(&pool, &rpc, "146").await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_chain")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 1);
+
+    // Second run passes (match)
+    worker::commands::check_chainid::run(&pool, &rpc, "146").await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_chain")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 1, "should still be exactly 1 row after two runs");
+}
+
+// ── setup_service: edge cases ──────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_setup_service_non_l2_mode_uses_all_master_copies() {
+    use worker::commands::setup_service::{MasterCopyEntry, ProxyFactoryEntry, SetupConfig};
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let config = SetupConfig {
+        master_copies: vec![
+            MasterCopyEntry {
+                address: "0x29fcB43b46531BcA003ddC8FCB67FFE91900C762".to_string(),
+                initial_block_number: 200,
+                version: "1.4.1+L2".to_string(),
+                l2: true,
+            },
+            MasterCopyEntry {
+                address: "0x41675C099F32341bf84BFc5382aF534df5C7461a".to_string(),
+                initial_block_number: 100,
+                version: "1.4.1".to_string(),
+                l2: false,
+            },
+        ],
+        proxy_factories: vec![],
+    };
+
+    let tmp = std::env::temp_dir().join("test_non_l2_mode.json");
+    tokio::fs::write(&tmp, serde_json::to_string(&config).unwrap()).await.unwrap();
+
+    let rpc = Arc::new(indexer::provider::RpcClient::new("http://localhost:9999"));
+
+    // Non-L2 mode: should use ALL master copies (min = 100)
+    worker::commands::setup_service::run(&pool, &rpc, Some(tmp.to_str().unwrap()), false)
+        .await.unwrap();
+
+    let erc20_block: i32 = sqlx::query_scalar(
+        "SELECT block_number FROM history_indexingstatus WHERE indexing_type = 0 AND shard_id = 0",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(erc20_block, 100, "non-L2 mode should use min of ALL master copies (100)");
+
+    let _ = tokio::fs::remove_file(&tmp).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_setup_service_config_stores_correct_version_and_l2() {
+    use worker::commands::setup_service::{MasterCopyEntry, ProxyFactoryEntry, SetupConfig};
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let config = SetupConfig {
+        master_copies: vec![
+            MasterCopyEntry {
+                address: "0x3E5c63644E683549055b9Be8653de26E0B4CD36E".to_string(),
+                initial_block_number: 93,
+                version: "1.3.0+L2".to_string(),
+                l2: true,
+            },
+            MasterCopyEntry {
+                address: "0xd9Db270c1B5E3Bd161E8c8503c55cEABeE709552".to_string(),
+                initial_block_number: 95,
+                version: "1.3.0".to_string(),
+                l2: false,
+            },
+        ],
+        proxy_factories: vec![ProxyFactoryEntry {
+            address: "0xa6B71E26C5e0845f74c812102Ca7114b6a896AB2".to_string(),
+            initial_block_number: 79,
+        }],
+    };
+
+    let tmp = std::env::temp_dir().join("test_version_l2.json");
+    tokio::fs::write(&tmp, serde_json::to_string(&config).unwrap()).await.unwrap();
+
+    let rpc = Arc::new(indexer::provider::RpcClient::new("http://localhost:9999"));
+    worker::commands::setup_service::run(&pool, &rpc, Some(tmp.to_str().unwrap()), true)
+        .await.unwrap();
+
+    // Verify L2 master copy
+    let (v, l2): (String, bool) = sqlx::query_as(
+        "SELECT version, l2 FROM history_safemastercopy WHERE address = decode('3E5c63644E683549055b9Be8653de26E0B4CD36E', 'hex')",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(v, "1.3.0+L2");
+    assert!(l2);
+
+    // Verify non-L2 master copy
+    let (v, l2): (String, bool) = sqlx::query_as(
+        "SELECT version, l2 FROM history_safemastercopy WHERE address = decode('d9Db270c1B5E3Bd161E8c8503c55cEABeE709552', 'hex')",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(v, "1.3.0");
+    assert!(!l2);
+
+    // Verify proxy factory initial_block_number
+    let block: i32 = sqlx::query_scalar(
+        "SELECT initial_block_number FROM history_proxyfactory WHERE address = decode('a6B71E26C5e0845f74c812102Ca7114b6a896AB2', 'hex')",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(block, 79);
+
+    let _ = tokio::fs::remove_file(&tmp).await;
+}
+
+// ── check_index_problems: edge cases ───────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_check_index_problems_l2_skips_nonce_zero() {
+    use worker::commands::check_index_problems::{self, CheckOptions};
+
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+    let rpc = require_rpc();
+
+    // Seed a Safe with nonce=0 (L2 mode should skip it)
+    let safe_addr = vec![0xaau8; 20];
+    let owner_addr = vec![0xccu8; 20];
+    let tx_hash = vec![0xbbu8; 32];
+    let block_hash = vec![0x01u8; 32];
+    let parent_hash = vec![0x00u8; 32];
+    let master_copy = vec![0xddu8; 20];
+    let fallback = vec![0x00u8; 20];
+
+    sqlx::query("INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed) VALUES (1000, 30000000, 21000, '2024-01-01T00:00:00Z', $1, $2, TRUE) ON CONFLICT DO NOTHING")
+        .bind(&block_hash).bind(&parent_hash).execute(&pool).await.unwrap();
+
+    sqlx::query(r#"INSERT INTO history_ethereumtx (tx_hash, block_id, gas_used, status, logs, transaction_index, _from, gas, gas_price, data, nonce, "to", value, type, created, modified) VALUES ($1, 1000, 21000, 1, NULL, 0, $2, 21000, 0, NULL, 0, $3, 0, 0, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z') ON CONFLICT DO NOTHING"#)
+        .bind(&tx_hash).bind(&owner_addr).bind(&safe_addr).execute(&pool).await.unwrap();
+
+    sqlx::query("INSERT INTO history_internaltx (ethereum_tx_id, timestamp, block_number, _from, gas, data, \"to\", value, gas_used, contract_address, code, output, refund_address, tx_type, call_type, trace_address, error) VALUES ($1, '2024-01-01T00:00:00Z', 1000, $2, 21000, NULL, $3, 0, 21000, NULL, NULL, NULL, NULL, 0, 0, '', NULL)")
+        .bind(&tx_hash).bind(&owner_addr).bind(&safe_addr).execute(&pool).await.unwrap();
+
+    let itx_id: i64 = sqlx::query_scalar("SELECT id FROM history_internaltx WHERE ethereum_tx_id = $1")
+        .bind(&tx_hash).fetch_one(&pool).await.unwrap();
+
+    // Nonce = 0
+    sqlx::query("INSERT INTO history_safelaststatus (address, internal_tx_id, owners, threshold, nonce, master_copy, fallback_handler, guard, enabled_modules) VALUES ($1, $2, ARRAY[$3]::BYTEA[], 1, 0, $4, $5, NULL, ARRAY[]::BYTEA[])")
+        .bind(&safe_addr).bind(itx_id).bind(&owner_addr).bind(&master_copy).bind(&fallback)
+        .execute(&pool).await.unwrap();
+
+    // In L2 mode, nonce=0 should be skipped → no RPC calls
+    let opts = CheckOptions { fix: false, batch_size: 500, report_rpc_failures: true };
+    let result = check_index_problems::run(&pool, &rpc, true, opts).await;
+    assert!(result.is_ok(), "L2 mode should skip nonce=0 Safes: {:?}", result.err());
+}
+
+// ── bind_confirmations: edge cases ─────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_bind_confirmations_no_match_leaves_orphaned() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    // Insert an orphaned confirmation with a hash that has NO matching MultisigTransaction
+    let orphan_hash = vec![0xffu8; 32];
+    let owner = vec![0xccu8; 20];
+
+    sqlx::query(
+        "INSERT INTO history_multisigconfirmation \
+         (ethereum_tx_id, multisig_transaction_id, multisig_transaction_hash, \
+          owner, signature, signature_type, created, modified) \
+         VALUES (NULL, NULL, $1, $2, NULL, 1, NOW(), NOW())",
+    ).bind(&orphan_hash).bind(&owner).execute(&pool).await.unwrap();
+
+    worker::commands::bind_confirmations::run(&pool).await.unwrap();
+
+    // Should still be orphaned (no matching tx)
+    let orphaned: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM history_multisigconfirmation WHERE multisig_transaction_id IS NULL",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(orphaned, 1, "confirmation with no matching tx should stay orphaned");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_bind_confirmations_multiple_confirmations_for_same_tx() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let safe_addr = vec![0xaau8; 20];
+    let tx_hash = vec![0xbbu8; 32];
+    let safe_tx_hash = vec![0xddu8; 32];
+    let block_hash = vec![0x01u8; 32];
+    let parent_hash = vec![0x00u8; 32];
+
+    sqlx::query("INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed) VALUES (1000, 30000000, 21000, '2024-01-01T00:00:00Z', $1, $2, TRUE) ON CONFLICT DO NOTHING")
+        .bind(&block_hash).bind(&parent_hash).execute(&pool).await.unwrap();
+
+    sqlx::query(r#"INSERT INTO history_ethereumtx (tx_hash, block_id, gas_used, status, logs, transaction_index, _from, gas, gas_price, data, nonce, "to", value, type, created, modified) VALUES ($1, 1000, 21000, 1, NULL, 0, $2, 21000, 0, NULL, 0, $3, 0, 0, NOW(), NOW()) ON CONFLICT DO NOTHING"#)
+        .bind(&tx_hash).bind(&vec![0xccu8; 20]).bind(&safe_addr).execute(&pool).await.unwrap();
+
+    sqlx::query("INSERT INTO history_multisigtransaction (safe_tx_hash, safe, ethereum_tx_id, \"to\", value, data, operation, safe_tx_gas, base_gas, gas_price, nonce, failed, origin, trusted, created, modified) VALUES ($1, $2, $3, $2, 0, NULL, 0, 0, 0, 0, 0, FALSE, '{}', TRUE, NOW(), NOW())")
+        .bind(&safe_tx_hash).bind(&safe_addr).bind(&tx_hash).execute(&pool).await.unwrap();
+
+    // Insert 3 orphaned confirmations from different owners
+    for i in 0u8..3 {
+        let owner = vec![0xc0 + i; 20];
+        sqlx::query("INSERT INTO history_multisigconfirmation (ethereum_tx_id, multisig_transaction_id, multisig_transaction_hash, owner, signature, signature_type, created, modified) VALUES (NULL, NULL, $1, $2, NULL, 1, NOW(), NOW())")
+            .bind(&safe_tx_hash).bind(&owner).execute(&pool).await.unwrap();
+    }
+
+    let orphaned_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_multisigconfirmation WHERE multisig_transaction_id IS NULL")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(orphaned_before, 3);
+
+    worker::commands::bind_confirmations::run(&pool).await.unwrap();
+
+    let orphaned_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_multisigconfirmation WHERE multisig_transaction_id IS NULL")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(orphaned_after, 0, "all 3 confirmations should be bound");
+
+    let linked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_multisigconfirmation WHERE multisig_transaction_id = $1")
+        .bind(&safe_tx_hash).fetch_one(&pool).await.unwrap();
+    assert_eq!(linked, 3, "all 3 should be linked to the same tx");
+}
+
+// ── add_token: edge cases ──────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_add_token_invalid_address_skipped() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+    let rpc = require_rpc();
+
+    // Pass an address that's too short — should be skipped without crash
+    let result = worker::commands::add_token::run(
+        &pool,
+        &rpc,
+        &["0xDEAD".to_string()],
+    ).await;
+    // Should error on invalid hex length
+    assert!(result.is_err() || {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tokens_token")
+            .fetch_one(&pool).await.unwrap();
+        count == 0
+    });
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL + Ethereum RPC"]
+async fn test_add_token_multiple_tokens() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+    let rpc = require_rpc();
+
+    // Add two tokens at once — Wrapped Sonic and a known Sonic token
+    let addresses = vec![
+        "0x039e2fB66102314Ce7b64Ce5Ce3E5183bc94aD38".to_string(), // wS
+        "0x29219dd400f2Bf60E5a23d13Be72B486D4038894".to_string(), // USDC.e on Sonic
+    ];
+
+    worker::commands::add_token::run(&pool, &rpc, &addresses).await.unwrap();
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tokens_token")
+        .fetch_one(&pool).await.unwrap();
+    // At least 1 should succeed (both should, but some tokens may not be deployed)
+    assert!(count >= 1, "should have inserted at least 1 token, got {count}");
+
+    // All inserted should be trusted
+    let untrusted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tokens_token WHERE trusted = FALSE")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(untrusted, 0, "all inserted tokens should be trusted");
+}
+
+// ── export_multisig_tx: edge cases ─────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_export_multisig_tx_excludes_empty_origin() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let safe_addr = vec![0xaau8; 20];
+    let owner_addr = vec![0xccu8; 20];
+    let tx_hash = vec![0xbbu8; 32];
+    let safe_tx_hash = vec![0xddu8; 32];
+    let block_hash = vec![0x01u8; 32];
+    let parent_hash = vec![0x00u8; 32];
+
+    sqlx::query("INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed) VALUES (1000, 30000000, 21000, '2024-01-01T00:00:00Z', $1, $2, TRUE) ON CONFLICT DO NOTHING")
+        .bind(&block_hash).bind(&parent_hash).execute(&pool).await.unwrap();
+
+    sqlx::query(r#"INSERT INTO history_ethereumtx (tx_hash, block_id, gas_used, status, logs, transaction_index, _from, gas, gas_price, data, nonce, "to", value, type, created, modified) VALUES ($1, 1000, 21000, 1, NULL, 0, $2, 21000, 0, NULL, 0, $3, 0, 0, NOW(), NOW()) ON CONFLICT DO NOTHING"#)
+        .bind(&tx_hash).bind(&owner_addr).bind(&safe_addr).execute(&pool).await.unwrap();
+
+    // Insert tx with empty origin '{}' — should be excluded from export
+    sqlx::query("INSERT INTO history_multisigtransaction (safe_tx_hash, safe, ethereum_tx_id, \"to\", value, data, operation, safe_tx_gas, base_gas, gas_price, nonce, failed, origin, trusted, created, modified) VALUES ($1, $2, $3, $2, 0, NULL, 0, 0, 0, 0, 0, FALSE, '{}'::jsonb, TRUE, NOW(), NOW())")
+        .bind(&safe_tx_hash).bind(&safe_addr).bind(&tx_hash)
+        .execute(&pool).await.unwrap();
+
+    let tmp = std::env::temp_dir().join("test_export_empty_origin.csv");
+    worker::commands::export_multisig_tx::run(&pool, tmp.to_str().unwrap()).await.unwrap();
+
+    // Should NOT create a file since the only tx has empty origin
+    assert!(!tmp.exists(), "tx with empty origin should be excluded");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_export_multisig_tx_csv_line_count() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let safe_addr = vec![0xaau8; 20];
+    let owner_addr = vec![0xccu8; 20];
+    let block_hash = vec![0x01u8; 32];
+    let parent_hash = vec![0x00u8; 32];
+
+    sqlx::query("INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed) VALUES (1000, 30000000, 21000, '2024-01-01T00:00:00Z', $1, $2, TRUE) ON CONFLICT DO NOTHING")
+        .bind(&block_hash).bind(&parent_hash).execute(&pool).await.unwrap();
+
+    // Insert 3 executed txs with non-empty origin
+    for i in 0u8..3 {
+        let mut tx_hash = vec![0x00u8; 32];
+        tx_hash[0] = 0xb0 + i;
+        let mut safe_tx_hash = vec![0x00u8; 32];
+        safe_tx_hash[0] = 0xd0 + i;
+
+        sqlx::query(r#"INSERT INTO history_ethereumtx (tx_hash, block_id, gas_used, status, logs, transaction_index, _from, gas, gas_price, data, nonce, "to", value, type, created, modified) VALUES ($1, 1000, 21000, 1, NULL, $2, $3, 21000, 0, NULL, $2, $4, 0, 0, NOW(), NOW()) ON CONFLICT DO NOTHING"#)
+            .bind(&tx_hash).bind(i as i32).bind(&owner_addr).bind(&safe_addr)
+            .execute(&pool).await.unwrap();
+
+        let origin = format!("{{\"app\": \"test{i}\"}}");
+        sqlx::query(&format!(
+            "INSERT INTO history_multisigtransaction (safe_tx_hash, safe, ethereum_tx_id, \"to\", value, data, operation, safe_tx_gas, base_gas, gas_price, nonce, failed, origin, trusted, created, modified) VALUES ($1, $2, $3, $2, 0, NULL, 0, 0, 0, 0, {i}, FALSE, '{origin}'::jsonb, TRUE, NOW(), NOW())"
+        ))
+            .bind(&safe_tx_hash).bind(&safe_addr).bind(&tx_hash)
+            .execute(&pool).await.unwrap();
+    }
+
+    let tmp = std::env::temp_dir().join("test_export_3_rows.csv");
+    worker::commands::export_multisig_tx::run(&pool, tmp.to_str().unwrap()).await.unwrap();
+
+    let content = tokio::fs::read_to_string(&tmp).await.unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 4, "should have 1 header + 3 data lines, got {}", lines.len());
+    assert!(lines[0].starts_with("Execution date"), "first line should be header");
+
+    let _ = tokio::fs::remove_file(&tmp).await;
+}
+
+// ── validate_tx_integrity: edge cases ──────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_validate_tx_integrity_skips_executed_txs() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let safe_addr = vec![0xaau8; 20];
+    let owner_addr = vec![0xccu8; 20];
+    let tx_hash = vec![0xbbu8; 32];
+    let safe_tx_hash = vec![0xddu8; 32];
+    let master_copy = hex::decode("29fcB43b46531BcA003ddC8FCB67FFE91900C762").unwrap();
+    let fallback = vec![0x00u8; 20];
+    let block_hash = vec![0x01u8; 32];
+    let parent_hash = vec![0x00u8; 32];
+
+    sqlx::query("INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed) VALUES (1000, 30000000, 21000, '2024-01-01T00:00:00Z', $1, $2, TRUE) ON CONFLICT DO NOTHING")
+        .bind(&block_hash).bind(&parent_hash).execute(&pool).await.unwrap();
+
+    sqlx::query(r#"INSERT INTO history_ethereumtx (tx_hash, block_id, gas_used, status, logs, transaction_index, _from, gas, gas_price, data, nonce, "to", value, type, created, modified) VALUES ($1, 1000, 21000, 1, NULL, 0, $2, 21000, 0, NULL, 0, $3, 0, 0, NOW(), NOW()) ON CONFLICT DO NOTHING"#)
+        .bind(&tx_hash).bind(&owner_addr).bind(&safe_addr).execute(&pool).await.unwrap();
+
+    sqlx::query("INSERT INTO history_internaltx (ethereum_tx_id, timestamp, block_number, _from, gas, data, \"to\", value, gas_used, contract_address, code, output, refund_address, tx_type, call_type, trace_address, error) VALUES ($1, '2024-01-01T00:00:00Z', 1000, $2, 21000, NULL, $3, 0, 21000, NULL, NULL, NULL, NULL, 0, 0, '', NULL)")
+        .bind(&tx_hash).bind(&owner_addr).bind(&safe_addr).execute(&pool).await.unwrap();
+
+    let itx_id: i64 = sqlx::query_scalar("SELECT id FROM history_internaltx WHERE ethereum_tx_id = $1")
+        .bind(&tx_hash).fetch_one(&pool).await.unwrap();
+
+    sqlx::query("INSERT INTO history_safemastercopy (address, initial_block_number, tx_block_number, version, deployer, l2) VALUES ($1, 100, 100, '1.4.1+L2', '', true) ON CONFLICT DO NOTHING")
+        .bind(&master_copy).execute(&pool).await.unwrap();
+
+    sqlx::query("INSERT INTO history_safelaststatus (address, internal_tx_id, owners, threshold, nonce, master_copy, fallback_handler, guard, enabled_modules) VALUES ($1, $2, ARRAY[$3]::BYTEA[], 1, 1, $4, $5, NULL, ARRAY[]::BYTEA[])")
+        .bind(&safe_addr).bind(itx_id).bind(&owner_addr).bind(&master_copy).bind(&fallback)
+        .execute(&pool).await.unwrap();
+
+    // Insert an EXECUTED tx (ethereum_tx_id IS NOT NULL) — should be skipped
+    sqlx::query("INSERT INTO history_multisigtransaction (safe_tx_hash, safe, ethereum_tx_id, \"to\", value, data, operation, safe_tx_gas, base_gas, gas_price, nonce, failed, origin, trusted, created, modified) VALUES ($1, $2, $3, $2, 0, NULL, 0, 0, 0, 0, 0, FALSE, '{}', TRUE, NOW(), NOW())")
+        .bind(&safe_tx_hash).bind(&safe_addr).bind(&tx_hash)
+        .execute(&pool).await.unwrap();
+
+    // validate should find 0 pending txs (the tx is executed)
+    worker::commands::validate_tx_integrity::run(&pool, 146).await.unwrap();
+    // If it logged "no pending multisig transactions to validate", we're good.
+    // No crash = success.
+}
