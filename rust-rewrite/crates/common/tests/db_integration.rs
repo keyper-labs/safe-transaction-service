@@ -25,6 +25,7 @@ use common::repositories::{
     internal_tx_decoded::InternalTxDecodedRepo,
     multisig_transaction::MultisigTransactionRepo,
     safe_last_status::SafeLastStatusRepo,
+    safe_message::SafeMessageRepo,
     safe_relevant_transaction::SafeRelevantTransactionRepo,
 };
 
@@ -4895,3 +4896,280 @@ async fn test_nonce_collision_with_executed_tx(pool: PgPool) {
     assert_eq!(check.len(), 1, "Only the executed tx should match");
     assert_eq!(check[0].0, executed_hash);
 }
+
+// ==========================================================================
+// Closing gaps — Safe messages: create, find, confirmations
+// ==========================================================================
+
+/// SafeMessage create, find_by_hash, and find_by_safe.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_safe_message_create_and_find(pool: PgPool) {
+    // SafeMessage requires a SafeContract FK
+    insert_block(&pool, 1).await;
+    let tx = hash(0x01);
+    insert_tx(&pool, &tx, 1).await;
+    let safe = addr(0xAA);
+    sqlx::query(
+        "INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned)
+         VALUES ($1, $2, NOW(), FALSE) ON CONFLICT DO NOTHING",
+    )
+    .bind(&safe)
+    .bind(&tx)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repo = SafeMessageRepo { pool: &pool };
+    let msg_hash = hash(0xCC);
+    let proposed_by = addr(0xBB);
+
+    // Create
+    let msg = repo
+        .create(
+            &msg_hash,
+            &safe,
+            &serde_json::json!({"message": "Hello Safe"}),
+            &proposed_by,
+            Some(42),
+            &serde_json::json!({"url": "https://app.safe.global"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(msg.message_hash, msg_hash);
+    assert_eq!(msg.safe, safe);
+    assert_eq!(msg.safe_app_id, Some(42));
+
+    // Find by hash
+    let found = repo.find_by_hash(&msg_hash).await.unwrap();
+    assert!(found.is_some());
+    let found = found.unwrap();
+    assert_eq!(found.proposed_by, proposed_by);
+    assert_eq!(found.message["message"], "Hello Safe");
+
+    // Find by hash — not found
+    let not_found = repo.find_by_hash(&hash(0xFF)).await.unwrap();
+    assert!(not_found.is_none());
+
+    // Find by safe
+    let messages = repo.find_by_safe(&safe, 10, 0, Some("-created")).await.unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].message_hash, msg_hash);
+
+    // Count
+    let count = repo.count_for_safe(&safe).await.unwrap();
+    assert_eq!(count, 1);
+}
+
+/// SafeMessage confirmations: add, list, duplicate update, count.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_safe_message_confirmations(pool: PgPool) {
+    insert_block(&pool, 1).await;
+    let tx = hash(0x01);
+    insert_tx(&pool, &tx, 1).await;
+    let safe = addr(0xAA);
+    sqlx::query(
+        "INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned)
+         VALUES ($1, $2, NOW(), FALSE) ON CONFLICT DO NOTHING",
+    )
+    .bind(&safe)
+    .bind(&tx)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repo = SafeMessageRepo { pool: &pool };
+    let msg_hash = hash(0xDD);
+
+    // Create message first
+    repo.create(
+        &msg_hash,
+        &safe,
+        &serde_json::json!("Sign this message"),
+        &addr(0xBB),
+        None,
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+
+    // Add 3 confirmations from different owners
+    for i in 0u8..3 {
+        let conf = repo
+            .add_confirmation(&msg_hash, &addr(0x10 + i), &vec![0xAB; 65], 2)
+            .await
+            .unwrap();
+        assert_eq!(conf.owner, addr(0x10 + i));
+        assert_eq!(conf.signature_type, 2);
+    }
+
+    // List confirmations — should be ordered by created ASC
+    let confs = repo.list_confirmations(&msg_hash).await.unwrap();
+    assert_eq!(confs.len(), 3);
+    for i in 0..confs.len() - 1 {
+        assert!(confs[i].created <= confs[i + 1].created);
+    }
+
+    // Duplicate confirmation from same owner — should update signature
+    let updated = repo
+        .add_confirmation(&msg_hash, &addr(0x10), &vec![0xCD; 65], 3) // different sig + type
+        .await
+        .unwrap();
+    assert_eq!(updated.signature, vec![0xCD; 65], "Signature should be updated");
+    assert_eq!(updated.signature_type, 3, "Signature type should be updated");
+
+    // Still only 3 confirmations (ON CONFLICT updated, not inserted)
+    let confs = repo.list_confirmations(&msg_hash).await.unwrap();
+    assert_eq!(confs.len(), 3, "Duplicate should update, not insert");
+
+    // Count via SQL
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM history_safemessageconfirmation WHERE message_hash = $1",
+    )
+    .bind(&msg_hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 3);
+}
+
+// ==========================================================================
+// Closing gaps — Tx processor: changeThreshold
+// (Note: TxProcessorService tests live in worker/tests/test_services.rs
+// because common crate doesn't depend on indexer crate)
+// ==========================================================================
+
+// ==========================================================================
+// Closing gaps — Index service: synced check (DB-level query)
+// ==========================================================================
+
+/// Verify the sync check SQL logic: ERC20 and master copy block numbers
+/// compared to chain head block.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_sync_status_query_logic(pool: PgPool) {
+    // Insert chain head block
+    insert_block(&pool, 10000).await;
+
+    // Insert ERC20 indexing status at block 9500 (500 behind)
+    sqlx::query(
+        "INSERT INTO history_indexingstatus (indexing_type, block_number, shard_id)
+         VALUES (0, 9500, 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Insert Safe events indexing status at block 9800 (200 behind)
+    sqlx::query(
+        "INSERT INTO history_indexingstatus (indexing_type, block_number, shard_id)
+         VALUES (1, 9800, 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Insert master copy at block 9900 (100 behind)
+    sqlx::query(
+        "INSERT INTO history_safemastercopy (address, initial_block_number, tx_block_number, version, deployer, l2)
+         VALUES ($1, 100, 9900, '1.3.0', 'gnosis', TRUE)",
+    )
+    .bind(&addr(0xDD))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let eth_reorg_blocks: u64 = 200;
+    let reference_block = 10000u64 - (eth_reorg_blocks * 2); // = 9600
+
+    // ERC20: 9500 < 9600 → NOT synced
+    let erc20_block: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(block_number)::bigint FROM history_indexingstatus WHERE indexing_type = 0",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap()
+    .flatten();
+    assert_eq!(erc20_block, Some(9500));
+    assert!((erc20_block.unwrap() as u64) < reference_block, "ERC20 should be behind");
+
+    // Safe events: 9800 > 9600 → synced
+    let safe_events_block: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(block_number)::bigint FROM history_indexingstatus WHERE indexing_type = 1",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap()
+    .flatten();
+    assert!((safe_events_block.unwrap() as u64) >= reference_block, "Safe events should be synced");
+
+    // Master copy: 9900 > 9600 → synced
+    let mc_block: Option<i32> = sqlx::query_scalar(
+        "SELECT MIN(tx_block_number) FROM history_safemastercopy WHERE tx_block_number IS NOT NULL",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap()
+    .flatten();
+    assert!((mc_block.unwrap() as u64) >= reference_block, "Master copy should be synced");
+
+    // Overall: NOT synced (ERC20 is behind)
+
+    // Now advance ERC20 to 9900 → ALL synced
+    sqlx::query("UPDATE history_indexingstatus SET block_number = 9900 WHERE indexing_type = 0")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let erc20_now: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(block_number)::bigint FROM history_indexingstatus WHERE indexing_type = 0",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap()
+    .flatten();
+    assert!((erc20_now.unwrap() as u64) >= reference_block, "ERC20 should now be synced");
+}
+
+/// Multi-shard sync check: MAX across shards determines the highest progress.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_sync_status_multi_shard(pool: PgPool) {
+    insert_block(&pool, 10000).await;
+
+    // Shard 0 at block 5000, shard 1 at block 9900
+    sqlx::query(
+        "INSERT INTO history_indexingstatus (indexing_type, block_number, shard_id)
+         VALUES (0, 5000, 0), (0, 9900, 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // MAX across shards = 9900
+    let max_block: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(block_number)::bigint FROM history_indexingstatus WHERE indexing_type = 0",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap()
+    .flatten();
+    assert_eq!(max_block, Some(9900), "MAX across shards should be 9900");
+
+    // MIN across shards = 5000 (used for about/indexing/ display)
+    let min_block: Option<i64> = sqlx::query_scalar(
+        "SELECT MIN(block_number)::bigint FROM history_indexingstatus WHERE indexing_type = 0",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap()
+    .flatten();
+    assert_eq!(min_block, Some(5000), "MIN across shards should be 5000");
+}
+
+// ==========================================================================
+// Closing gaps — Balance service: balanceOf RPC call
+// (Note: EthCallClient tests live in crates/api/tests/test_erc1271.rs
+// because common crate doesn't depend on indexer crate)
+// ==========================================================================

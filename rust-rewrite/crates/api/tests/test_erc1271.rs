@@ -252,3 +252,39 @@ fn hex_decode(hex: &str) -> Vec<u8> {
         .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
         .collect()
 }
+
+// ==========================================================================
+// Closing gaps — Balance service: balanceOf + eth_getBalance RPC
+// ==========================================================================
+
+/// EthCallClient.balance_of returns a balance for USDC on Base.
+#[tokio::test]
+#[ignore = "requires Base RPC"]
+async fn test_balance_of_real_token() {
+    let rpc = test_rpc();
+    let client = indexer::eth_call::EthCallClient::new(rpc);
+
+    // USDC on Base
+    let usdc = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+    // Base bridge (known to hold USDC)
+    let holder = "0x3304E22DDaa22bCdC5fCa2269b418046aE7b566A";
+
+    let balance = client.balance_of(usdc, holder).await;
+    assert!(balance.is_some(), "balanceOf should return a value for a real holder");
+    let bal = balance.unwrap();
+    assert!(bal >= sqlx::types::BigDecimal::from(0), "Balance should be non-negative");
+    println!("USDC balance: {bal}");
+}
+
+/// EthCallClient.eth_balance returns native ETH balance.
+#[tokio::test]
+#[ignore = "requires Base RPC"]
+async fn test_native_eth_balance() {
+    let rpc = test_rpc();
+    let client = indexer::eth_call::EthCallClient::new(rpc);
+
+    let addr = "0x3304E22DDaa22bCdC5fCa2269b418046aE7b566A";
+    let balance = client.eth_balance(addr).await;
+    assert!(balance.is_some(), "eth_balance should return a value");
+    println!("ETH balance: {}", balance.unwrap());
+}

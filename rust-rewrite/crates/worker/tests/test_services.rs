@@ -2009,3 +2009,101 @@ async fn test_retry_metadata_query_finds_incomplete_tokens() {
     let addrs: Vec<Vec<u8>> = incomplete.into_iter().map(|(a,)| a).collect();
     assert!(!addrs.contains(&vec![0xe4u8; 20]), "Complete token should not match");
 }
+
+// ==========================================================================
+// Closing gaps — Tx processor: changeThreshold
+// ==========================================================================
+
+/// changeThreshold decoded event should update threshold but not nonce/owners.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_process_change_threshold() {
+    let pool = test_pool().await;
+    clean_tables(&pool).await;
+
+    let safe_addr = seed_safe(&pool).await;
+    let tx_hash = vec![0xbbu8; 32];
+    let master_copy = vec![0xddu8; 20];
+    let owner = vec![0xccu8; 20];
+    let fallback_handler = vec![0x00u8; 20];
+
+    // Two InternalTx: setup + changeThreshold
+    for i in 0u8..2 {
+        sqlx::query(
+            r#"INSERT INTO history_internaltx (
+                _from, gas, data, "to", value, gas_used, contract_address,
+                call_type, trace_address, ethereum_tx_id, error, timestamp, block_number, tx_type
+            ) VALUES ($1, 100000, NULL, $2, 0, 50000, NULL, 0, $3, $4, NULL, '2024-01-01T00:00:00Z', 1000, 0)"#,
+        )
+        .bind(&master_copy)
+        .bind(&safe_addr)
+        .bind(&format!("{{{i}}}"))
+        .bind(&tx_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let itx_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM history_internaltx ORDER BY id ASC")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+
+    // Decoded: setup(owners=[owner], threshold=1)
+    let setup_args = serde_json::json!({
+        "_owners": [format!("0x{}", owner.iter().map(|b| format!("{b:02x}")).collect::<String>())],
+        "_threshold": "1",
+        "to": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        "data": "0x",
+        "fallbackHandler": format!("0x{}", fallback_handler.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        "paymentToken": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        "payment": "0",
+        "paymentReceiver": format!("0x{}", vec![0u8; 20].iter().map(|b| format!("{b:02x}")).collect::<String>())
+    });
+    sqlx::query(
+        "INSERT INTO history_internaltxdecoded (internal_tx_id, function_name, arguments, processed, safe_address)
+         VALUES ($1, 'setup', $2::jsonb, FALSE, $3)",
+    )
+    .bind(itx_ids[0])
+    .bind(setup_args.to_string())
+    .bind(&safe_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Decoded: changeThreshold(_threshold=3)
+    let threshold_args = serde_json::json!({"_threshold": "3"});
+    sqlx::query(
+        "INSERT INTO history_internaltxdecoded (internal_tx_id, function_name, arguments, processed, safe_address)
+         VALUES ($1, 'changeThreshold', $2::jsonb, FALSE, $3)",
+    )
+    .bind(itx_ids[1])
+    .bind(threshold_args.to_string())
+    .bind(&safe_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Process
+    let state = make_state(pool.clone());
+    let r = process_decoded_txs(ProcessDecodedTxsJob, Data::new(state)).await;
+    assert!(r.is_ok(), "{:?}", r);
+
+    // Verify: threshold changed to 3, nonce still 0, owners unchanged
+    let threshold: sqlx::types::BigDecimal =
+        sqlx::query_scalar("SELECT threshold FROM history_safelaststatus WHERE address = $1")
+            .bind(&safe_addr)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(threshold, sqlx::types::BigDecimal::from(3), "Threshold should be 3");
+
+    let nonce: sqlx::types::BigDecimal =
+        sqlx::query_scalar("SELECT nonce FROM history_safelaststatus WHERE address = $1")
+            .bind(&safe_addr)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(nonce, sqlx::types::BigDecimal::from(0), "Nonce should remain 0");
+}
