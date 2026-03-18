@@ -80,26 +80,27 @@ These are feature gaps within already-migrated commands:
 
 ## Command Summary Table
 
-| Django Command | App | Rust Status | Rust Flag | Priority |
-|---|---|---|---|---|
-| `check_chainid_matches` | history | **MIGRATED** | `--check-chainid` | — |
-| `check_index_problems` | history | **MIGRATED** | `--check-index-problems` | — |
-| `setup_service` | history | **MIGRATED** | `--setup-service` | — |
-| `reindex_master_copies` | history | **MIGRATED** | `--reindex-master-copies` | — |
-| `reindex_erc20` | history | **MIGRATED** | `--reindex-erc20` | — |
-| `process_txs_again` | history | **MIGRATED** | `--reprocess-safes` | — |
-| `decode_txs_again` | history | NOT MIGRATED | — | HIGH |
-| `validate_tx_integrity` | history | NOT MIGRATED | — | HIGH |
-| `bind_confirmations` | history | NOT MIGRATED | — | MEDIUM |
-| `index_erc20` | history | NOT MIGRATED | — | MEDIUM |
-| `add_token` | tokens | NOT MIGRATED | — | MEDIUM |
-| `setup_safe_contracts` | contracts | NOT MIGRATED | — | MEDIUM |
-| `fix_ethereum_logs` | history | NOT MIGRATED | — | LOW |
-| `fix_ethereum_txs` | history | PARTIAL | `--backfill-ethereum-tx` | LOW |
-| `export_multisig_tx_data` | history | NOT MIGRATED | — | LOW |
-| `send_slack_notification` | history | NOT MIGRATED | — | LOW |
-| `reindex_4337` | acct_abstraction | NOT MIGRATED | — | LOW |
-| `update_tokens_from_coinmarketcap` | tokens | NOT MIGRATED | — | LOW |
+| Django Command | App | Rust Status | Rust Flag | Admin API | Priority |
+|---|---|---|---|---|---|
+| `check_chainid_matches` | history | **MIGRATED** | `--check-chainid` | `POST /admin/jobs/check-chainid` | — |
+| `check_index_problems` | history | **MIGRATED** | `--check-index-problems` | `POST /admin/jobs/check-index-problems` | — |
+| `setup_service` | history | **MIGRATED** | `--setup-service` | `GET /admin/jobs/setup-status` | — |
+| `reindex_master_copies` | history | **MIGRATED** | `--reindex-master-copies` | `POST /admin/jobs/reindex-safe-events` | — |
+| `reindex_erc20` | history | **MIGRATED** | `--reindex-erc20` | `POST /admin/jobs/reindex-erc20` | — |
+| `process_txs_again` | history | **MIGRATED** | `--reprocess-safes` | `POST /admin/jobs/reprocess-safes` | — |
+| — (Rust-only) | history | **MIGRATED** | `--backfill-ethereum-tx` | `POST /admin/jobs/backfill-ethereum-tx` | — |
+| `decode_txs_again` | history | NOT MIGRATED | — | — | HIGH |
+| `validate_tx_integrity` | history | NOT MIGRATED | — | — | HIGH |
+| `bind_confirmations` | history | NOT MIGRATED | — | — | MEDIUM |
+| `index_erc20` | history | NOT MIGRATED | — | — | MEDIUM |
+| `add_token` | tokens | NOT MIGRATED | — | `POST /admin/tokens` | MEDIUM |
+| `setup_safe_contracts` | contracts | NOT MIGRATED | — | — | MEDIUM |
+| `fix_ethereum_logs` | history | NOT MIGRATED | — | — | LOW |
+| `fix_ethereum_txs` | history | PARTIAL | `--backfill-ethereum-tx` | `POST /admin/jobs/backfill-ethereum-tx` | LOW |
+| `export_multisig_tx_data` | history | NOT MIGRATED | — | — | LOW |
+| `send_slack_notification` | history | NOT MIGRATED | — | — | LOW |
+| `reindex_4337` | acct_abstraction | NOT MIGRATED | — | — | LOW |
+| `update_tokens_from_coinmarketcap` | tokens | NOT MIGRATED | — | — | LOW |
 
 ---
 

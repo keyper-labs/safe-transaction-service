@@ -390,6 +390,13 @@ Two tabs: **Contracts** and **ABIs**.
 
 **Deep link support**: Accepts URL params `?reindex=SafeEvents&fromBlock=12345`. When present, the matching reindex row is highlighted with `ring-2 ring-primary/30` (auto-fades after 3s) and the block input is pre-filled. Used by Dashboard anomaly links and SystemInfo indexer cursor links.
 
+**Diagnostics & Tools section** (below Danger Zone): Exposes CLI diagnostic commands via the admin API.
+- **Service Setup** (read-only): Shows master copies, proxy factories, indexing cursors, chain initialization status. Data from `GET /admin/jobs/setup-status`.
+- **Check Chain ID**: Validates RPC chain ID matches DB. Button triggers `POST /admin/jobs/check-chainid`. Shows match/mismatch with config and DB values.
+- **Check Index Problems**: Counts Safes, status rows, nonce > 0 entries. Button triggers `POST /admin/jobs/check-index-problems`. Reports drift summary with CLI instructions for full verification.
+- **Backfill EthereumTx**: Counts stub transactions needing RPC enrichment. Button triggers `POST /admin/jobs/backfill-ethereum-tx`. Shows count with CLI instructions for actual processing.
+- All actions log results to the Operation Log.
+
 **Visual escalation:**
 - **Reindex buttons**: Standard secondary style. Recoverable operation.
   - **Inline feedback**: After submit, shows success (green CheckCircle + message) or error (red XCircle + message) below the form row. Auto-dismisses after 8 seconds. No page reload needed.
@@ -618,6 +625,7 @@ admin-panel/
 │   │   │   ├── IndexingStatus.tsx  # Shared status utilities
 │   │   │   ├── ReindexForm.tsx     # Deep link support, inline feedback
 │   │   │   ├── ReprocessForm.tsx
+│   │   │   ├── CliToolsSection.tsx # Diagnostics: chain ID, index problems, backfill, setup status
 │   │   │   └── OperationLog.tsx
 │   │   ├── dashboard/
 │   │   │   ├── StatusBanner.tsx    # Compact healthy, deep links unhealthy
@@ -724,7 +732,7 @@ Auto-detects environment from `window.location.hostname`: blue "DEV" for localho
 | Dashboard | `GET /admin/jobs`, `GET /admin/indexers` (parallel, for accurate SafeEvents cursor), `GET /about/ethereum-rpc`, `GET /admin/errors` |
 | Contracts | `GET /contracts/`, `POST /admin/contracts`, `PUT /admin/contracts/{addr}`, `DELETE /admin/contracts/{addr}`, `GET /admin/contract-abis`, `POST /admin/contract-abis`, `PUT /admin/contract-abis/{id}`, `DELETE /admin/contract-abis/{id}` |
 | Tokens | `GET /tokens/`, `POST /admin/tokens`, `PUT /admin/tokens/{addr}` |
-| Jobs | `GET /admin/jobs`, `POST /admin/jobs/reindex-safe-events`, `POST /admin/jobs/reindex-erc20`, `POST /admin/jobs/reprocess-safes` |
+| Jobs | `GET /admin/jobs`, `POST /admin/jobs/reindex-safe-events`, `POST /admin/jobs/reindex-erc20`, `POST /admin/jobs/reprocess-safes`, `POST /admin/jobs/backfill-ethereum-tx`, `POST /admin/jobs/check-chainid`, `POST /admin/jobs/check-index-problems`, `GET /admin/jobs/setup-status` |
 | Safe Lookup | `GET /admin/safe/{address}` |
 | System Info | `GET /about/`, `GET /about/singletons`, `GET /about/deployments`, `GET /admin/indexers`, `GET /admin/worker`, `GET /admin/rpc-health`, `GET /admin/db-stats` |
 
@@ -905,6 +913,24 @@ Response: 200 `{ "detail": "Reindex started from block N" }`
 Response: 200 `{ "detail": "Reindex started from block N" }`
 
 **POST /api/v1/admin/jobs/reprocess-safes** — `{ "addresses": [] }`
+
+**POST /api/v1/admin/jobs/backfill-ethereum-tx** — Count/inspect stub EthereumTx rows
+```json
+{ "batchSize": 200, "fromBlock": null, "addresses": [] }
+```
+Response: 200 `{ "detail": "...", "stubCount": N, "batchSize": N }`
+
+**POST /api/v1/admin/jobs/check-chainid** — Validate RPC chain ID vs DB
+Response: 200 `{ "configChainId": "146", "dbChainId": "146", "matches": true, "detail": "..." }`
+
+**POST /api/v1/admin/jobs/check-index-problems** — Check nonce consistency
+```json
+{ "fix": false, "batchSize": 500 }
+```
+Response: 200 `{ "totalSafes": N, "safesWithStatus": N, "safesWithNonzeroNonce": N, "safesWithoutStatus": N, "detail": "..." }`
+
+**GET /api/v1/admin/jobs/setup-status** — Service setup status
+Response: 200 `{ "masterCopies": N, "proxyFactories": N, "indexingCursors": N, "chainInitialized": true, "detail": "..." }`
 
 **GET /api/v1/admin/diagnostics** — Full system health
 

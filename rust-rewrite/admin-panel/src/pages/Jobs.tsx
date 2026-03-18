@@ -2,6 +2,7 @@ import { useSearchParams } from 'react-router-dom'
 import IndexingStatus from '../components/jobs/IndexingStatus'
 import ReindexForm from '../components/jobs/ReindexForm'
 import ReprocessForm from '../components/jobs/ReprocessForm'
+import CliToolsSection from '../components/jobs/CliToolsSection'
 import OperationLog from '../components/jobs/OperationLog'
 
 export default function Jobs() {
@@ -24,6 +25,9 @@ export default function Jobs() {
 
         <div className="border-t border-primary/10" />
         <ReprocessForm />
+
+        <div className="border-t border-primary/10" />
+        <CliToolsSection />
 
         <div className="border-t border-primary/10" />
         <OperationLog />

@@ -151,3 +151,45 @@ export function useReprocessSafes() {
       }),
   });
 }
+
+// Backfill stub EthereumTx rows with full RPC data
+export function useBackfillEthereumTx() {
+  return useMutation({
+    mutationFn: (params?: { batchSize?: number; fromBlock?: number; addresses?: string[] }) =>
+      adminFetch<{ detail: string; stubCount: number }>('/api/v1/admin/jobs/backfill-ethereum-tx', {
+        method: 'POST',
+        body: JSON.stringify(params ?? {}),
+      }),
+  });
+}
+
+// Check chain ID consistency
+export function useCheckChainId() {
+  return useMutation({
+    mutationFn: () =>
+      adminFetch<{ configChainId: string; dbChainId: string | null; matches: boolean; detail: string }>('/api/v1/admin/jobs/check-chainid', {
+        method: 'POST',
+      }),
+  });
+}
+
+// Check index problems (nonce drift)
+export function useCheckIndexProblems() {
+  return useMutation({
+    mutationFn: (params?: { fix?: boolean; batchSize?: number }) =>
+      adminFetch<{ totalSafes: number; safesWithStatus: number; safesWithoutStatus: number; detail: string }>('/api/v1/admin/jobs/check-index-problems', {
+        method: 'POST',
+        body: JSON.stringify(params ?? {}),
+      }),
+  });
+}
+
+// Get setup service status
+export function useSetupStatus() {
+  const chainId = getChainId();
+  return useQuery({
+    queryKey: [chainId, 'setup-status'],
+    queryFn: () =>
+      adminFetch<{ masterCopies: number; proxyFactories: number; indexingCursors: number; detail: string }>('/api/v1/admin/jobs/setup-status'),
+  });
+}

@@ -81,6 +81,23 @@ pub struct ReprocessBody {
     pub addresses: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackfillBody {
+    pub batch_size: Option<usize>,
+    pub from_block: Option<i64>,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckIndexProblemsBody {
+    #[serde(default)]
+    pub fix: bool,
+    pub batch_size: Option<usize>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobStatusResponse {
@@ -150,6 +167,10 @@ pub fn admin_router() -> Router<AppState> {
         .route("/jobs/reindex-safe-events", post(reindex_safe_events))
         .route("/jobs/reindex-erc20", post(reindex_erc20))
         .route("/jobs/reprocess-safes", post(reprocess_safes))
+        .route("/jobs/backfill-ethereum-tx", post(backfill_ethereum_tx))
+        .route("/jobs/check-chainid", post(check_chainid))
+        .route("/jobs/check-index-problems", post(check_index_problems))
+        .route("/jobs/setup-status", get(setup_status))
         // Diagnostics
         .route("/diagnostics", get(diagnostics))
         .route("/indexers", get(indexers_detail))
@@ -556,6 +577,210 @@ async fn reprocess_safes(
         );
         (StatusCode::OK, Json(serde_json::json!({ "detail": msg }))).into_response()
     }
+}
+
+// ── Backfill / Check / Setup handlers ────────────────────────────────────────
+
+async fn backfill_ethereum_tx(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(body): Json<BackfillBody>,
+) -> impl IntoResponse {
+    // Build the WHERE clause dynamically based on optional filters
+    let mut conditions = vec![
+        r#"(_from = '\x0000000000000000000000000000000000000000' OR "to" IS NULL)"#.to_string(),
+    ];
+
+    if let Some(from_block) = body.from_block {
+        conditions.push(format!(
+            "block_id IN (SELECT number FROM history_ethereumblock WHERE number >= {})",
+            from_block
+        ));
+    }
+
+    if !body.addresses.is_empty() {
+        let placeholders: Vec<String> = body
+            .addresses
+            .iter()
+            .filter_map(|a| {
+                let hex = a.strip_prefix("0x").unwrap_or(a);
+                hex::decode(hex).ok().map(|b| format!("'\\x{}'", hex::encode(b)))
+            })
+            .collect();
+
+        if !placeholders.is_empty() {
+            conditions.push(format!(
+                "tx_hash IN (SELECT ethereum_tx_id FROM history_multisigtransaction WHERE safe IN ({}))",
+                placeholders.join(", ")
+            ));
+        }
+    }
+
+    let where_clause = conditions.join(" AND ");
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM history_ethereumtx WHERE {}",
+        where_clause
+    );
+
+    let (count,): (i64,) = sqlx::query_as(&count_sql)
+        .fetch_one(state.db.as_ref())
+        .await
+        .unwrap_or((0,));
+
+    let batch_size = body.batch_size.unwrap_or(200);
+    let msg = format!(
+        "Found {} stub transactions to backfill (batch_size={}). Run `worker --backfill-ethereum-tx` to process.",
+        count, batch_size
+    );
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "detail": msg, "stubCount": count, "batchSize": batch_size })),
+    )
+        .into_response()
+}
+
+async fn check_chainid(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let config_chain_id = &state.config.chain_id;
+
+    // The history_chain table stores chain_id as bigint (i64)
+    let db_chain: Option<(i64,)> = sqlx::query_as("SELECT chain_id FROM history_chain LIMIT 1")
+        .fetch_optional(state.db.as_ref())
+        .await
+        .unwrap_or(None);
+
+    let db_chain_str = db_chain.map(|(id,)| id.to_string());
+    let matches = db_chain_str
+        .as_ref()
+        .map(|id| id == config_chain_id)
+        .unwrap_or(false);
+
+    let detail = if matches {
+        format!("Chain ID {} matches", config_chain_id)
+    } else if db_chain_str.is_none() {
+        format!(
+            "No chain ID in database yet. Config: {}",
+            config_chain_id
+        )
+    } else {
+        format!(
+            "MISMATCH: config={}, db={}",
+            config_chain_id,
+            db_chain_str.as_deref().unwrap_or("?")
+        )
+    };
+
+    Json(serde_json::json!({
+        "configChainId": config_chain_id,
+        "dbChainId": db_chain_str,
+        "matches": matches,
+        "detail": detail,
+    }))
+    .into_response()
+}
+
+async fn check_index_problems(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(body): Json<CheckIndexProblemsBody>,
+) -> impl IntoResponse {
+    let pool = state.db.as_ref();
+
+    let (total_safes,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM history_safecontract")
+        .fetch_one(pool)
+        .await
+        .unwrap_or((0,));
+
+    let (safes_with_status,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM history_safelaststatus")
+            .fetch_one(pool)
+            .await
+            .unwrap_or((0,));
+
+    let safes_without_status = total_safes - safes_with_status;
+
+    // In L2 mode, only Safes with nonce > 0 are checked
+    let (safes_with_nonzero_nonce,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM history_safelaststatus WHERE nonce > 0",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or((0,));
+
+    let batch_size = body.batch_size.unwrap_or(500);
+    let fix_mode = body.fix;
+
+    let detail = format!(
+        "{} Safes total, {} with status ({} with nonce > 0), {} without status. \
+         fix={}, batch_size={}. \
+         Run `worker --check-index-problems{}` for full nonce verification.",
+        total_safes,
+        safes_with_status,
+        safes_with_nonzero_nonce,
+        safes_without_status,
+        fix_mode,
+        batch_size,
+        if fix_mode { " --fix" } else { "" }
+    );
+
+    Json(serde_json::json!({
+        "totalSafes": total_safes,
+        "safesWithStatus": safes_with_status,
+        "safesWithNonzeroNonce": safes_with_nonzero_nonce,
+        "safesWithoutStatus": safes_without_status,
+        "fix": fix_mode,
+        "batchSize": batch_size,
+        "detail": detail,
+    }))
+    .into_response()
+}
+
+async fn setup_status(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let pool = state.db.as_ref();
+
+    let (mc_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM history_safemastercopy")
+        .fetch_one(pool)
+        .await
+        .unwrap_or((0,));
+
+    let (pf_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM history_proxyfactory")
+        .fetch_one(pool)
+        .await
+        .unwrap_or((0,));
+
+    let (cursor_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM history_indexingstatus")
+        .fetch_one(pool)
+        .await
+        .unwrap_or((0,));
+
+    // Check if history_chain has been initialized
+    let (chain_initialized,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM history_chain")
+        .fetch_one(pool)
+        .await
+        .unwrap_or((0,));
+
+    let detail = format!(
+        "{} master copies, {} proxy factories, {} indexing cursors seeded. Chain initialized: {}. \
+         Run `worker --setup-service` to reseed.",
+        mc_count,
+        pf_count,
+        cursor_count,
+        chain_initialized > 0
+    );
+
+    Json(serde_json::json!({
+        "masterCopies": mc_count,
+        "proxyFactories": pf_count,
+        "indexingCursors": cursor_count,
+        "chainInitialized": chain_initialized > 0,
+        "detail": detail,
+    }))
+    .into_response()
 }
 
 // ── Diagnostics handler ─────────────────────────────────────────────────────
