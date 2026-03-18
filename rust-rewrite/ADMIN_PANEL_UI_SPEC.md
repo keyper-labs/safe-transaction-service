@@ -340,38 +340,38 @@ Same table pattern. ABI editor uses a plain `<textarea>` with `font-mono` for JS
 
 ### Page 5: System Info (`/system`)
 
-Renamed from "Settings" — this is read-only system information plus the API connection config.
+The operational overview page. Six sections showing worker health, indexer progress, reorg status, service config, master copies, and deployments.
 
-```
-+-----------------------------------------------------+
-|  System Info                                         |
-+-----------------------------------------------------+
-|                                                      |
-|  API Connection                                      |
-|  URL:  [https://prod.sonic-test-rust.keypersafe.xyz] |
-|  Key:  [............]  [Show] [Test]                 |
-|                                                      |
-|  Service                                             |
-|  Name: Safe Transaction Indexer (Rust)               |
-|  Version: 0.6.1                                      |
-|  L2 Network: true                                    |
-|  Reorg Blocks: 200                                   |
-|                                                      |
-|  Master Copies                                       |
-|  +----------+---------+--------+--------+            |
-|  | Address  | Version | L2     | Block  |            |
-|  +----------+---------+--------+--------+            |
-|  | 0x3E5c.. | 1.3.0+L2|  true  | 65.5M |            |
-|  | 0x29fc.. | 1.4.1+L2|  true  | 65.5M |            |
-|  +----------+---------+--------+--------+            |
-|                                                      |
-|  Deployments                                         |
-|  1.3.0: Safe, SafeL2                                 |
-|  1.4.1: Safe, SafeL2                                 |
-|  Factories: ProxyFactory x2                          |
-|                                                      |
-+-----------------------------------------------------+
-```
+**Data sources**: `GET /admin/worker`, `GET /admin/indexers`, `GET /about/`, `GET /about/singletons`, `GET /about/deployments`
+
+#### Worker Status (auto-refresh 10s)
+- **Shard heartbeats**: Green pulsing dot = alive, red = offline. Shows "Shard 0: 5s ago".
+- **Adaptive batch limits**: Current batch size per indexer from Redis (e.g., `safe_events: 5,273`).
+- **Job schedule table**: All 16 registered jobs with columns:
+  - Job name (font-mono)
+  - Schedule (e.g., "5s loop", "every 60s", "daily midnight")
+  - Queue badge (indexing, processing, cleanup, tokens, analytics)
+  - Last Run (relative time from Redis, or "—" if pending)
+  - Duration (ms)
+  - Status: OK (green) / Error (red) / Pending (gray)
+
+#### Indexer Cursors (auto-refresh 15s)
+- Chain head block number
+- Table: SafeEvents, ERC20, ProxyFactory x3 — each with block, behind count (color-coded), status, shard ID.
+
+#### Blocks & Reorgs
+- 4 stat cards: Total Blocks, Confirmed, Unconfirmed, Reorg Window
+- Yellow warning banner when unconfirmed blocks exist
+
+#### API Connection
+- URL display, masked key with show/hide, Test button
+
+#### Service Info
+- Name, version, L2 mode, reorg blocks (from `GET /about/`)
+
+#### Master Copies + Deployments
+- Master copies table: address, version, L2 flag, last indexed block
+- Deployments grouped by version with contract names
 
 **"Test" button**: Calls `GET /api/v1/about/` and shows green checkmark or red X with error message.
 
