@@ -31,7 +31,7 @@ export default function Login() {
     try {
       await adminFetch('/api/v1/admin/diagnostics', {
         headers: {
-          'X-Admin-Key': apiKey,
+          'Authorization': `Bearer ${apiKey}`,
         },
       })
       login(apiKey)

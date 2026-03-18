@@ -79,7 +79,7 @@ impl<'a> TokenRepo<'a> {
         offset: i64,
         filter: &TokenFilter,
     ) -> Result<Vec<Token>, AppError> {
-        let (where_clause, order_clause) = build_clauses(filter);
+        let (where_clause, order_clause) = build_clauses_from(filter, 3); // $1=limit, $2=offset
         let sql = format!(
             r#"
             SELECT address, name, symbol, decimals, logo, logo_uri, events_bugged, trusted, spam, copy_price
@@ -109,7 +109,7 @@ impl<'a> TokenRepo<'a> {
 
     /// Returns total count of tokens matching the filter.
     pub async fn count_filtered(&self, filter: &TokenFilter) -> Result<i64, AppError> {
-        let (where_clause, _) = build_clauses(filter);
+        let (where_clause, _) = build_clauses_from(filter, 1); // no limit/offset binds
         let sql = format!(
             "SELECT COUNT(*) FROM tokens_token {where_clause}"
         );
@@ -214,10 +214,13 @@ fn ordering_direction(ordering: &str) -> &str {
 }
 
 /// Build WHERE clause and ORDER BY clause from filter params.
-/// Uses parameter indices starting at $3 (since $1=limit, $2=offset).
-fn build_clauses(filter: &TokenFilter) -> (String, String) {
+/// `start_idx` is the first available parameter index (e.g. 3 when $1=limit, $2=offset,
+/// or 1 when there are no preceding binds like in count queries).
+fn build_clauses_from(filter: &TokenFilter, start_idx: u32) -> (String, String) {
     let mut conditions = Vec::new();
-    let mut idx = 3u32; // $1=limit, $2=offset
+    let mut idx = start_idx;
+
+    // NOTE: bind_filter_params must bind in the exact same order as conditions are pushed here.
 
     if filter.name.is_some() {
         conditions.push(format!("name = ${idx}"));
@@ -244,8 +247,11 @@ fn build_clauses(filter: &TokenFilter) -> (String, String) {
         idx += 1;
     }
     if filter.search.is_some() {
-        conditions.push(format!("(name ILIKE ${idx} OR symbol ILIKE ${idx})"));
-        // idx += 1; // Only one bind for search
+        // Search by name, symbol, or hex address (encode address to hex for ILIKE match)
+        conditions.push(format!(
+            "(name ILIKE ${idx} OR symbol ILIKE ${idx} OR encode(address, 'hex') ILIKE ${idx})"
+        ));
+        // idx += 1; // Only one bind for search (same param reused in all 3 branches)
     }
 
     let where_clause = if conditions.is_empty() {
@@ -308,7 +314,7 @@ mod tests {
     #[test]
     fn test_build_clauses_empty_filter() {
         let filter = TokenFilter::default();
-        let (w, o) = build_clauses(&filter);
+        let (w, o) = build_clauses_from(&filter, 3);
         assert_eq!(w, "");
         assert_eq!(o, "ORDER BY name ASC");
     }
@@ -319,7 +325,7 @@ mod tests {
             search: Some("USDC".to_string()),
             ..Default::default()
         };
-        let (w, o) = build_clauses(&filter);
+        let (w, o) = build_clauses_from(&filter, 3);
         assert!(w.contains("ILIKE"));
         assert_eq!(o, "ORDER BY name ASC");
     }
@@ -330,7 +336,7 @@ mod tests {
             ordering: Some("-symbol".to_string()),
             ..Default::default()
         };
-        let (_, o) = build_clauses(&filter);
+        let (_, o) = build_clauses_from(&filter, 3);
         assert_eq!(o, "ORDER BY symbol DESC");
     }
 

@@ -20,11 +20,82 @@ export interface JobsResponse {
   };
 }
 
+/** Raw API response shape from GET /api/v1/admin/jobs */
+interface RawJobsResponse {
+  indexing: {
+    currentBlockNumber: number | null;
+    erc20BlockNumber: number | null;
+    erc20Synced: boolean;
+    masterCopiesBlockNumber: number | null;
+    masterCopiesSynced: boolean;
+    synced: boolean;
+  };
+  tableCounts: {
+    safeContracts: number;
+    multisigTransactions: number;
+    contracts: number;
+    contractAbis: number;
+    tokens: number;
+  };
+}
+
+function classifyStatus(behind: number): 'synced' | 'behind' | 'stalled' {
+  if (behind <= 0) return 'synced';
+  if (behind > 10_000) return 'stalled';
+  return 'behind';
+}
+
+function transformJobsResponse(raw: RawJobsResponse): JobsResponse {
+  const head = raw.indexing.currentBlockNumber ?? 0;
+
+  const safeEventsBlock = head; // SafeEvents tracks at chain head level
+  const erc20Block = raw.indexing.erc20BlockNumber ?? 0;
+  const mcBlock = raw.indexing.masterCopiesBlockNumber ?? 0;
+
+  const indexers: IndexerStatus[] = [
+    {
+      name: 'SafeEvents',
+      currentBlock: safeEventsBlock,
+      chainHead: head,
+      behind: Math.max(0, head - safeEventsBlock),
+      status: raw.indexing.synced ? 'synced' : classifyStatus(head - safeEventsBlock),
+    },
+    {
+      name: 'ERC20',
+      currentBlock: erc20Block,
+      chainHead: head,
+      behind: Math.max(0, head - erc20Block),
+      status: raw.indexing.erc20Synced ? 'synced' : classifyStatus(head - erc20Block),
+    },
+    {
+      name: 'MasterCopies',
+      currentBlock: mcBlock,
+      chainHead: head,
+      behind: Math.max(0, head - mcBlock),
+      status: raw.indexing.masterCopiesSynced ? 'synced' : classifyStatus(head - mcBlock),
+    },
+  ];
+
+  return {
+    indexers,
+    counts: {
+      safes: raw.tableCounts.safeContracts,
+      transactions: raw.tableCounts.multisigTransactions,
+      tokens: raw.tableCounts.tokens,
+      contracts: raw.tableCounts.contracts,
+      abis: raw.tableCounts.contractAbis,
+    },
+  };
+}
+
 export function useJobs(refetchInterval?: number) {
   const chainId = getChainId();
   return useQuery({
     queryKey: [chainId, 'jobs'],
-    queryFn: () => adminFetch<JobsResponse>('/api/v1/admin/jobs'),
+    queryFn: async () => {
+      const raw = await adminFetch<RawJobsResponse>('/api/v1/admin/jobs');
+      return transformJobsResponse(raw);
+    },
     refetchInterval: refetchInterval ?? 10_000,
   });
 }

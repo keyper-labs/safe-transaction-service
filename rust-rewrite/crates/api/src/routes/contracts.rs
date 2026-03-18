@@ -19,6 +19,7 @@ use common::repositories::contract::{ContractAbiRepo, ContractRepo};
 #[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ContractAbiResponse {
+    pub id: i32,
     #[schema(value_type = Object)]
     pub abi: serde_json::Value,
     pub description: String,
@@ -51,6 +52,7 @@ fn contract_to_response(
         display_name: c.display_name.clone(),
         logo_uri,
         contract_abi: abi.map(|a| ContractAbiResponse {
+            id: a.id,
             abi: a.abi.clone(),
             description: a.description.clone(),
             relevance: a.relevance,
@@ -291,6 +293,7 @@ mod tests {
             display_name: "Gnosis Safe".to_string(),
             logo_uri: None,
             contract_abi: Some(ContractAbiResponse {
+                id: 1,
                 abi: serde_json::json!([]),
                 description: "test".to_string(),
                 relevance: 100,

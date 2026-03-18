@@ -88,11 +88,14 @@ export default function ContractTable({ onEdit, onAdd }: ContractTableProps) {
                     <td className="px-4 py-3 text-sm border-t border-primary/10 text-text">
                       {contract.name}
                     </td>
-                    <td className="px-4 py-3 text-sm border-t border-primary/10 text-center">
+                    <td className="px-4 py-3 text-sm border-t border-primary/10">
                       {contract.contractAbi ? (
-                        <span className="inline-block w-2 h-2 rounded-full bg-primary" title={contract.contractAbi.description} />
+                        <span className="inline-flex items-center gap-1.5 bg-primary/10 text-primary px-2 py-0.5 rounded text-xs font-mono">
+                          <span className="inline-block w-1.5 h-1.5 rounded-full bg-primary" />
+                          #{contract.contractAbi.id} {contract.contractAbi.description}
+                        </span>
                       ) : (
-                        <span className="text-text-secondary">-</span>
+                        <span className="text-text-secondary text-xs">No ABI</span>
                       )}
                     </td>
                     <td className="px-4 py-3 text-sm border-t border-primary/10 text-center">

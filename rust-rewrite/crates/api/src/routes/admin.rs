@@ -138,10 +138,11 @@ pub fn admin_router() -> Router<AppState> {
         .route("/contracts/{address}", put(update_contract))
         .route("/contracts/{address}", delete(delete_contract))
         // Contract ABI CRUD
-        .route("/contract-abis", post(create_abi))
+        .route("/contract-abis", get(list_abis).post(create_abi))
         .route("/contract-abis/{id}", put(update_abi))
         .route("/contract-abis/{id}", delete(delete_abi))
-        // Token flag updates
+        // Token management
+        .route("/tokens", post(create_token))
         .route("/tokens/{address}", put(update_token))
         // Job control
         .route("/jobs", get(job_status))
@@ -228,6 +229,30 @@ async fn delete_contract(
 
 // ── ABI handlers ────────────────────────────────────────────────────────────
 
+async fn list_abis(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let repo = ContractAbiRepo { pool: &state.db };
+    match repo.all_ordered_by_relevance().await {
+        Ok(abis) => {
+            let items: Vec<serde_json::Value> = abis
+                .iter()
+                .map(|a| {
+                    serde_json::json!({
+                        "id": a.id,
+                        "description": a.description,
+                        "relevance": a.relevance,
+                        "abi": a.abi,
+                    })
+                })
+                .collect();
+            Json(items).into_response()
+        }
+        Err(e) => ApiError::internal(e.to_string()).into_response(),
+    }
+}
+
 async fn create_abi(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -275,7 +300,53 @@ async fn delete_abi(
     }
 }
 
-// ── Token handler ───────────────────────────────────────────────────────────
+// ── Token handlers ──────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateTokenBody {
+    address: String,
+    name: String,
+    symbol: String,
+    decimals: Option<i32>,
+    logo_uri: Option<String>,
+    trusted: Option<bool>,
+    spam: Option<bool>,
+}
+
+async fn create_token(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(body): Json<CreateTokenBody>,
+) -> impl IntoResponse {
+    let address = match parse_address(&body.address) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+
+    let repo = TokenRepo { pool: &state.db };
+    match repo
+        .upsert(
+            &address,
+            &body.name,
+            &body.symbol,
+            body.decimals,
+            body.logo_uri.as_deref(),
+        )
+        .await
+    {
+        Ok(_) => {
+            // If trusted/spam flags provided, update them too
+            if body.trusted.is_some() || body.spam.is_some() {
+                let _ = repo
+                    .update_flags(&address, body.trusted, body.spam, None)
+                    .await;
+            }
+            StatusCode::CREATED.into_response()
+        }
+        Err(e) => ApiError::internal(e.to_string()).into_response(),
+    }
+}
 
 async fn update_token(
     _auth: AdminAuth,

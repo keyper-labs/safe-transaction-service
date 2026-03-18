@@ -1,0 +1,144 @@
+# Admin Panel + Rust API + Worker (Sonic Mainnet indexing) + PostgreSQL + Redis + RabbitMQ
+#
+# Usage:
+#   docker compose -f docker-compose.admin.yml up -d
+#   Open http://localhost:3002 (admin panel, login with: admin-local-dev-key)
+#   API at http://localhost:8000
+#
+# Services:
+#   postgres:     localhost:5433
+#   redis:        localhost:6380
+#   rabbitmq:     localhost:5672
+#   api:          localhost:8000
+#   worker:       Sonic Mainnet indexer (1 worker, no sharding)
+#   admin-panel:  localhost:3002
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: safe_tx_test
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata_admin:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d safe_tx_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"
+    volumes:
+      - redisdata_admin:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  rabbitmq:
+    image: rabbitmq:3-alpine
+    ports:
+      - "5672:5672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  migrate:
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
+    volumes:
+      - ./migrations:/migrations:ro
+      - ./scripts:/seed:ro
+    entrypoint: ["sh", "/seed/init-db.sh"]
+    restart: "no"
+
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
+      REDIS_URL: redis://redis:6379
+      ETHEREUM_NODE_URL: "https://rpc.sentio.xyz/sonic-mainnet,https://rpc.soniclabs.com"
+      ETH_L2_NETWORK: "true"
+      ETH_REORG_BLOCKS: "200"
+      CHAIN_ID: "146"
+      PORT: "8000"
+      ADMIN_API_KEY: "admin-local-dev-key"
+      EVENTS_QUEUE_URL: amqp://guest:guest@rabbitmq:5672
+      EVENTS_QUEUE_EXCHANGE_NAME: safe-transaction-service-events
+      DISABLE_SERVICE_EVENTS: "true"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/check/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  worker:
+    build: .
+    command: ["worker"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
+      REDIS_URL: redis://redis:6379
+      ETHEREUM_NODE_URL: "https://rpc.sentio.xyz/sonic-mainnet,https://rpc.soniclabs.com"
+      ETH_L2_NETWORK: "true"
+      ETH_REORG_BLOCKS: "200"
+      CHAIN_ID: "146"
+      TOTAL_SHARDS: "1"
+      # Sonic Mainnet batch sizes
+      ETH_EVENTS_BLOCK_PROCESS_LIMIT: "3000"
+      ETH_ERC20_BLOCK_PROCESS_LIMIT: "5000"
+      ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX: "10000"
+      ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX: "50000"
+      ETH_PROXY_BLOCK_PROCESS_LIMIT: "200000"
+      EVENTS_QUEUE_URL: amqp://guest:guest@rabbitmq:5672
+      EVENTS_QUEUE_EXCHANGE_NAME: safe-transaction-service-events
+      DISABLE_SERVICE_EVENTS: "true"
+      RUST_LOG: "info,indexer::tx_processor=debug"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  admin-panel:
+    build:
+      context: ./admin-panel
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: "http://localhost:8000"
+    ports:
+      - "3002:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  pgdata_admin:
+  redisdata_admin:

@@ -12,6 +12,16 @@ export interface Token {
   eventsBugged: boolean;
 }
 
+interface TokenCreatePayload {
+  address: string;
+  name: string;
+  symbol: string;
+  decimals?: number;
+  logoUri?: string;
+  trusted?: boolean;
+  spam?: boolean;
+}
+
 interface TokenUpdatePayload {
   trusted?: boolean;
   spam?: boolean;
@@ -49,6 +59,21 @@ export function useTokens(params?: TokenQueryParams) {
       adminFetch<PaginatedResponse<Token>>(
         `/api/v1/tokens/${qs ? `?${qs}` : ''}`,
       ),
+  });
+}
+
+export function useCreateToken() {
+  const qc = useQueryClient();
+  const chainId = getChainId();
+  return useMutation({
+    mutationFn: (payload: TokenCreatePayload) =>
+      adminFetch<void>('/api/v1/admin/tokens', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: [chainId, 'tokens'] });
+    },
   });
 }
 

@@ -17,7 +17,7 @@ fn admin_request(method: &str, uri: &str) -> axum::http::request::Builder {
     axum::http::Request::builder()
         .method(method)
         .uri(uri)
-        .header("x-admin-key", ADMIN_KEY)
+        .header("authorization", format!("Bearer {}", ADMIN_KEY))
         .header("content-type", "application/json")
 }
 
@@ -57,7 +57,7 @@ async fn test_admin_wrong_key_returns_403() {
     let app = admin_app(pool).await;
 
     let req = axum::http::Request::get("/api/v1/admin/diagnostics")
-        .header("x-admin-key", "wrong-key")
+        .header("authorization", "Bearer wrong-key")
         .body(axum::body::Body::empty())
         .unwrap();
 
@@ -74,7 +74,7 @@ async fn test_admin_disabled_returns_403() {
     let app = helpers::test_app(pool).await;
 
     let req = axum::http::Request::get("/api/v1/admin/diagnostics")
-        .header("x-admin-key", "any-key")
+        .header("authorization", "Bearer any-key")
         .body(axum::body::Body::empty())
         .unwrap();
 

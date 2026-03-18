@@ -252,7 +252,7 @@ Same table pattern. ABI editor uses a plain `<textarea>` with `font-mono` for JS
 
 ```
 +-----------------------------------------------------+
-|  Tokens (3,052)                                      |
+|  Tokens (3,052)                    [+ Add Token]     |
 +-----------------------------------------------------+
 |                                                      |
 |  [Search name/symbol... ]  [Trusted v]  [Spam v]    |
@@ -278,6 +278,8 @@ Same table pattern. ABI editor uses a plain `<textarea>` with `font-mono` for JS
 - **Bulk actions bar** appears when 1+ tokens selected: "Mark Trusted", "Mark Spam", "Clear Flags"
 - **Server-side search** with 300ms debounce (not client-side filtering)
 - **Inline flag toggle**: Click the dot in Trust/Spam column to toggle directly (no dialog). Shows loading spinner briefly.
+- **Add Token button**: Opens dialog with fields: Address (mono, required), Name (required), Symbol (required), Decimals (default 18), Logo URI (optional), Trusted checkbox. Calls `POST /api/v1/admin/tokens`. Upserts on conflict.
+- **Search by address**: Search box also matches token addresses (partial hex match).
 
 **Empty state**: "No tokens found matching your filters." [Clear filters]
 
@@ -515,7 +517,7 @@ For destructive actions. Optional `typeToConfirm` prop requires user to type a s
 |------|-----------|
 | Dashboard | `GET /admin/diagnostics`, `GET /about/ethereum-rpc`, `GET /about/indexing` |
 | Contracts | `GET /contracts/`, `POST /admin/contracts`, `PUT /admin/contracts/{addr}`, `DELETE /admin/contracts/{addr}`, `POST /admin/contract-abis`, `PUT /admin/contract-abis/{id}`, `DELETE /admin/contract-abis/{id}` |
-| Tokens | `GET /tokens/`, `PUT /admin/tokens/{addr}` |
+| Tokens | `GET /tokens/`, `POST /admin/tokens`, `PUT /admin/tokens/{addr}` |
 | Jobs | `GET /admin/jobs`, `POST /admin/jobs/reindex-safe-events`, `POST /admin/jobs/reindex-erc20`, `POST /admin/jobs/reprocess-safes` |
 | System Info | `GET /about/`, `GET /about/singletons`, `GET /about/deployments` |
 
@@ -677,6 +679,12 @@ Response: 200 | 404
 
 **DELETE /api/v1/admin/contract-abis/{id}**
 Response: 204 | 404
+
+**POST /api/v1/admin/tokens** — Create or upsert token
+```json
+{ "address": "0x...", "name": "USDC", "symbol": "USDC", "decimals": 6, "logoUri": "https://...", "trusted": true }
+```
+Response: 201 Created
 
 **PUT /api/v1/admin/tokens/{address}** — Update flags
 ```json

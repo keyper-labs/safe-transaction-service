@@ -1,8 +1,9 @@
 import { useState, useEffect } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, Controller } from 'react-hook-form'
 import { X } from 'lucide-react'
 import { useContractAbis, useCreateContract, useUpdateContract } from '../../api/contracts'
 import type { Contract } from '../../api/contracts'
+import AddressInput, { ETH_ADDRESS_REGEX } from '../shared/AddressInput'
 
 interface ContractFormValues {
   address: string
@@ -30,6 +31,7 @@ export default function ContractDialog({ open, contract, onClose, onSuccess }: C
     register,
     handleSubmit,
     reset,
+    control,
     formState: { errors, isSubmitting },
   } = useForm<ContractFormValues>({
     defaultValues: {
@@ -121,20 +123,28 @@ export default function ContractDialog({ open, contract, onClose, onSuccess }: C
             <label className="text-xs font-medium uppercase text-text-secondary mb-1.5 block">
               Address *
             </label>
-            <input
-              {...register('address', {
-                required: 'Address is required',
-                pattern: {
-                  value: /^0x[a-fA-F0-9]{40}$/,
-                  message: 'Invalid Ethereum address',
-                },
-              })}
-              disabled={isEdit}
-              placeholder="0x..."
-              className="w-full bg-surface-alt border border-primary/10 rounded-lg px-3 py-2 text-sm text-text font-mono focus:outline-none focus:border-primary/30 disabled:opacity-50"
-            />
-            {errors.address && (
-              <p className="text-xs text-danger mt-1">{errors.address.message}</p>
+            {isEdit ? (
+              <input
+                {...register('address')}
+                disabled
+                className="w-full bg-surface-alt border border-primary/10 rounded-lg px-3 py-2 text-sm text-text font-mono focus:outline-none opacity-50"
+              />
+            ) : (
+              <Controller
+                name="address"
+                control={control}
+                rules={{
+                  required: 'Address is required',
+                  pattern: { value: ETH_ADDRESS_REGEX, message: 'Invalid Ethereum address' },
+                }}
+                render={({ field }) => (
+                  <AddressInput
+                    value={field.value}
+                    onChange={field.onChange}
+                    error={errors.address?.message}
+                  />
+                )}
+              />
             )}
           </div>
 

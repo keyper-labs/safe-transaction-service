@@ -1,10 +1,54 @@
 import { useState } from 'react'
-import { Pencil, Trash2, Code2 } from 'lucide-react'
+import { Pencil, Trash2, Code2, Eye, X, Copy, Check } from 'lucide-react'
 import EmptyState from '../shared/EmptyState'
 import ErrorState from '../shared/ErrorState'
 import ConfirmDialog from '../shared/ConfirmDialog'
 import { useContractAbis, useDeleteAbi } from '../../api/contracts'
 import type { ContractAbi } from '../../api/contracts'
+
+function AbiViewDialog({ abi, onClose }: { abi: ContractAbi | null; onClose: () => void }) {
+  const [copied, setCopied] = useState(false)
+
+  if (!abi) return null
+
+  const json = JSON.stringify(abi.abi, null, 2)
+
+  async function handleCopy() {
+    await navigator.clipboard.writeText(json)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 2000)
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center">
+      <div className="fixed inset-0 bg-black/60" onClick={onClose} />
+      <div className="relative bg-surface border border-primary/10 rounded-lg w-full max-w-2xl z-10 flex flex-col max-h-[80vh]">
+        <div className="flex items-center justify-between px-5 py-3 border-b border-primary/10">
+          <div>
+            <h2 className="text-sm font-bold text-text">#{abi.id} {abi.description}</h2>
+            <p className="text-xs text-text-secondary mt-0.5">Relevance: {abi.relevance}</p>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="flex items-center gap-1 text-xs text-text-secondary hover:text-primary transition-colors px-2 py-1 rounded border border-primary/10 hover:border-primary/20"
+            >
+              {copied ? <Check className="w-3 h-3 text-success" /> : <Copy className="w-3 h-3" />}
+              {copied ? 'Copied' : 'Copy'}
+            </button>
+            <button type="button" onClick={onClose} className="text-text-secondary hover:text-text transition-colors p-1">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+        <pre className="overflow-auto p-5 text-xs font-mono text-text-secondary leading-relaxed">
+          {json}
+        </pre>
+      </div>
+    </div>
+  )
+}
 
 interface AbiTableProps {
   onEdit: (abi: ContractAbi) => void
@@ -15,6 +59,7 @@ export default function AbiTable({ onEdit, onAdd }: AbiTableProps) {
   const { data: abis, isLoading, error, refetch } = useContractAbis()
   const deleteMutation = useDeleteAbi()
   const [deleteTarget, setDeleteTarget] = useState<ContractAbi | null>(null)
+  const [viewTarget, setViewTarget] = useState<ContractAbi | null>(null)
 
   async function handleDelete() {
     if (!deleteTarget) return
@@ -73,6 +118,14 @@ export default function AbiTable({ onEdit, onAdd }: AbiTableProps) {
                   <div className="flex items-center justify-end gap-1">
                     <button
                       type="button"
+                      onClick={() => setViewTarget(abi)}
+                      className="p-1.5 text-text-secondary hover:text-primary transition-colors rounded"
+                      title="View JSON"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => onEdit(abi)}
                       className="p-1.5 text-text-secondary hover:text-text transition-colors rounded"
                       title="Edit"
@@ -107,6 +160,8 @@ export default function AbiTable({ onEdit, onAdd }: AbiTableProps) {
         onConfirm={handleDelete}
         onCancel={() => setDeleteTarget(null)}
       />
+
+      <AbiViewDialog abi={viewTarget} onClose={() => setViewTarget(null)} />
     </>
   )
 }

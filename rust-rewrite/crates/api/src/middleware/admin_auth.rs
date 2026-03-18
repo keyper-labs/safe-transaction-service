@@ -5,10 +5,12 @@ use axum::response::{IntoResponse, Response};
 
 use crate::state::AppState;
 
-/// Extractor that validates the `X-Admin-Key` header against the configured
-/// `ADMIN_API_KEY`. If the key is missing, empty, or does not match, returns
-/// 403 Forbidden. Include this as a parameter in any handler that requires
-/// admin access.
+/// Extractor that validates the `Authorization: Bearer <key>` header against
+/// the configured `ADMIN_API_KEY`. If the header is missing or the key does
+/// not match, returns 403 Forbidden.
+///
+/// Uses the standard `Authorization` header to avoid CORS preflight issues
+/// with custom headers.
 ///
 /// Example:
 /// ```ignore
@@ -36,13 +38,14 @@ impl FromRequestParts<AppState> for AdminAuth {
 
         let provided = parts
             .headers
-            .get("x-admin-key")
-            .and_then(|v| v.to_str().ok());
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
 
         match provided {
             Some(k) if k == expected => Ok(AdminAuth),
             _ => Err(
-                (StatusCode::FORBIDDEN, "Invalid or missing X-Admin-Key").into_response(),
+                (StatusCode::FORBIDDEN, "Invalid or missing Authorization: Bearer <key>").into_response(),
             ),
         }
     }

@@ -31,7 +31,7 @@ export async function adminFetch<T>(
     ...options,
     headers: {
       'Content-Type': 'application/json',
-      ...(key ? { 'X-Admin-Key': key } : {}),
+      ...(key ? { 'Authorization': `Bearer ${key}` } : {}),
       ...options?.headers,
     },
   });
@@ -48,7 +48,12 @@ export async function adminFetch<T>(
     throw new ApiError(res.status, body);
   }
 
-  if (res.status === 204) return undefined as T;
+  if (res.status === 204 || res.status === 201) {
+    // 201 Created and 204 No Content may have empty bodies
+    const text = await res.text();
+    if (!text) return undefined as T;
+    return JSON.parse(text);
+  }
   return res.json();
 }
 
@@ -73,7 +78,7 @@ export function createApiClient(config: ChainConfig): ApiClient {
         ...options,
         headers: {
           'Content-Type': 'application/json',
-          ...(key ? { 'X-Admin-Key': key } : {}),
+          ...(key ? { 'Authorization': `Bearer ${key}` } : {}),
           ...options?.headers,
         },
       });
@@ -89,7 +94,11 @@ export function createApiClient(config: ChainConfig): ApiClient {
         throw new ApiError(res.status, body);
       }
 
-      if (res.status === 204) return undefined as T;
+      if (res.status === 204 || res.status === 201) {
+        const text = await res.text();
+        if (!text) return undefined as T;
+        return JSON.parse(text);
+      }
       return res.json();
     },
   };

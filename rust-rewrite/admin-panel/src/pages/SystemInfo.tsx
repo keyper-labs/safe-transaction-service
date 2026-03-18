@@ -247,7 +247,7 @@ function DeploymentsSection() {
             <div key={deployment.version} className="bg-surface border border-primary/10 rounded-lg p-3">
               <span className="text-sm font-medium text-text">{deployment.version}</span>
               <span className="text-xs text-text-secondary ml-2">
-                {deployment.contracts.join(', ')}
+                {deployment.contracts.map((c) => c.contractName).join(', ')}
               </span>
             </div>
           ))}

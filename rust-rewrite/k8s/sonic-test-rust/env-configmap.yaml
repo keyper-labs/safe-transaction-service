@@ -32,3 +32,4 @@ data:
   SHARD_INITIAL_BATCH: "5000"
   TOKENS_LOGO_BASE_URI: "https://safe-transaction-assets.safe.global/"
   TX_SERVICE_ALL_TXS_ENDPOINT_LIMIT_TRANSFERS: "1000"
+  ADMIN_API_KEY: "palmera-sonic-test-admin-2026"

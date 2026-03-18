@@ -22,9 +22,14 @@ export interface Singleton {
   lastIndexedBlockNumber: number;
 }
 
+export interface DeploymentContract {
+  contractName: string;
+  address: string;
+}
+
 export interface Deployment {
   version: string;
-  contracts: string[];
+  contracts: DeploymentContract[];
 }
 
 export interface RpcInfo {
@@ -122,7 +127,7 @@ export async function testConnectionWithKey(apiUrl: string, apiKey: string): Pro
   const res = await fetch(`${apiUrl}/api/v1/admin/diagnostics`, {
     headers: {
       'Content-Type': 'application/json',
-      'X-Admin-Key': apiKey,
+      'Authorization': `Bearer ${apiKey}`,
     },
   });
 
