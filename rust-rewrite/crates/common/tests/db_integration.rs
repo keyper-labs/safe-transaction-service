@@ -4542,3 +4542,356 @@ async fn test_count_unique_nonce_excludes_untrusted(pool: PgPool) {
     let count = repo.count_unique_nonce(&safe).await.unwrap();
     assert_eq!(count, 2, "Should count 2 distinct trusted nonces (0, 1)");
 }
+
+// ==========================================================================
+// Closing gaps — Contract ABI hash uniqueness
+// ==========================================================================
+
+/// ContractAbi abi_hash unique constraint prevents duplicate ABIs.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_contract_abi_hash_unique_constraint(pool: PgPool) {
+    // Insert ABI with a specific hash
+    let abi_hash = hash(0xAB);
+    sqlx::query(
+        "INSERT INTO contracts_contractabi (abi, description, relevance, abi_hash)
+         VALUES ('[]'::jsonb, 'first', 100, $1)",
+    )
+    .bind(&abi_hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Duplicate hash should fail (unique constraint)
+    let result = sqlx::query(
+        "INSERT INTO contracts_contractabi (abi, description, relevance, abi_hash)
+         VALUES ('[{\"name\":\"test\"}]'::jsonb, 'duplicate', 50, $1)",
+    )
+    .bind(&abi_hash)
+    .execute(&pool)
+    .await;
+
+    assert!(result.is_err(), "Duplicate abi_hash should violate unique constraint");
+    let err_str = result.unwrap_err().to_string();
+    assert!(
+        err_str.contains("unique") || err_str.contains("duplicate"),
+        "Error should mention unique violation: {err_str}"
+    );
+
+    // NULL abi_hash is allowed (multiple NULLs don't conflict in PostgreSQL)
+    sqlx::query(
+        "INSERT INTO contracts_contractabi (abi, description, relevance)
+         VALUES ('[]'::jsonb, 'no hash 1', 100)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO contracts_contractabi (abi, description, relevance)
+         VALUES ('[{}]'::jsonb, 'no hash 2', 50)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM contracts_contractabi")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 3, "Should have 3 ABIs: 1 with hash + 2 without");
+}
+
+/// ContractAbi find_by_contract_address joins through contracts_contract.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_contract_abi_find_by_contract_address(pool: PgPool) {
+    use common::repositories::contract::ContractAbiRepo;
+
+    // Insert ABI
+    sqlx::query(
+        "INSERT INTO contracts_contractabi (abi, description, relevance)
+         VALUES ('[{\"name\":\"transfer\"}]'::jsonb, 'ERC20', 100)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let abi_id: i32 = sqlx::query_scalar("SELECT id FROM contracts_contractabi LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Insert contract linked to ABI
+    let contract_addr = addr(0x11);
+    sqlx::query(
+        "INSERT INTO contracts_contract (address, name, contract_abi_id, trusted_for_delegate_call)
+         VALUES ($1, 'USDC', $2, FALSE)",
+    )
+    .bind(&contract_addr)
+    .bind(abi_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Insert contract without ABI
+    let no_abi_addr = addr(0x22);
+    sqlx::query(
+        "INSERT INTO contracts_contract (address, name, trusted_for_delegate_call)
+         VALUES ($1, 'Unknown', FALSE)",
+    )
+    .bind(&no_abi_addr)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repo = ContractAbiRepo { pool: &pool };
+
+    // Contract with ABI → returns it
+    let found = repo.find_by_contract_address(&contract_addr).await.unwrap();
+    assert!(found.is_some());
+    assert_eq!(found.unwrap().description, "ERC20");
+
+    // Contract without ABI → returns None
+    let not_found = repo.find_by_contract_address(&no_abi_addr).await.unwrap();
+    assert!(not_found.is_none());
+
+    // Unknown address → returns None
+    let unknown = repo.find_by_contract_address(&addr(0xFF)).await.unwrap();
+    assert!(unknown.is_none());
+}
+
+/// Contracts without metadata: no ABI or empty name.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_contracts_without_metadata(pool: PgPool) {
+    // Contract with no ABI and empty name = "without metadata"
+    sqlx::query(
+        "INSERT INTO contracts_contract (address, name, trusted_for_delegate_call)
+         VALUES ($1, '', FALSE)",
+    )
+    .bind(&addr(0x11))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Contract with ABI and name = "has metadata"
+    sqlx::query(
+        "INSERT INTO contracts_contractabi (abi, description, relevance)
+         VALUES ('[]'::jsonb, 'test', 100)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let abi_id: i32 = sqlx::query_scalar("SELECT id FROM contracts_contractabi LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO contracts_contract (address, name, contract_abi_id, trusted_for_delegate_call)
+         VALUES ($1, 'Named Contract', $2, FALSE)",
+    )
+    .bind(&addr(0x22))
+    .bind(abi_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Count contracts without metadata (no ABI or empty name)
+    let without_metadata: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM contracts_contract WHERE contract_abi_id IS NULL OR name = ''",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(without_metadata, 1, "Only 1 contract without metadata");
+}
+
+// ==========================================================================
+// Closing gaps — Token truncation and edge cases
+// ==========================================================================
+
+/// Token name/symbol are stored as-is (Rust doesn't auto-truncate — Django does at 60 chars).
+/// This test verifies that long names are stored correctly in the DB.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_token_long_name_stored(pool: PgPool) {
+    use common::repositories::token::TokenRepo;
+
+    let repo = TokenRepo { pool: &pool };
+    let long_name = "A".repeat(200);
+    let long_symbol = "B".repeat(200);
+
+    let token = repo
+        .upsert(&addr(0xE1), &long_name, &long_symbol, Some(18), None)
+        .await
+        .unwrap();
+
+    // DB stores the full string (VARCHAR columns have no length limit in our migration)
+    assert!(token.name.len() >= 60, "Long name should be stored");
+    assert!(token.symbol.len() >= 60, "Long symbol should be stored");
+}
+
+/// Token upsert with logo_uri updates the logo URI.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_token_upsert_with_logo_uri(pool: PgPool) {
+    use common::repositories::token::TokenRepo;
+
+    let repo = TokenRepo { pool: &pool };
+    let token_addr = addr(0xE2);
+
+    // Insert without logo_uri
+    let t1 = repo.upsert(&token_addr, "TKN", "TKN", Some(18), None).await.unwrap();
+    assert!(t1.logo_uri.is_none() || t1.logo_uri.as_deref() == Some(""));
+
+    // Upsert with logo_uri
+    let t2 = repo
+        .upsert(&token_addr, "TKN", "TKN", Some(18), Some("https://example.com/logo.png"))
+        .await
+        .unwrap();
+    assert_eq!(t2.logo_uri.as_deref(), Some("https://example.com/logo.png"));
+}
+
+/// Token decimals filter works correctly.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_token_filter_by_decimals(pool: PgPool) {
+    use common::repositories::token::{TokenFilter, TokenRepo};
+
+    let repo = TokenRepo { pool: &pool };
+
+    // Insert tokens with different decimals
+    repo.upsert(&addr(0xE1), "USDC", "USDC", Some(6), None).await.unwrap();
+    repo.upsert(&addr(0xE2), "WETH", "WETH", Some(18), None).await.unwrap();
+    repo.upsert(&addr(0xE3), "WBTC", "WBTC", Some(8), None).await.unwrap();
+    repo.upsert(&addr(0xE4), "NFT", "NFT", None, None).await.unwrap(); // ERC721
+
+    // Filter decimals=18
+    let filter = TokenFilter {
+        decimals: Some(18),
+        ..Default::default()
+    };
+    let results = repo.list_filtered(10, 0, &filter).await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].name, "WETH");
+
+    // Filter decimals_gt=6 → WETH(18) + WBTC(8) = 2
+    let filter = TokenFilter {
+        decimals_gt: Some(6),
+        ..Default::default()
+    };
+    let results = repo.list_filtered(10, 0, &filter).await.unwrap();
+    assert_eq!(results.len(), 2);
+
+    // Filter decimals_lt=10 → USDC(6) + WBTC(8) = 2
+    let filter = TokenFilter {
+        decimals_lt: Some(10),
+        ..Default::default()
+    };
+    let results = repo.list_filtered(10, 0, &filter).await.unwrap();
+    assert_eq!(results.len(), 2);
+}
+
+// ==========================================================================
+// Closing gaps — Already-executed propose (nonce collision)
+// ==========================================================================
+
+/// Proposing with same nonce as an executed tx should be blocked (at SQL level).
+/// This tests the query: WHERE safe=$1 AND nonce=$2 AND ethereum_tx_id IS NOT NULL.
+#[ignore = "requires PostgreSQL — run with docker-compose up -d"]
+#[sqlx::test(migrations = "../../migrations")]
+async fn test_nonce_collision_with_executed_tx(pool: PgPool) {
+    let safe = addr(0xAA);
+    insert_block(&pool, 1).await;
+    let eth_tx = hash(0x01);
+    insert_tx(&pool, &eth_tx, 1).await;
+    sqlx::query(
+        "INSERT INTO history_safecontract (address, ethereum_tx_id, created, banned)
+         VALUES ($1, $2, NOW(), FALSE) ON CONFLICT DO NOTHING",
+    )
+    .bind(&safe)
+    .bind(&eth_tx)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Insert an EXECUTED multisig tx at nonce=5
+    let executed_hash = hash(0xF1);
+    sqlx::query(
+        r#"INSERT INTO history_multisigtransaction (
+            safe_tx_hash, safe, proposer, ethereum_tx_id, "to", value, operation,
+            safe_tx_gas, base_gas, gas_price, nonce, failed, origin, trusted, created, modified
+        ) VALUES ($1, $2, $3, $4, $3, 0, 0, 0, 0, 0, 5, FALSE, '{}', TRUE, NOW(), NOW())"#,
+    )
+    .bind(&executed_hash)
+    .bind(&safe)
+    .bind(&addr(0xCC))
+    .bind(&eth_tx) // has ethereum_tx_id = executed
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Query: is there an executed tx at nonce=5?
+    let existing: Option<(Vec<u8>,)> = sqlx::query_as(
+        r#"
+        SELECT safe_tx_hash FROM history_multisigtransaction
+        WHERE safe = $1 AND nonce = $2 AND ethereum_tx_id IS NOT NULL
+        LIMIT 1
+        "#,
+    )
+    .bind(&safe)
+    .bind(BigDecimal::from(5))
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+
+    assert!(existing.is_some(), "Should find an executed tx at nonce=5");
+    assert_eq!(existing.unwrap().0, executed_hash);
+
+    // Query: is there an executed tx at nonce=6? (no)
+    let not_existing: Option<(Vec<u8>,)> = sqlx::query_as(
+        r#"
+        SELECT safe_tx_hash FROM history_multisigtransaction
+        WHERE safe = $1 AND nonce = $2 AND ethereum_tx_id IS NOT NULL
+        LIMIT 1
+        "#,
+    )
+    .bind(&safe)
+    .bind(BigDecimal::from(6))
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+
+    assert!(not_existing.is_none(), "No executed tx at nonce=6");
+
+    // A pending tx at nonce=5 (no ethereum_tx_id) should NOT block
+    let pending_hash = hash(0xF2);
+    sqlx::query(
+        r#"INSERT INTO history_multisigtransaction (
+            safe_tx_hash, safe, proposer, "to", value, operation,
+            safe_tx_gas, base_gas, gas_price, nonce, failed, origin, trusted, created, modified
+        ) VALUES ($1, $2, $3, $3, 0, 0, 0, 0, 0, 5, FALSE, '{}', TRUE, NOW(), NOW())"#,
+    )
+    .bind(&pending_hash)
+    .bind(&safe)
+    .bind(&addr(0xCC))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The nonce collision query should still return only the executed one
+    let check: Vec<(Vec<u8>,)> = sqlx::query_as(
+        r#"
+        SELECT safe_tx_hash FROM history_multisigtransaction
+        WHERE safe = $1 AND nonce = $2 AND ethereum_tx_id IS NOT NULL
+        "#,
+    )
+    .bind(&safe)
+    .bind(BigDecimal::from(5))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(check.len(), 1, "Only the executed tx should match");
+    assert_eq!(check[0].0, executed_hash);
+}
