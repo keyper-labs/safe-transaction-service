@@ -147,6 +147,8 @@ pub struct MultisigExecInfo {
     pub block_number: i32,
     pub executor: Option<Vec<u8>>,
     pub eth_gas_price: BigDecimal,
+    pub max_fee_per_gas: Option<BigDecimal>,
+    pub max_priority_fee_per_gas: Option<BigDecimal>,
     pub gas_used: Option<BigDecimal>,
 }
 
@@ -155,9 +157,10 @@ pub async fn load_exec_info(
     pool: &sqlx::PgPool,
     ethereum_tx_id: &[u8],
 ) -> Option<MultisigExecInfo> {
-    sqlx::query_as::<_, (DateTime<Utc>, i32, Option<Vec<u8>>, BigDecimal, Option<BigDecimal>)>(
+    sqlx::query_as::<_, (DateTime<Utc>, i32, Option<Vec<u8>>, BigDecimal, Option<BigDecimal>, Option<BigDecimal>, Option<BigDecimal>)>(
         r#"
-        SELECT eb.timestamp, eb.number, et._from, et.gas_price, et.gas_used
+        SELECT eb.timestamp, eb.number, et._from, et.gas_price,
+               et.max_fee_per_gas, et.max_priority_fee_per_gas, et.gas_used
         FROM history_ethereumtx et
         LEFT JOIN history_ethereumblock eb ON eb.number = et.block_id
         WHERE et.tx_hash = $1
@@ -168,11 +171,13 @@ pub async fn load_exec_info(
     .await
     .ok()
     .flatten()
-    .map(|(ts, num, from, gp, gu)| MultisigExecInfo {
+    .map(|(ts, num, from, gp, mfpg, mppg, gu)| MultisigExecInfo {
         execution_date: ts,
         block_number: num,
         executor: from,
         eth_gas_price: gp,
+        max_fee_per_gas: mfpg,
+        max_priority_fee_per_gas: mppg,
         gas_used: gu,
     })
 }
@@ -295,8 +300,8 @@ pub fn build_multisig_response(
         is_executed: tx.ethereum_tx_id.is_some(),
         is_successful: tx.failed.map(|f| !f),
         eth_gas_price: exec_info.map(|ei| ei.eth_gas_price.to_plain_string()),
-        max_fee_per_gas: None,
-        max_priority_fee_per_gas: None,
+        max_fee_per_gas: exec_info.and_then(|ei| ei.max_fee_per_gas.as_ref().map(|v| v.to_plain_string())),
+        max_priority_fee_per_gas: exec_info.and_then(|ei| ei.max_priority_fee_per_gas.as_ref().map(|v| v.to_plain_string())),
         gas_used: exec_info
             .and_then(|ei| ei.gas_used.as_ref())
             .and_then(|gu| gu.to_string().parse::<u64>().ok()),
