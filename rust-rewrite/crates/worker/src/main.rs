@@ -432,7 +432,7 @@ async fn main() -> anyhow::Result<()> {
                 sqlx::query_scalar(
                     r#"SELECT COUNT(DISTINCT etx.tx_hash) FROM history_ethereumtx etx
                        JOIN history_saferelevanttransaction srt ON srt.ethereum_tx_id = etx.tx_hash
-                       WHERE (etx._from = '\x0000000000000000000000000000000000000000' OR etx."to" IS NULL)
+                       WHERE (etx._from = '\x0000000000000000000000000000000000000000')
                          AND srt.safe = ANY($1)
                          AND ($2::int IS NULL OR etx.block_id >= $2)"#,
                 )
@@ -444,7 +444,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 sqlx::query_scalar(
                     r#"SELECT COUNT(*) FROM history_ethereumtx
-                       WHERE (_from = '\x0000000000000000000000000000000000000000' OR "to" IS NULL)
+                       WHERE (_from = '\x0000000000000000000000000000000000000000')
                          AND ($1::int IS NULL OR block_id >= $1)"#,
                 )
                 .bind(from_block)
@@ -464,7 +464,7 @@ async fn main() -> anyhow::Result<()> {
                     sqlx::query_scalar(
                         r#"SELECT DISTINCT etx.tx_hash FROM history_ethereumtx etx
                            JOIN history_saferelevanttransaction srt ON srt.ethereum_tx_id = etx.tx_hash
-                           WHERE (etx._from = '\x0000000000000000000000000000000000000000' OR etx."to" IS NULL)
+                           WHERE (etx._from = '\x0000000000000000000000000000000000000000')
                              AND srt.safe = ANY($1)
                              AND ($2::int IS NULL OR etx.block_id >= $2)
                            ORDER BY etx.tx_hash
@@ -479,7 +479,7 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     sqlx::query_scalar(
                         r#"SELECT tx_hash FROM history_ethereumtx
-                           WHERE (_from = '\x0000000000000000000000000000000000000000' OR "to" IS NULL)
+                           WHERE (_from = '\x0000000000000000000000000000000000000000')
                              AND ($1::int IS NULL OR block_id >= $1)
                            ORDER BY tx_hash
                            LIMIT $2"#,

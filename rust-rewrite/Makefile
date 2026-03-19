@@ -16,7 +16,9 @@ PARITY_REPORT := /tmp/parity_report.json
 CYCLE_LOG     := parity_cycles.log
 BUGS_DOC      := INDEXER_BUGS_AND_FIXES.md
 
-.PHONY: help build push ship parity cycle status logs-api logs-worker test check
+SAFE_ETH_RUST := ../../safe-eth-rust
+
+.PHONY: help build push ship parity cycle status logs-api logs-worker test check vendor
 
 help:
 	@echo "Development:"
@@ -46,15 +48,25 @@ test:
 check:
 	cargo check --workspace
 
+# ── Vendor external crates ──────────────────────────────────────────────────
+# Docker COPY does not follow symlinks, so we materialise the vendor directory
+# with real files before building the image.
+
+vendor:
+	@echo "═══ Vendoring safe-protocol from safe-eth-rust ═══"
+	rm -rf vendor/safe-protocol
+	mkdir -p vendor
+	cp -R $(SAFE_ETH_RUST)/crates/safe-protocol vendor/safe-protocol
+
 # ── Build & Deploy ───────────────────────────────────────────────────────────
 
-build:
+build: vendor
 	docker build --platform linux/amd64 -t $(IMAGE):$(TAG) -f Dockerfile .
 
 push:
 	docker push $(IMAGE):$(TAG)
 
-ship:
+ship: vendor
 	@echo "═══ Building image ═══"
 	docker build --platform linux/amd64 -t $(IMAGE):$(TAG) -f Dockerfile .
 	@echo ""

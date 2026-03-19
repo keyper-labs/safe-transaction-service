@@ -1,5 +1,6 @@
 references/
 target/
+vendor/
 backups/
 scripts/log-analysis/output/
 scripts/parity_history/

@@ -101,9 +101,11 @@ pub async fn find_known_tx_hashes(
         .iter()
         .map(|h| hex_to_bytes_or_default(h, 32))
         .collect();
+    // A tx is "known" (fully enriched) if _from is not the zero-address.
+    // We don't check "to" because contract creation txs have to=NULL legitimately.
     let rows: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT tx_hash FROM history_ethereumtx WHERE tx_hash = ANY($1) \
-         AND _from != '\\x0000000000000000000000000000000000000000' AND \"to\" IS NOT NULL",
+         AND _from != '\\x0000000000000000000000000000000000000000'",
     )
     .bind(&hash_bytes)
     .fetch_all(pool)

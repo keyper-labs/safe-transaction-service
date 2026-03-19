@@ -5,16 +5,17 @@ WORKDIR /app
 # Copy workspace manifests first (for layer caching)
 COPY Cargo.toml Cargo.lock ./
 COPY crates/common/Cargo.toml crates/common/Cargo.toml
-COPY crates/safe-protocol/Cargo.toml crates/safe-protocol/Cargo.toml
 COPY crates/indexer/Cargo.toml crates/indexer/Cargo.toml
 COPY crates/api/Cargo.toml crates/api/Cargo.toml
 COPY crates/worker/Cargo.toml crates/worker/Cargo.toml
+# External crate vendored at build time (see Makefile vendor target)
+COPY vendor/safe-protocol/Cargo.toml vendor/safe-protocol/Cargo.toml
 
 # Stub sources for dependency caching (no brace expansion — /bin/sh)
-RUN mkdir -p crates/common/src crates/safe-protocol/src crates/indexer/src crates/api/src crates/worker/src && \
+RUN mkdir -p crates/common/src crates/indexer/src crates/api/src crates/worker/src vendor/safe-protocol/src && \
     printf 'fn main() {}' > crates/api/src/main.rs && \
     printf 'fn main() {}' > crates/worker/src/main.rs && \
-    touch crates/common/src/lib.rs crates/safe-protocol/src/lib.rs crates/indexer/src/lib.rs
+    touch crates/common/src/lib.rs crates/indexer/src/lib.rs vendor/safe-protocol/src/lib.rs
 
 RUN cargo fetch
 
