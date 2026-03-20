@@ -89,5 +89,5 @@ dotenvy = "0.15"
 
 # ─── Internal crates ──────────────────────────────────────────────────────────
 common        = { path = "crates/common" }
-safe-protocol = { path = "vendor/safe-protocol" }
+safe-protocol = { git = "ssh://git@github.com/keyper-labs/safe-eth-rs", branch = "main" }
 indexer       = { path = "crates/indexer" }

@@ -17,6 +17,10 @@ RUN mkdir -p crates/common/src crates/indexer/src crates/api/src crates/worker/s
     printf 'fn main() {}' > crates/worker/src/main.rs && \
     touch crates/common/src/lib.rs crates/indexer/src/lib.rs vendor/safe-protocol/src/lib.rs
 
+# Override git dependency with vendored path for Docker builds
+# (avoids needing git/network access during cargo fetch)
+RUN mkdir -p .cargo && printf '[patch."ssh://git@github.com/keyper-labs/safe-eth-rs"]\nsafe-protocol = { path = "vendor/safe-protocol" }\n' > .cargo/config.toml
+
 RUN cargo fetch
 
 # Copy real sources and build both binaries

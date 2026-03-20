@@ -53,10 +53,20 @@ check:
 # with real files before building the image.
 
 vendor:
-	@echo "═══ Vendoring safe-protocol from safe-eth-rust ═══"
+	@echo "═══ Vendoring safe-protocol from GitHub ═══"
 	rm -rf vendor/safe-protocol
 	mkdir -p vendor
-	cp -R $(SAFE_ETH_RUST)/crates/safe-protocol vendor/safe-protocol
+	@if [ -d "$(SAFE_ETH_RUST)/crates/safe-protocol" ]; then \
+		echo "  Using local safe-eth-rust at $(SAFE_ETH_RUST)"; \
+		cp -R $(SAFE_ETH_RUST)/crates/safe-protocol vendor/safe-protocol; \
+	else \
+		echo "  Cloning from GitHub..."; \
+		git clone --depth 1 --filter=blob:none --sparse \
+			https://github.com/keyper-labs/safe-eth-rs.git /tmp/safe-eth-rs-vendor 2>/dev/null || true; \
+		cd /tmp/safe-eth-rs-vendor && git sparse-checkout set crates/safe-protocol; \
+		cp -R /tmp/safe-eth-rs-vendor/crates/safe-protocol vendor/safe-protocol; \
+		rm -rf /tmp/safe-eth-rs-vendor; \
+	fi
 
 # ── Build & Deploy ───────────────────────────────────────────────────────────
 

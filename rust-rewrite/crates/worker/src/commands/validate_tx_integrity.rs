@@ -4,6 +4,8 @@
 //! 1. Recalculates `safe_tx_hash` using EIP-712 and compares with stored hash
 //! 2. Validates each `MultisigConfirmation` signature matches its claimed owner
 
+use std::str::FromStr;
+
 use anyhow::Context;
 use sqlx::PgPool;
 

@@ -5,6 +5,9 @@
 # To override for a specific run, just set the env var explicitly:
 #   DATABASE_URL=postgres://... cargo test ...
 
+[net]
+git-fetch-with-cli = true
+
 [env]
 DATABASE_URL    = "postgres://postgres:postgres@localhost:5433/safe_tx_test"
 REDIS_URL       = "redis://localhost:6380"
