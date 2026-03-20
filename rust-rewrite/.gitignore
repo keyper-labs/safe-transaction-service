@@ -2,8 +2,14 @@ references/
 target/
 vendor/
 backups/
+scripts/.env
+scripts/__pycache__/
 scripts/log-analysis/output/
 scripts/parity_history/
+scripts/parity_run*.json
+scripts/parity_debug*.json
+scripts/parity_baseline*.json
+scripts/sonic_baseline*.json
 
 # K8s configmaps with secrets (passwords, tokens)
 k8s/env-configmap.yaml

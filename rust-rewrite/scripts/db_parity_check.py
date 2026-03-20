@@ -26,13 +26,33 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
+import os
+from pathlib import Path
+
 import psycopg2
 import psycopg2.extras
 
-# ── Defaults ──────────────────────────────────────────────────────────────────
+# ── Load .env from scripts/ directory ─────────────────────────────────────────
 
-PYTHON_DSN = "postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@104.199.5.23:5432/postgres_sonic_migration"
-RUST_DSN = "postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@34.38.61.238:5432/sonic_rust"
+def _load_dotenv():
+    """Load key=value pairs from scripts/.env (same directory as this file)."""
+    env_path = Path(__file__).parent / ".env"
+    if not env_path.exists():
+        return
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line:
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip())
+
+_load_dotenv()
+
+# ── Defaults (from .env or fallback) ─────────────────────────────────────────
+
+PYTHON_DSN = os.environ.get("PYTHON_DSN", "")
+RUST_DSN = os.environ.get("RUST_DSN", "")
 
 # ── ANSI colours ──────────────────────────────────────────────────────────────
 

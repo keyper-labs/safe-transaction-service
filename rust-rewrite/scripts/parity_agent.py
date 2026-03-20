@@ -48,17 +48,29 @@ from typing import Any
 
 import requests
 
-# ── Defaults ──────────────────────────────────────────────────────────────────
+# ── Load .env from scripts/ directory ─────────────────────────────────────────
 
-PYTHON_BASE = "https://prod.sonic.keypersafe.xyz"
-RUST_BASE = "https://prod.sonic-test-rust.keypersafe.xyz"
+def _load_dotenv():
+    """Load key=value pairs from scripts/.env (same directory as this file)."""
+    env_path = Path(__file__).parent / ".env"
+    if not env_path.exists():
+        return
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line:
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip())
 
-# DB defaults — two Rust namespaces exist:
-#   sonic-test-rust: postgres://postgres:1BHpJj3wBoDJxDx5UietSYr5lpPfUWtX@10.73.176.189:5432/postgres_sonic-test-rust  (VPC only)
-#   sonic-rust:      postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@10.73.176.184:5432/sonic_rust                (VPC only)
-# External IPs (Google Cloud SQL proxies) for local access:
-PYTHON_DSN = "postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@104.199.5.23:5432/postgres_sonic_migration"
-RUST_DSN = "postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@34.38.61.238:5432/sonic_rust"
+_load_dotenv()
+
+# ── Defaults (from .env or fallback) ─────────────────────────────────────────
+
+PYTHON_BASE = os.environ.get("PYTHON_BASE_URL", "https://prod.sonic.keypersafe.xyz")
+RUST_BASE = os.environ.get("RUST_BASE_URL", "https://prod.sonic-test-rust.keypersafe.xyz")
+PYTHON_DSN = os.environ.get("PYTHON_DSN", "")
+RUST_DSN = os.environ.get("RUST_DSN", "")
 
 CANDIDATE_SAFES = [
     "0x023C5829E59525A4744AB55F975cFc2747c8106f",
