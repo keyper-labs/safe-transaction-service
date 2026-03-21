@@ -84,7 +84,7 @@ docker compose -f docker-compose.yml up
 
 ## Configuration
 
-Configuration is via environment variables. Copy `.env.example` to `.env` and edit as needed.
+Configuration is via environment variables. Copy `.env.example` to `.env` and edit as needed. See [`.env.example`](.env.example) for the complete list with defaults and descriptions. The most common variables are listed below.
 
 ### Core
 
