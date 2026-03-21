@@ -3,6 +3,27 @@ use bigdecimal::BigDecimal;
 
 use crate::errors::AppError;
 
+/// Saturating conversion from `u64` to `i32`.
+///
+/// Block numbers on some chains can exceed `i32::MAX` (2.1 billion).
+/// The PostgreSQL `history_ethereumblock.number` column is `INTEGER` (i32),
+/// so this cast is necessary — but a bare `as i32` wraps silently.
+/// This function clamps to `i32::MAX` instead, which is detectable and
+/// avoids negative block numbers appearing in the database.
+#[inline]
+pub fn saturating_i32(v: u64) -> i32 {
+    i32::try_from(v).unwrap_or(i32::MAX)
+}
+
+/// Saturating conversion from `i64` to `i32`.
+///
+/// Same rationale as [`saturating_i32`] but for values already stored as `i64`
+/// (e.g. block numbers read from one SQL query and bound into another).
+#[inline]
+pub fn saturating_i32_from_i64(v: i64) -> i32 {
+    i32::try_from(v).unwrap_or(if v >= 0 { i32::MAX } else { i32::MIN })
+}
+
 /// Convert an Ethereum address to raw 20-byte representation (for PostgreSQL bytea storage).
 pub fn address_to_bytes(addr: Address) -> Vec<u8> {
     addr.as_slice().to_vec()
@@ -247,5 +268,46 @@ mod tests {
         // Verify it roundtrips
         let recovered = bigdecimal_to_u256(&bd).unwrap();
         assert_eq!(U256::MAX, recovered);
+    }
+
+    // ── saturating_i32 tests ──
+
+    #[test]
+    fn saturating_i32_normal_values() {
+        assert_eq!(saturating_i32(0), 0);
+        assert_eq!(saturating_i32(1), 1);
+        assert_eq!(saturating_i32(1_000_000), 1_000_000);
+    }
+
+    #[test]
+    fn saturating_i32_at_boundary() {
+        assert_eq!(saturating_i32(i32::MAX as u64), i32::MAX);
+        assert_eq!(saturating_i32(i32::MAX as u64 + 1), i32::MAX);
+    }
+
+    #[test]
+    fn saturating_i32_large_block_number() {
+        // A chain with >2.1 billion blocks should clamp, not wrap to negative.
+        assert_eq!(saturating_i32(3_000_000_000), i32::MAX);
+        assert_eq!(saturating_i32(u64::MAX), i32::MAX);
+    }
+
+    #[test]
+    fn saturating_i32_from_i64_normal() {
+        assert_eq!(saturating_i32_from_i64(0), 0);
+        assert_eq!(saturating_i32_from_i64(42), 42);
+        assert_eq!(saturating_i32_from_i64(-1), -1);
+    }
+
+    #[test]
+    fn saturating_i32_from_i64_overflow() {
+        assert_eq!(saturating_i32_from_i64(i64::MAX), i32::MAX);
+        assert_eq!(saturating_i32_from_i64(i32::MAX as i64 + 1), i32::MAX);
+    }
+
+    #[test]
+    fn saturating_i32_from_i64_underflow() {
+        assert_eq!(saturating_i32_from_i64(i64::MIN), i32::MIN);
+        assert_eq!(saturating_i32_from_i64(i32::MIN as i64 - 1), i32::MIN);
     }
 }

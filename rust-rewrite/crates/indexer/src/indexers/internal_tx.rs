@@ -5,6 +5,7 @@ use sqlx::types::BigDecimal;
 use tracing::{debug, info, warn};
 
 use common::events::{EventPublisher, SafeEvent};
+use common::types::saturating_i32;
 
 use crate::{
     block_range::BlockRangeConfig,
@@ -325,7 +326,7 @@ impl InternalTxIndexer {
         )
         .bind(&tx_hash_bytes)
         .bind(timestamp)
-        .bind(block_number as i32)
+        .bind(saturating_i32(block_number))
         .bind(from_bytes.as_deref())
         .bind(&gas)
         .bind(data.as_deref())
@@ -462,7 +463,7 @@ impl InternalTxIndexer {
         sqlx::query(
             "UPDATE history_safemastercopy SET tx_block_number = $1 WHERE tx_block_number < $1",
         )
-        .bind(to_block as i32)
+        .bind(saturating_i32(to_block))
         .execute(&self.pool)
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
@@ -513,7 +514,7 @@ impl InternalTxIndexer {
                    OR history_ethereumblock.timestamp > EXCLUDED.timestamp
             "#,
         )
-        .bind(block_num as i32)
+        .bind(saturating_i32(block_num))
         .bind(gas_limit)
         .bind(gas_used)
         .bind(ts)
@@ -538,7 +539,7 @@ impl InternalTxIndexer {
         let to_bytes: Option<Vec<u8>> = tx.to.as_deref().map(|s| hex_to_bytes_fixed(s, 20));
         let data_bytes = hex_to_bytes(&tx.input);
         let tx_block = i32::from_str_radix(tx.block_number.trim_start_matches("0x"), 16)
-            .unwrap_or(block_num as i32);
+            .unwrap_or(saturating_i32(block_num));
         let gas = hex_to_bigdecimal(&tx.gas);
         let nonce = hex_to_bigdecimal(&tx.nonce);
         let value = hex_to_bigdecimal(&tx.value);
@@ -614,7 +615,7 @@ impl InternalTxIndexer {
         let ts: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
             "SELECT timestamp FROM history_ethereumblock WHERE number = $1",
         )
-        .bind(block_num as i32)
+        .bind(saturating_i32(block_num))
         .fetch_optional(&self.pool)
         .await
         .ok()

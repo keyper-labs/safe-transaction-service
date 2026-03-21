@@ -1,5 +1,7 @@
 use sqlx::PgPool;
 
+use crate::types::saturating_i32_from_i64;
+
 /// Repository for shard-aware indexing status queries on `history_indexingstatus`.
 ///
 /// Each row tracks the last scanned block for a given `(indexing_type, shard_id)` pair.
@@ -26,7 +28,7 @@ impl<'a> IndexingStatusRepo<'a> {
              WHERE indexing_type = $1 AND shard_id = $2",
         )
         .bind(indexing_type)
-        .bind(shard_id as i32)
+        .bind(saturating_i32_from_i64(shard_id))
         .fetch_optional(self.pool)
         .await?;
         Ok(block.map(|b| b as i64))
@@ -48,7 +50,7 @@ impl<'a> IndexingStatusRepo<'a> {
              WHERE indexing_type = $1 AND shard_id = $2 FOR UPDATE",
         )
         .bind(indexing_type)
-        .bind(shard_id as i32)
+        .bind(saturating_i32_from_i64(shard_id))
         .fetch_optional(executor)
         .await?;
         Ok(block.map(|b| b as i64))
@@ -69,8 +71,8 @@ impl<'a> IndexingStatusRepo<'a> {
              ON CONFLICT (indexing_type, shard_id) DO UPDATE SET block_number = $3",
         )
         .bind(indexing_type)
-        .bind(shard_id as i32)
-        .bind(block_number as i32)
+        .bind(saturating_i32_from_i64(shard_id))
+        .bind(saturating_i32_from_i64(block_number))
         .execute(self.pool)
         .await?;
         Ok(())
@@ -95,8 +97,8 @@ impl<'a> IndexingStatusRepo<'a> {
              ON CONFLICT (indexing_type, shard_id) DO UPDATE SET block_number = $3",
         )
         .bind(indexing_type)
-        .bind(shard_id as i32)
-        .bind(block_number as i32)
+        .bind(saturating_i32_from_i64(shard_id))
+        .bind(saturating_i32_from_i64(block_number))
         .execute(executor)
         .await?;
         Ok(())
@@ -116,9 +118,9 @@ impl<'a> IndexingStatusRepo<'a> {
             "UPDATE history_indexingstatus SET block_number = $1 \
              WHERE indexing_type = $2 AND shard_id = $3 AND block_number > $1",
         )
-        .bind(block_number as i32)
+        .bind(saturating_i32_from_i64(block_number))
         .bind(indexing_type)
-        .bind(shard_id as i32)
+        .bind(saturating_i32_from_i64(shard_id))
         .execute(self.pool)
         .await?;
         Ok(result.rows_affected())
@@ -139,7 +141,7 @@ impl<'a> IndexingStatusRepo<'a> {
              ORDER BY block_number ASC LIMIT 1",
         )
         .bind(indexing_type)
-        .bind(exclude_shard_id as i32)
+        .bind(saturating_i32_from_i64(exclude_shard_id))
         .fetch_optional(self.pool)
         .await?;
         Ok(row.map(|(s, b)| (s as i64, b as i64)))
@@ -159,7 +161,7 @@ impl<'a> IndexingStatusRepo<'a> {
             "UPDATE history_indexingstatus SET block_number = $1 \
              WHERE block_number > $1",
         )
-        .bind(block_number as i32)
+        .bind(saturating_i32_from_i64(block_number))
         .execute(executor)
         .await?;
         Ok(result.rows_affected())

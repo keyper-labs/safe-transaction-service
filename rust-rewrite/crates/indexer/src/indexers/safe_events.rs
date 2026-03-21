@@ -7,6 +7,7 @@ use sqlx::types::BigDecimal;
 use tracing::debug;
 
 use common::events::{EventPublisher, SafeEvent};
+use common::types::saturating_i32;
 
 use crate::{
     block_range::BlockRangeConfig,
@@ -533,7 +534,7 @@ impl SafeEventsIndexer {
         let block_hash_bytes = hex_to_bytes(&log.block_hash).unwrap_or_default();
         let parent_hash_placeholder = {
             let mut ph = vec![0u8; 32];
-            let bn_bytes = (block_number as i32).to_be_bytes();
+            let bn_bytes = saturating_i32(block_number).to_be_bytes();
             ph[..4].copy_from_slice(&bn_bytes);
             ph
         };
@@ -544,7 +545,7 @@ impl SafeEventsIndexer {
                 SET timestamp = EXCLUDED.timestamp
                 WHERE history_ethereumblock.timestamp > EXCLUDED.timestamp",
         )
-        .bind(block_number as i32)
+        .bind(saturating_i32(block_number))
         .bind(block_timestamp)
         .bind(&block_hash_bytes)
         .bind(&parent_hash_placeholder)
@@ -655,13 +656,13 @@ struct ParsedLog {
 
 impl ParsedLog {
     fn from_log(log: &EthLog) -> Self {
-        let block_number = crate::provider::parse_hex_u64(&log.block_number).unwrap_or(0) as i32;
+        let block_number = saturating_i32(crate::provider::parse_hex_u64(&log.block_number).unwrap_or(0));
         let tx_hash_bytes = hex_to_bytes(&log.transaction_hash).unwrap_or_default();
         let safe_addr_bytes = hex_to_bytes(&log.address).unwrap_or_default();
         let block_hash_bytes = hex_to_bytes(&log.block_hash).unwrap_or_default();
         let log_index = crate::provider::parse_hex_u64(&log.log_index).unwrap_or(0);
         let trace_address = log_index.to_string();
-        let transaction_index = crate::provider::parse_hex_u64(&log.transaction_index).unwrap_or(0) as i32;
+        let transaction_index = saturating_i32(crate::provider::parse_hex_u64(&log.transaction_index).unwrap_or(0));
         Self {
             block_number,
             tx_hash_bytes,

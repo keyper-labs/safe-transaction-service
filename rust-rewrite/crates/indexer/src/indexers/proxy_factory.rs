@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use common::types::saturating_i32;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -139,7 +140,7 @@ impl ProxyFactoryIndexer {
                                    OR history_ethereumblock.timestamp > EXCLUDED.timestamp
                             "#,
                         )
-                        .bind(block_num as i32)
+                        .bind(saturating_i32(block_num))
                         .bind(gas_limit)
                         .bind(gas_used)
                         .bind(ts)
@@ -169,7 +170,7 @@ impl ProxyFactoryIndexer {
                         let data_bytes    = hex_to_raw_bytes(&tx.input);
                         let tx_block      = i32::from_str_radix(
                             tx.block_number.trim_start_matches("0x"), 16
-                        ).unwrap_or(block_num as i32);
+                        ).unwrap_or(saturating_i32(block_num));
                         let gas           = hex_to_bigdecimal(&tx.gas);
                         let nonce         = hex_to_bigdecimal(&tx.nonce);
                         let value         = hex_to_bigdecimal(&tx.value);

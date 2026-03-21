@@ -3,6 +3,8 @@ use std::sync::Arc;
 use sqlx::PgPool;
 use tracing::{debug, info, warn};
 
+use common::types::saturating_i32;
+
 use crate::errors::IndexerError;
 use crate::provider::RpcClient;
 
@@ -49,7 +51,7 @@ impl ReorgService {
             "UPDATE history_ethereumblock SET confirmed = true \
              WHERE confirmed = false AND number <= $1",
         )
-        .bind(confirmation_block as i32)
+        .bind(saturating_i32(confirmation_block))
         .execute(&self.pool)
         .await
         .map_err(|e| IndexerError::Database(e.into()))?;
@@ -143,8 +145,8 @@ impl ReorgService {
     /// Returns the total number of rows updated (excluding deleted blocks).
     pub async fn recover_from_reorg(&self, reorg_block_number: u64) -> Result<u64, IndexerError> {
         let safe_block = reorg_block_number.saturating_sub(self.eth_reorg_rewind_blocks);
-        let safe_block_i32 = safe_block as i32;
-        let reorg_block_i32 = reorg_block_number as i32;
+        let safe_block_i32 = saturating_i32(safe_block);
+        let reorg_block_i32 = saturating_i32(reorg_block_number);
 
         let mut tx = self
             .pool

@@ -12,6 +12,7 @@ use crate::{
     address::{parse_address, require_address, to_checksum_hex},
     auth::{delete_request_eip712_hash, recover_signer},
     errors::{code_error, ApiError},
+    pagination::LimitOffset,
     routes::multisig_txs::{
         build_multisig_response, load_confirmations_required, load_exec_info,
         ConfirmationResponse, MultisigTxFilters, MultisigTxResponse,
@@ -338,8 +339,7 @@ pub async fn list_multisig_txs_v2(
         }
     }
 
-    let limit = filters.limit.unwrap_or(100).min(200).max(1);
-    let offset = filters.offset.unwrap_or(0).max(0);
+    let pagination = LimitOffset::new(filters.limit, filters.offset);
 
     // Ordering is lenient: unknown fields are silently dropped (Django DRF behaviour).
 
@@ -347,7 +347,7 @@ pub async fn list_multisig_txs_v2(
 
     let tx_repo = MultisigTransactionRepo { pool: &state.db };
     let (count, txs) = match tx_repo
-        .list_for_safe_filtered(&addr_bytes, &query_filter, limit, offset)
+        .list_for_safe_filtered(&addr_bytes, &query_filter, pagination.limit, pagination.offset)
         .await
     {
         Ok(r) => r,
@@ -387,7 +387,7 @@ pub async fn list_multisig_txs_v2(
     }
 
     let base_url = format!("/api/v2/safes/{}/multisig-transactions/", address);
-    let page = MultisigTxPageV2::new(count, count_unique_nonce, results, limit, offset, &base_url);
+    let page = MultisigTxPageV2::new(count, count_unique_nonce, results, pagination.limit, pagination.offset, &base_url);
 
     // Store in view cache
     if let Some(ref vc) = state.view_cache {
@@ -679,14 +679,13 @@ pub async fn all_transactions_v2(
     }
 
     // SmallPagination: max 100, default 20
-    let limit = params.limit.unwrap_or(20).min(100).max(1);
-    let offset = params.offset.unwrap_or(0).max(0);
+    let pagination = LimitOffset::small(params.limit, params.offset);
 
     let srt_repo =
         common::repositories::safe_relevant_transaction::SafeRelevantTransactionRepo {
             pool: &state.db,
         };
-    let (count, page_items) = match srt_repo.list_for_safe(&addr_bytes, limit, offset).await {
+    let (count, page_items) = match srt_repo.list_for_safe(&addr_bytes, pagination.limit, pagination.offset).await {
         Ok(r) => r,
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
@@ -856,7 +855,7 @@ pub async fn all_transactions_v2(
     }
 
     let base_url = format!("/api/v2/safes/{address}/all-transactions/");
-    let page = crate::pagination::Page::new(count, results, limit, offset, &base_url);
+    let page = crate::pagination::Page::new(count, results, pagination.limit, pagination.offset, &base_url);
     (StatusCode::OK, Json(page)).into_response()
 }
 

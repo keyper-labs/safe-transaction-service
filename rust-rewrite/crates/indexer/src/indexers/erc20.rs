@@ -5,6 +5,7 @@ use sqlx::types::BigDecimal;
 use tracing::{debug, info, warn};
 
 use common::events::{EventPublisher, SafeEvent};
+use common::types::saturating_i32;
 
 use crate::{
     block_range::BlockRangeConfig,
@@ -276,8 +277,8 @@ impl Erc20EventsIndexer {
         let mut skipped_missing_tx = 0usize;
         for log in &relevant_logs {
             let block_num = parse_hex_u64(&log.block_number).unwrap_or(0);
-            let block_num_i32 = block_num as i32;
-            let log_index = parse_hex_u64(&log.log_index).unwrap_or(0) as i32;
+            let block_num_i32 = saturating_i32(block_num);
+            let log_index = saturating_i32(parse_hex_u64(&log.log_index).unwrap_or(0));
 
             let tx_hash_bytes = hex_to_bytes_or_default(&log.transaction_hash, 32);
 
@@ -487,7 +488,7 @@ impl Erc20EventsIndexer {
             ON CONFLICT (indexing_type) DO UPDATE SET block_number = $1
             "#,
         )
-        .bind((block_number + 1) as i32) // Python stores to_block + 1
+        .bind(saturating_i32(block_number + 1)) // Python stores to_block + 1
         .execute(&self.pool)
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
@@ -502,7 +503,7 @@ impl Erc20EventsIndexer {
         if block_numbers.is_empty() {
             return Ok(HashSet::new());
         }
-        let nums_i32: Vec<i32> = block_numbers.iter().map(|&n| n as i32).collect();
+        let nums_i32: Vec<i32> = block_numbers.iter().map(|&n| saturating_i32(n)).collect();
         let rows: Vec<i32> = sqlx::query_scalar(
             "SELECT number FROM history_ethereumblock WHERE number = ANY($1)",
         )
@@ -574,7 +575,7 @@ impl Erc20EventsIndexer {
                    OR history_ethereumblock.timestamp > EXCLUDED.timestamp
             "#,
         )
-        .bind(block_num as i32)
+        .bind(saturating_i32(block_num))
         .bind(gas_limit)
         .bind(gas_used)
         .bind(ts)
@@ -679,7 +680,7 @@ impl Erc20EventsIndexer {
         let ts: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
             "SELECT timestamp FROM history_ethereumblock WHERE number = $1",
         )
-        .bind(block_num as i32)
+        .bind(saturating_i32(block_num))
         .fetch_optional(&self.pool)
         .await
         .ok()

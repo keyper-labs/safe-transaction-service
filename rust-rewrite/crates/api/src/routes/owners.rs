@@ -10,7 +10,7 @@ use crate::{
     address::{parse_address, require_address, to_checksum_hex},
     auth::{personal_sign_hash, recover_signer},
     errors::{code_error, ApiError},
-    pagination::Page,
+    pagination::{LimitOffset, Page},
     state::AppState,
 };
 use common::events::SafeEvent;
@@ -91,6 +91,7 @@ pub async fn safes_by_module(
 
 // ── Delegates ────────────────────────────────────────────────────────────────
 
+/// Shared between v1 (`/api/v1/delegates/`) and v2 (`/api/v2/delegates/`).
 #[derive(Deserialize)]
 pub struct DelegateFilters {
     pub safe: Option<String>,
@@ -101,6 +102,7 @@ pub struct DelegateFilters {
     pub offset: Option<i64>,
 }
 
+/// Shared between v1 (`/api/v1/delegates/`) and v2 (`/api/v2/delegates/`).
 #[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegateResponse {
@@ -161,8 +163,7 @@ pub async fn list_delegates(
             .into_response();
     }
 
-    let limit = filters.limit.unwrap_or(100).min(200).max(1);
-    let offset = filters.offset.unwrap_or(0).max(0);
+    let pagination = LimitOffset::new(filters.limit, filters.offset);
 
     let repo = DelegateRepo { pool: &state.db };
     let delegates = match repo
@@ -191,10 +192,12 @@ pub async fn list_delegates(
         .collect();
 
     let base_url = "/api/v1/delegates/";
-    let page = Page::new(count, results, limit, offset, base_url);
+    let page = Page::new(count, results, pagination.limit, pagination.offset, base_url);
     (StatusCode::OK, Json(page)).into_response()
 }
 
+/// v1-only: does NOT have `expiry_date` (v2 `CreateDelegateBody` in
+/// `v2_delegates.rs` adds it). Also uses personal_sign auth, not EIP-712.
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateDelegateBody {
@@ -357,6 +360,8 @@ pub async fn create_delegate(
     }
 }
 
+/// Shared between v1 (`/api/v1/delegates/{delegate_address}/`) and v2
+/// (`/api/v2/delegates/{delegate_address}/`).
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteDelegateBody {

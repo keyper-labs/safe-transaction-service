@@ -57,6 +57,9 @@ pub struct PageBalanceResponse {
 
 // ── Query params ────────────────────────────────────────────────────────────
 
+/// v2 balance query params: differs from v1 `BalanceQueryParams` in `safes.rs`
+/// because v2 uses `Option<bool>` (serde deserializes `?trusted=true` directly)
+/// instead of `Option<String>`, and adds `limit`/`offset` pagination fields.
 #[derive(Debug, Deserialize)]
 pub struct BalanceQueryParams {
     pub trusted: Option<bool>,

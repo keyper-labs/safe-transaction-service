@@ -10,6 +10,7 @@ use common::config::AppConfig;
 use common::events::EventPublisher;
 use common::lock::{DistributedLock, sharded_lock_name};
 use common::repositories::indexing_status::IndexingStatusRepo;
+use common::types::saturating_i32;
 use indexer::block_range::{AdaptiveThresholds, BlockRangeConfig, sharded_redis_key, helper_redis_key, load_helper_cursor, save_helper_cursor};
 use indexer::cache::{BlockTimestampCache, ProcessedLogCache, SafeAddressCache};
 use indexer::indexers::erc20::Erc20EventsIndexer;
@@ -415,7 +416,7 @@ pub async fn index_safe_events(
                 "UPDATE history_safemastercopy SET tx_block_number = $1 \
                  WHERE l2 = true AND tx_block_number < $1",
             )
-            .bind((to + 1) as i32)
+            .bind(saturating_i32(to + 1))
             .execute(&mut *tx)
             .await
             .map_err(|e| format!("failed to update master copy tx_block_number: {e}"))?;
@@ -710,7 +711,7 @@ pub async fn index_new_proxies(
             sqlx::query(
                 "UPDATE history_proxyfactory SET tx_block_number = $1 WHERE tx_block_number < $1",
             )
-            .bind(to as i32)
+            .bind(saturating_i32(to))
             .execute(&state.pool)
             .await
             .map_err(|e| format!("failed to update proxy factory scan progress: {e}"))?;
@@ -1031,7 +1032,7 @@ pub async fn reindex_mastercopies_last_hours(
         let pf_result = sqlx::query(
             "UPDATE history_proxyfactory SET tx_block_number = $1 WHERE tx_block_number > $1",
         )
-        .bind(reindex_block as i32)
+        .bind(saturating_i32(reindex_block))
         .execute(&state.pool)
         .await
         .map_err(|e| format!("failed to reset proxy factory: {e}"))?;
@@ -1040,7 +1041,7 @@ pub async fn reindex_mastercopies_last_hours(
         let mc_result = sqlx::query(
             "UPDATE history_safemastercopy SET tx_block_number = $1 WHERE tx_block_number > $1",
         )
-        .bind(reindex_block as i32)
+        .bind(saturating_i32(reindex_block))
         .execute(&state.pool)
         .await
         .map_err(|e| format!("failed to reset master copies: {e}"))?;
@@ -1119,7 +1120,7 @@ pub async fn reindex_master_copies(
     sqlx::query(
         "UPDATE history_proxyfactory SET tx_block_number = $1 WHERE tx_block_number > $1",
     )
-    .bind(job.from_block as i32)
+    .bind(saturating_i32(job.from_block))
     .execute(&state.pool)
     .await
     .map_err(|e| format!("failed to reset proxy factory: {e}"))?;
@@ -1128,7 +1129,7 @@ pub async fn reindex_master_copies(
     sqlx::query(
         "UPDATE history_safemastercopy SET tx_block_number = $1 WHERE tx_block_number > $1",
     )
-    .bind(job.from_block as i32)
+    .bind(saturating_i32(job.from_block))
     .execute(&state.pool)
     .await
     .map_err(|e| format!("failed to reset master copies: {e}"))?;

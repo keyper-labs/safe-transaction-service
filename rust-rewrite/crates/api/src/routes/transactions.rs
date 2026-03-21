@@ -405,8 +405,7 @@ pub async fn list_transfers(
         }
     }
 
-    let limit = filters.limit.unwrap_or(100).min(200).max(1);
-    let offset = filters.offset.unwrap_or(0).max(0);
+    let pagination = LimitOffset::new(filters.limit, filters.offset);
 
     let repo = TransferRepo { pool: &state.db };
 
@@ -414,7 +413,7 @@ pub async fn list_transfers(
     let (count, rows) = if filters.has_sql_filters() {
         // Use the filtered SQL path (NULL-coalescing) only when real SQL filters exist
         let query_filter = filters.to_query_filter();
-        match repo.list_for_safe_filtered(&addr_bytes, &query_filter, limit, offset, per_type_limit).await {
+        match repo.list_for_safe_filtered(&addr_bytes, &query_filter, pagination.limit, pagination.offset, per_type_limit).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
@@ -425,7 +424,7 @@ pub async fn list_transfers(
         } else {
             None
         };
-        match repo.list_for_safe(&addr_bytes, limit, offset, per_type_limit, type_filter.as_ref()).await {
+        match repo.list_for_safe(&addr_bytes, pagination.limit, pagination.offset, per_type_limit, type_filter.as_ref()).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
@@ -441,7 +440,7 @@ pub async fn list_transfers(
         })
         .collect();
     let base_url = format!("/api/v1/safes/{address}/transfers/");
-    let page = Page::new(count, results, limit, offset, &base_url);
+    let page = Page::new(count, results, pagination.limit, pagination.offset, &base_url);
 
     // Store in view cache
     if let Some(ref vc) = state.view_cache {
@@ -496,15 +495,14 @@ pub async fn list_incoming_transfers(
         Err(r) => return r,
     };
 
-    let limit = filters.limit.unwrap_or(100).min(200).max(1);
-    let offset = filters.offset.unwrap_or(0).max(0);
+    let pagination = LimitOffset::new(filters.limit, filters.offset);
 
     let repo = TransferRepo { pool: &state.db };
     let per_type_limit = state.config.tx_service_all_txs_endpoint_limit_transfers;
 
     let (count, rows) = if filters.has_sql_filters() {
         let query_filter = filters.to_query_filter();
-        match repo.incoming_for_safe_filtered(&addr_bytes, &query_filter, limit, offset, per_type_limit).await {
+        match repo.incoming_for_safe_filtered(&addr_bytes, &query_filter, pagination.limit, pagination.offset, per_type_limit).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
@@ -514,7 +512,7 @@ pub async fn list_incoming_transfers(
         } else {
             None
         };
-        match repo.incoming_for_safe(&addr_bytes, limit, offset, per_type_limit, type_filter.as_ref()).await {
+        match repo.incoming_for_safe(&addr_bytes, pagination.limit, pagination.offset, per_type_limit, type_filter.as_ref()).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
@@ -530,7 +528,7 @@ pub async fn list_incoming_transfers(
         })
         .collect();
     let base_url = format!("/api/v1/safes/{address}/incoming-transfers/");
-    let page = Page::new(count, results, limit, offset, &base_url);
+    let page = Page::new(count, results, pagination.limit, pagination.offset, &base_url);
     (StatusCode::OK, Json(page)).into_response()
 }
 
@@ -659,19 +657,18 @@ pub async fn list_module_txs(
         }
     }
 
-    let limit = filters.limit.unwrap_or(100).min(200).max(1);
-    let offset = filters.offset.unwrap_or(0).max(0);
+    let pagination = LimitOffset::new(filters.limit, filters.offset);
 
     let repo = ModuleTransactionRepo { pool: &state.db };
 
     let (count, txs) = if filters.has_filters() {
         let query_filter = filters.to_query_filter();
-        match repo.list_for_safe_filtered(&addr_bytes, &query_filter, limit, offset).await {
+        match repo.list_for_safe_filtered(&addr_bytes, &query_filter, pagination.limit, pagination.offset).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
     } else {
-        match repo.list_for_safe(&addr_bytes, limit, offset).await {
+        match repo.list_for_safe(&addr_bytes, pagination.limit, pagination.offset).await {
             Ok(r) => r,
             Err(e) => return ApiError::internal(&e.to_string()).into_response(),
         }
@@ -690,7 +687,7 @@ pub async fn list_module_txs(
         .collect();
 
     let base_url = format!("/api/v1/safes/{address}/module-transactions/");
-    let page = Page::new(count, results, limit, offset, &base_url);
+    let page = Page::new(count, results, pagination.limit, pagination.offset, &base_url);
 
     // Store in view cache
     if let Some(ref vc) = state.view_cache {

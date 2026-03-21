@@ -14,6 +14,7 @@ use crate::state::AppState;
 use common::repositories::contract::{ContractAbiRepo, ContractRepo};
 use common::repositories::indexing::IndexingRepo;
 use common::repositories::token::TokenRepo;
+use common::types::saturating_i32_from_i64;
 use indexer::provider::RpcClient;
 
 // ── Request / Response types ────────────────────────────────────────────────
@@ -441,7 +442,7 @@ async fn reindex_safe_events(
 ) -> impl IntoResponse {
     // indexing_type=1 is safe events
     match sqlx::query("UPDATE history_indexingstatus SET block_number = $1 WHERE indexing_type = 1")
-        .bind(body.from_block as i32)
+        .bind(saturating_i32_from_i64(body.from_block))
         .execute(state.db.as_ref())
         .await
     {
@@ -464,7 +465,7 @@ async fn reindex_erc20(
 ) -> impl IntoResponse {
     // indexing_type=0 is ERC20
     match sqlx::query("UPDATE history_indexingstatus SET block_number = $1 WHERE indexing_type = 0")
-        .bind(body.from_block as i32)
+        .bind(saturating_i32_from_i64(body.from_block))
         .execute(state.db.as_ref())
         .await
     {

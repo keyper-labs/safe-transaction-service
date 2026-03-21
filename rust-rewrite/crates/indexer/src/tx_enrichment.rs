@@ -10,6 +10,8 @@ use sqlx::PgPool;
 use sqlx::types::BigDecimal;
 use tracing::{debug, info, warn};
 
+use common::types::saturating_i32;
+
 use crate::errors::IndexerError;
 use crate::provider::{EthBlock, EthTransaction, EthTransactionReceipt, RpcClient};
 
@@ -64,7 +66,7 @@ pub async fn find_known_blocks(
     if block_numbers.is_empty() {
         return Ok(HashSet::new());
     }
-    let nums_i32: Vec<i32> = block_numbers.iter().map(|&n| n as i32).collect();
+    let nums_i32: Vec<i32> = block_numbers.iter().map(|&n| saturating_i32(n)).collect();
     let rows: Vec<i32> = sqlx::query_scalar(
         "SELECT number FROM history_ethereumblock WHERE number = ANY($1)",
     )
@@ -139,7 +141,7 @@ pub async fn parse_and_insert_block(
                OR history_ethereumblock.timestamp > EXCLUDED.timestamp
         "#,
     )
-    .bind(block_num as i32)
+    .bind(saturating_i32(block_num))
     .bind(gas_limit)
     .bind(gas_used)
     .bind(ts)
@@ -271,7 +273,7 @@ pub async fn get_block_timestamp(
     let ts: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
         "SELECT timestamp FROM history_ethereumblock WHERE number = $1",
     )
-    .bind(block_num as i32)
+    .bind(saturating_i32(block_num))
     .fetch_optional(pool)
     .await
     .ok()

@@ -380,8 +380,10 @@ pub async fn list_safe_operation_confirmations(
     };
 
     // Manual pagination on the confirmations list
-    let start = pagination.offset as usize;
-    let end = (start + pagination.limit as usize).min(all_confirmations.len());
+    let start: usize = pagination.offset.try_into().unwrap_or(0);
+    let end = start
+        .saturating_add(pagination.limit.try_into().unwrap_or(0))
+        .min(all_confirmations.len());
     let page_slice = if start < all_confirmations.len() {
         &all_confirmations[start..end]
     } else {

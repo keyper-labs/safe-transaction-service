@@ -307,6 +307,9 @@ pub struct BalanceResponse {
     pub balance: String,
 }
 
+/// v1 balance query params: `trusted` and `exclude_spam` are `Option<String>`
+/// (parsed manually via `parse_bool_param`), and there is no pagination.
+/// The v2 version in `v2.rs` uses `Option<bool>` directly and adds `limit`/`offset`.
 #[derive(Deserialize, Default)]
 pub struct BalanceQueryParams {
     pub trusted: Option<String>,

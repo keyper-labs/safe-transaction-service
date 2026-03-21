@@ -5,15 +5,19 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::{
     address::{parse_address, require_address, to_checksum_hex},
     auth::{delegate_eip712_hash, recover_signer},
     errors::{code_error, ApiError},
-    pagination::Page,
+    pagination::{LimitOffset, Page},
     state::AppState,
 };
+
+// Re-export shared types from v1 so that `v2_delegates::DelegateResponse` etc.
+// remain valid paths for OpenAPI schema registration and external consumers.
+pub use crate::routes::owners::{DelegateFilters, DelegateResponse, DeleteDelegateBody};
 use common::events::SafeEvent;
 use common::repositories::{
     delegate::DelegateRepo, safe_contract::SafeContractRepo,
@@ -82,27 +86,14 @@ fn validate_eip712_delegate_signature(
 }
 
 // ── Request/Response types ───────────────────────────────────────────────────
+//
+// `DelegateFilters`, `DelegateResponse`, and `DeleteDelegateBody` are shared
+// with v1 and imported from `crate::routes::owners`.
+//
+// `CreateDelegateBody` differs from v1: v2 adds `expiry_date` and uses
+// EIP-712 auth instead of personal_sign, so it stays defined here.
 
-#[derive(Deserialize)]
-pub struct DelegateFilters {
-    pub safe: Option<String>,
-    pub delegate: Option<String>,
-    pub delegator: Option<String>,
-    pub label: Option<String>,
-    pub limit: Option<i64>,
-    pub offset: Option<i64>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct DelegateResponse {
-    pub safe: Option<String>,
-    pub delegate: String,
-    pub delegator: String,
-    pub label: String,
-    pub expiry_date: Option<String>,
-}
-
+/// v2-specific: has `expiry_date` field (v1 `CreateDelegateBody` in `owners.rs` does not).
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateDelegateBody {
@@ -112,14 +103,6 @@ pub struct CreateDelegateBody {
     pub signature: String,
     pub label: String,
     pub expiry_date: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct DeleteDelegateBody {
-    pub safe: Option<String>,
-    pub delegator: String,
-    pub signature: String,
 }
 
 // ── E-5: GET /api/v2/delegates/ ──────────────────────────────────────────────
@@ -174,8 +157,7 @@ pub async fn list_delegates(
             .into_response();
     }
 
-    let limit = filters.limit.unwrap_or(100).min(200).max(1);
-    let offset = filters.offset.unwrap_or(0).max(0);
+    let pagination = LimitOffset::new(filters.limit, filters.offset);
 
     let repo = DelegateRepo { pool: &state.db };
     let delegates = match repo
@@ -204,7 +186,7 @@ pub async fn list_delegates(
         .collect();
 
     let base_url = "/api/v2/delegates/";
-    let page = Page::new(count, results, limit, offset, base_url);
+    let page = Page::new(count, results, pagination.limit, pagination.offset, base_url);
     (StatusCode::OK, Json(page)).into_response()
 }
 

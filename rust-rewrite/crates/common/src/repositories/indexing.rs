@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::errors::AppError;
+use crate::types::saturating_i32_from_i64;
 
 /// Indexing status summary for the `/about/indexing` endpoint.
 ///
@@ -68,7 +69,7 @@ impl<'a> IndexingRepo<'a> {
             sqlx::query_scalar(
                 "SELECT timestamp FROM history_ethereumblock WHERE number = $1",
             )
-            .bind(bn as i32)
+            .bind(saturating_i32_from_i64(bn))
             .fetch_optional(self.pool)
             .await?
         } else {
@@ -88,7 +89,7 @@ impl<'a> IndexingRepo<'a> {
                 sqlx::query_scalar(
                     "SELECT timestamp FROM history_ethereumblock WHERE number = $1",
                 )
-                .bind(bn as i32)
+                .bind(saturating_i32_from_i64(bn))
                 .fetch_optional(self.pool)
                 .await?
             } else {

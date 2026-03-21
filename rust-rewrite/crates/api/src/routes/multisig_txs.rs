@@ -367,8 +367,7 @@ pub async fn list_multisig_txs(
         }
     }
 
-    let limit = filters.limit.unwrap_or(100).min(200).max(1);
-    let offset = filters.offset.unwrap_or(0).max(0);
+    let pagination = LimitOffset::new(filters.limit, filters.offset);
 
     // Ordering is lenient: unknown fields are silently dropped (Django DRF behaviour).
     // No validation error — build_order_clause handles comma-separated + unknown fields.
@@ -423,7 +422,7 @@ pub async fn list_multisig_txs(
 
     let tx_repo = MultisigTransactionRepo { pool: &state.db };
     let (count, txs) = match tx_repo
-        .list_for_safe_filtered(&addr_bytes, &query_filter, limit, offset)
+        .list_for_safe_filtered(&addr_bytes, &query_filter, pagination.limit, pagination.offset)
         .await
     {
         Ok(r) => r,
@@ -447,7 +446,7 @@ pub async fn list_multisig_txs(
     }
 
     let base_url = format!("/api/v1/safes/{}/multisig-transactions/", address);
-    let page = Page::new(count, results, limit, offset, &base_url);
+    let page = Page::new(count, results, pagination.limit, pagination.offset, &base_url);
 
     // Store in view cache
     if let Some(ref vc) = state.view_cache {
