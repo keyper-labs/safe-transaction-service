@@ -399,7 +399,7 @@ mod tests {
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/about/")
+                    .uri("/api/v1/about")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -428,7 +428,7 @@ mod tests {
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/about/ethereum-rpc/")
+                    .uri("/api/v1/about/ethereum-rpc")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -448,7 +448,7 @@ mod tests {
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/about/ethereum-tracing-rpc/")
+                    .uri("/api/v1/about/ethereum-tracing-rpc")
                     .body(Body::empty())
                     .unwrap(),
             )

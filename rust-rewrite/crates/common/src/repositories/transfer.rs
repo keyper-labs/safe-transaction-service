@@ -163,10 +163,11 @@ fn build_transfers_union_sql(per_type_limit: i64, types: Option<(bool, bool, boo
 
     if inc_erc721 {
         members.push(format!(
-            r#"(SELECT 'ERC721_TRANSFER'::text,
+            r#"(SELECT 'ERC721_TRANSFER'::text AS transfer_type,
            ethereum_tx_id, timestamp, block_number,
-           _from, "to", address,
-           NULL::numeric, token_id::numeric, log_index, NULL::text
+           _from AS from_addr, "to" AS to_addr, address AS token_address,
+           NULL::numeric AS value, token_id::numeric AS token_id, log_index,
+           NULL::text AS trace_address
     FROM history_erc721transfer
     WHERE _from = $1 OR "to" = $1
     ORDER BY timestamp DESC, log_index DESC LIMIT {per_type_limit})"#
@@ -175,10 +176,11 @@ fn build_transfers_union_sql(per_type_limit: i64, types: Option<(bool, bool, boo
 
     if inc_ether {
         members.push(format!(
-            r#"(SELECT 'ETHER_TRANSFER'::text,
+            r#"(SELECT 'ETHER_TRANSFER'::text AS transfer_type,
            ethereum_tx_id, timestamp, block_number,
-           _from, "to", NULL::bytea,
-           value::numeric, NULL::numeric, NULL::int4, trace_address
+           _from AS from_addr, "to" AS to_addr, NULL::bytea AS token_address,
+           value::numeric AS value, NULL::numeric AS token_id, NULL::int4 AS log_index,
+           trace_address
     FROM history_internaltx
     WHERE ("to" = $1 OR _from = $1) AND value > 0 AND tx_type = 0 AND call_type = 0
     ORDER BY timestamp DESC, trace_address DESC LIMIT {per_type_limit})"#
@@ -230,10 +232,11 @@ fn build_incoming_transfers_union_sql(per_type_limit: i64, types: Option<(bool, 
 
     if inc_erc721 {
         members.push(format!(
-            r#"(SELECT 'ERC721_TRANSFER'::text,
+            r#"(SELECT 'ERC721_TRANSFER'::text AS transfer_type,
            ethereum_tx_id, timestamp, block_number,
-           _from, "to", address,
-           NULL::numeric, token_id::numeric, log_index, NULL::text
+           _from AS from_addr, "to" AS to_addr, address AS token_address,
+           NULL::numeric AS value, token_id::numeric AS token_id, log_index,
+           NULL::text AS trace_address
     FROM history_erc721transfer
     WHERE "to" = $1
     ORDER BY timestamp DESC, log_index DESC LIMIT {per_type_limit})"#
@@ -242,10 +245,11 @@ fn build_incoming_transfers_union_sql(per_type_limit: i64, types: Option<(bool, 
 
     if inc_ether {
         members.push(format!(
-            r#"(SELECT 'ETHER_TRANSFER'::text,
+            r#"(SELECT 'ETHER_TRANSFER'::text AS transfer_type,
            ethereum_tx_id, timestamp, block_number,
-           _from, "to", NULL::bytea,
-           value::numeric, NULL::numeric, NULL::int4, trace_address
+           _from AS from_addr, "to" AS to_addr, NULL::bytea AS token_address,
+           value::numeric AS value, NULL::numeric AS token_id, NULL::int4 AS log_index,
+           trace_address
     FROM history_internaltx
     WHERE "to" = $1 AND value > 0 AND tx_type = 0 AND call_type = 0
     ORDER BY timestamp DESC, trace_address DESC LIMIT {per_type_limit})"#

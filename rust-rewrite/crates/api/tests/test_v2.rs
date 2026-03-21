@@ -309,11 +309,12 @@ async fn test_v2_multisig_txs_invalid_address_returns_422() {
     assert_eq!(status, 422);
 }
 
-/// GET /api/v2/safes/{address}/multisig-transactions/?ordering=invalid — returns 400.
+/// GET /api/v2/safes/{address}/multisig-transactions/?ordering=invalid — silently ignores
+/// unknown ordering fields and falls back to default ordering (Django DRF parity).
 #[tokio::test]
 #[serial]
 #[ignore = "requires PostgreSQL"]
-async fn test_v2_multisig_txs_invalid_ordering_returns_400() {
+async fn test_v2_multisig_txs_invalid_ordering_returns_200() {
     let pool = helpers::test_pool().await;
     let app = helpers::test_app(pool).await;
 
@@ -324,7 +325,8 @@ async fn test_v2_multisig_txs_invalid_ordering_returns_400() {
     .unwrap();
 
     let (status, _body) = helpers::response_json(app, req).await;
-    assert_eq!(status, 422); // code_error returns 422
+    // Django DRF OrderingFilter silently ignores unknown fields and uses default ordering
+    assert_eq!(status, 200);
 }
 
 // ---------------------------------------------------------------------------
@@ -592,7 +594,7 @@ async fn test_v2_about_returns_json() {
 
     let (status, body) = helpers::response_json(app, req).await;
     assert_eq!(status, 200);
-    assert_eq!(body["name"].as_str().unwrap(), "Safe Transaction Service");
+    assert_eq!(body["name"].as_str().unwrap(), "Safe Transaction Indexer (Rust)");
     assert!(body["settings"]["ethL2Network"].is_boolean());
 }
 

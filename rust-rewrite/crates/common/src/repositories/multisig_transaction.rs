@@ -636,8 +636,12 @@ mod tests {
     }
 
     #[test]
-    fn test_build_order_clause_invalid_returns_err() {
-        assert!(build_order_clause(Some("invalid")).is_err());
+    fn test_build_order_clause_invalid_falls_back_to_default() {
+        // Django DRF OrderingFilter silently ignores unknown fields and uses default ordering.
+        // build_order_clause matches this behaviour: unknown fields are dropped and when
+        // all fields are unknown the default "mt.nonce DESC, mt.created DESC" is returned.
+        let clause = build_order_clause(Some("invalid")).unwrap();
+        assert_eq!(clause, DEFAULT_ORDER);
     }
 
     #[test]

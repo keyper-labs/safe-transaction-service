@@ -29,7 +29,7 @@ mod tests {
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri("/check/")
+                    .uri("/check")
                     .body(Body::empty())
                     .unwrap(),
             )

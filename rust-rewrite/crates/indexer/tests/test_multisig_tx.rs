@@ -5,7 +5,7 @@
 /// Run with: DATABASE_URL=postgres://postgres:postgres@localhost:5435/safe_tx_test CHAIN_ID=146 cargo test -p indexer --test test_multisig_tx -- --include-ignored
 
 #[tokio::test]
-#[ignore]
+#[ignore = "requires PostgreSQL with pre-seeded history_internaltxdecoded data for a specific Safe"]
 async fn process_for_safe_creates_multisig_transactions() {
     let db_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5435/safe_tx_test".into());

@@ -229,7 +229,7 @@ async fn test_safe_creation_response_has_all_fields() {
 
 #[tokio::test]
 #[serial]
-#[ignore = "requires PostgreSQL"]
+#[ignore = "requires PostgreSQL + ETHEREUM_NODE_URL for on-chain balance queries"]
 async fn test_safe_balances_returns_token_info() {
     let pool = test_pool().await;
     clean_db(&pool).await;

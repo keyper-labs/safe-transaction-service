@@ -357,7 +357,7 @@ async fn test_get_token_invalid_address_returns_422() {
 
 #[tokio::test]
 #[serial]
-#[ignore = "requires PostgreSQL"]
+#[ignore = "requires PostgreSQL + ETHEREUM_NODE_URL for on-chain balance queries"]
 async fn test_balances_with_erc20_transfer() {
     let pool = test_pool().await;
     clean_db(&pool).await;
@@ -548,7 +548,7 @@ async fn test_token_list_pagination_limit_offset() {
 
 #[tokio::test]
 #[serial]
-#[ignore = "requires PostgreSQL"]
+#[ignore = "requires PostgreSQL + ETHEREUM_NODE_URL for on-chain balance queries"]
 async fn test_balance_net_computation() {
     let pool = test_pool().await;
     clean_db(&pool).await;
