@@ -274,7 +274,7 @@ pub async fn fix_pool_tokens(
             let mut fixed = 0u64;
 
             for (address_bytes,) in &rows {
-                let addr_hex = format!("0x{}", hex_encode(address_bytes));
+                let addr_hex = format!("0x{}", hex::encode(address_bytes));
 
                 if let Some(real_name) = eth_client.token_name(&addr_hex).await {
                     if !real_name.is_empty() && !is_generic_pool_name(&real_name) {
@@ -353,7 +353,7 @@ pub async fn retry_get_metadata(
             let mut updated = 0u64;
 
             for (address_bytes,) in &rows {
-                let addr_hex = format!("0x{}", hex_encode(address_bytes));
+                let addr_hex = format!("0x{}", hex::encode(address_bytes));
 
                 // Try to fetch all metadata on-chain.
                 let name = eth_client.token_name(&addr_hex).await.unwrap_or_default();
@@ -460,7 +460,7 @@ pub async fn discover_tokens_from_transfers(
             let mut failed = 0u64;
 
             for (address_bytes,) in &rows {
-                let addr_hex = format!("0x{}", hex_encode(address_bytes));
+                let addr_hex = format!("0x{}", hex::encode(address_bytes));
 
                 let name = eth_client.token_name(&addr_hex).await.unwrap_or_default();
                 let symbol = eth_client.token_symbol(&addr_hex).await.unwrap_or_default();
@@ -528,10 +528,6 @@ pub async fn discover_tokens_from_transfers(
     }
 }
 
-/// Hex-encode a byte slice (used for logging / address formatting).
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 #[cfg(test)]
 mod tests {

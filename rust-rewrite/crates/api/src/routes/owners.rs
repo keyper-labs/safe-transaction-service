@@ -7,7 +7,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    address::{parse_address, to_checksum_hex},
+    address::{parse_address, require_address, to_checksum_hex},
     auth::{personal_sign_hash, recover_signer},
     errors::{code_error, ApiError},
     pagination::Page,
@@ -39,16 +39,9 @@ pub async fn safes_by_owner(
     State(state): State<AppState>,
     Path(address): Path<String>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     let repo = SafeLastStatusRepo { pool: &state.db };
@@ -79,16 +72,9 @@ pub async fn safes_by_module(
     State(state): State<AppState>,
     Path(address): Path<String>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     let repo = SafeLastStatusRepo { pool: &state.db };
@@ -233,27 +219,13 @@ pub async fn create_delegate(
     State(state): State<AppState>,
     Json(body): Json<CreateDelegateBody>,
 ) -> impl IntoResponse {
-    let delegate_bytes = match parse_address(&body.delegate) {
+    let delegate_bytes = match require_address(&body.delegate, "Invalid delegate address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid delegate address",
-                vec![serde_json::Value::String(body.delegate)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
-    let delegator_bytes = match parse_address(&body.delegator) {
+    let delegator_bytes = match require_address(&body.delegator, "Invalid delegator address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid delegator address",
-                vec![serde_json::Value::String(body.delegator)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
     let safe_bytes = body
         .safe
@@ -412,27 +384,13 @@ pub async fn delete_delegate(
     Path(delegate_address): Path<String>,
     Json(body): Json<DeleteDelegateBody>,
 ) -> impl IntoResponse {
-    let delegate_bytes = match parse_address(&delegate_address) {
+    let delegate_bytes = match require_address(&delegate_address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(delegate_address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
-    let delegator_bytes = match parse_address(&body.delegator) {
+    let delegator_bytes = match require_address(&body.delegator, "Invalid delegator address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid delegator address",
-                vec![serde_json::Value::String(body.delegator)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
     let safe_bytes = body
         .safe
@@ -551,38 +509,17 @@ pub async fn delete_safe_delegate(
     Path((address, delegate_address)): Path<(String, String)>,
     Json(body): Json<DeleteSafeDelegateBody>,
 ) -> impl IntoResponse {
-    let safe_bytes = match parse_address(&address) {
+    let safe_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
-    let delegate_bytes = match parse_address(&delegate_address) {
+    let delegate_bytes = match require_address(&delegate_address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(delegate_address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
-    let delegator_bytes = match parse_address(&body.delegator) {
+    let delegator_bytes = match require_address(&body.delegator, "Invalid delegator address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid delegator address",
-                vec![serde_json::Value::String(body.delegator)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // Validate signature: delegator signs the delegate address

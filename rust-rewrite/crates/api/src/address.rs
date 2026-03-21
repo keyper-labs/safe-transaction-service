@@ -1,6 +1,23 @@
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 
-use crate::errors::ApiError;
+use crate::errors::{code_error, ApiError};
+
+/// Parse a 0x-prefixed hex string into raw 20 bytes, returning a
+/// Django-compatible `code_error` response on failure.
+///
+/// Use this in route handlers to replace the common 8-line
+/// `match parse_address(...) { Ok(b) => b, Err(_) => return code_error(...) }` pattern.
+pub fn require_address(s: &str, msg: &str) -> Result<[u8; 20], Response> {
+    parse_address(s).map_err(|_| {
+        code_error(
+            1,
+            msg,
+            vec![serde_json::Value::String(s.to_string())],
+        )
+        .into_response()
+    })
+}
 
 /// Parse a 0x-prefixed hex string into raw 20 bytes.
 /// Returns ApiError with 422 status if invalid.
@@ -35,7 +52,7 @@ pub fn to_checksum_hex(bytes: &[u8]) -> String {
     use alloy_primitives::keccak256;
 
     // lowercase hex of the address (40 chars)
-    let hex_lower: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let hex_lower = hex::encode(bytes);
     // keccak256 of the lowercase hex string
     let hash = keccak256(hex_lower.as_bytes());
     // For each character: uppercase if hash nibble >= 8

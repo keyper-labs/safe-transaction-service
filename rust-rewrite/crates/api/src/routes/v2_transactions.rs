@@ -9,7 +9,7 @@ use sqlx::types::BigDecimal;
 use std::str::FromStr;
 
 use crate::{
-    address::{parse_address, to_checksum_hex},
+    address::{parse_address, require_address, to_checksum_hex},
     auth::{delete_request_eip712_hash, recover_signer},
     errors::{code_error, ApiError},
     routes::multisig_txs::{
@@ -322,16 +322,9 @@ pub async fn list_multisig_txs_v2(
     RawQuery(raw_query): RawQuery,
     Query(filters): Query<MultisigTxFilters>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // Check view cache (use same tag as v1 — v2 is just a formatting difference,
@@ -668,16 +661,9 @@ pub async fn all_transactions_v2(
     Path(address): Path<String>,
     Query(params): Query<AllTransactionsV2Params>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // Validate ordering: only "timestamp" and "-timestamp" allowed
@@ -817,18 +803,9 @@ pub async fn all_transactions_v2(
 
         // Check if this ethereum_tx_id corresponds to a module tx
         if let Some(mut mtxs) = module_by_tx.remove(&item.ethereum_tx_id) {
-            let tx_hash_hex: String = item
-                .ethereum_tx_id
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let tx_hash_hex = hex::encode(&item.ethereum_tx_id);
             for mtx in mtxs.drain(..) {
-                let data_hex = mtx.data.as_ref().map(|d| {
-                    format!(
-                        "0x{}",
-                        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                    )
-                });
+                let data_hex = mtx.data.as_ref().map(|d| format!("0x{}", hex::encode(d)));
                 let mod_data_decoded = mtx.data.as_ref().and_then(|d| {
                     if d.is_empty() {
                         return None;
@@ -862,18 +839,14 @@ pub async fn all_transactions_v2(
         }
 
         // Fallback: plain Ethereum transaction — enrich from history_ethereumtx
-        let tx_hash_hex: String = item
-            .ethereum_tx_id
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let tx_hash_hex = hex::encode(&item.ethereum_tx_id);
         let etx = eth_tx_by_hash.get(&item.ethereum_tx_id);
         results.push(AllTxItemV2::Ethereum(
             crate::routes::transactions::EthereumTxWithTransfersResponse {
                 execution_date: item.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 from_addr: etx.and_then(|e| e._from.as_ref().map(|a| to_checksum_hex(a))),
                 to: etx.and_then(|e| e.to.as_ref().map(|a| to_checksum_hex(a))),
-                data: etx.and_then(|e| e.data.as_ref().map(|d| format!("0x{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>()))),
+                data: etx.and_then(|e| e.data.as_ref().map(|d| format!("0x{}", hex::encode(d)))),
                 tx_hash: Some(format!("0x{tx_hash_hex}")),
                 block_number: etx.and_then(|e| e.block_id),
                 transfers: item_transfers,

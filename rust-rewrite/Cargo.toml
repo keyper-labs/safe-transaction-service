@@ -16,17 +16,10 @@ rust-version = "1.87"
 
 [workspace.dependencies]
 # ─── Ethereum / Blockchain ────────────────────────────────────────────────────
-alloy = { version = "0.12", features = [
-    "full",
-    "rpc-types-trace",
-    "provider-trace-api",
-    "signer-local",
-] }
 alloy-primitives = "0.8"
 alloy-sol-types  = "0.8"
 alloy-dyn-abi    = "0.8"
 alloy-json-abi   = "0.8"
-foundry-block-explorers = "0.8"
 
 # ─── Web framework ────────────────────────────────────────────────────────────
 axum        = "0.8"
@@ -57,16 +50,11 @@ lapin = "2"
 
 # ─── Background Jobs ────────────────────────────────────────────────────────
 apalis      = { version = "0.7", features = ["retry", "timeout", "limit", "catch-panic", "tracing"] }
-apalis-sql  = { version = "0.7", features = ["postgres"] }
 apalis-cron = "0.7"
 cron        = "0.15"
 
 # ─── HTTP client ──────────────────────────────────────────────────────────────
 reqwest = { version = "0.12", features = ["json"] }
-
-# ─── Storage / image processing ───────────────────────────────────────────────
-aws-sdk-s3 = "1"
-image      = "0.25"
 
 # ─── Crypto ───────────────────────────────────────────────────────────────────
 k256 = "0.13"
@@ -83,7 +71,6 @@ thiserror = "2"
 hex     = "0.4"
 num-bigint = "0.4"
 chrono  = { version = "0.4", features = ["serde"] }
-uuid    = { version = "1",   features = ["v4", "serde"] }
 config  = "0.14"
 dotenvy = "0.15"
 

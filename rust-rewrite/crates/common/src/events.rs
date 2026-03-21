@@ -514,10 +514,7 @@ impl Drop for EventPublisher {
 
 /// Format a byte slice as a `0x`-prefixed hex string.
 pub fn to_hex(bytes: &[u8]) -> String {
-    format!(
-        "0x{}",
-        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    )
+    format!("0x{}", hex::encode(bytes))
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────

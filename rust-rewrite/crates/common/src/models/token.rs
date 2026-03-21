@@ -75,7 +75,7 @@ impl Token {
 fn checksum_address(bytes: &[u8]) -> String {
     use alloy_primitives::keccak256;
 
-    let hex_lower: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let hex_lower: String = hex::encode(bytes);
     let hash = keccak256(hex_lower.as_bytes());
     let mut result = String::with_capacity(42);
     result.push_str("0x");

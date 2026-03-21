@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::{
-    address::{parse_address, to_checksum_hex},
-    errors::{code_error, ApiError},
+    address::{require_address, to_checksum_hex},
+    errors::ApiError,
     pagination::{LimitOffset, Page},
     routes::safes::{BalanceResponse, BalanceTokenInfo},
     state::AppState,
@@ -123,16 +123,9 @@ pub async fn safes_by_owner_v2(
     Path(address): Path<String>,
     paging: LimitOffset,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     let repo = SafeLastStatusRepo { pool: &state.db };
@@ -172,16 +165,9 @@ pub async fn safes_by_module_v2(
     Path(address): Path<String>,
     paging: LimitOffset,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     let repo = SafeLastStatusRepo { pool: &state.db };
@@ -224,16 +210,9 @@ pub async fn safe_balances_v2(
     Path(address): Path<String>,
     Query(params): Query<BalanceQueryParams>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // Verify Safe exists

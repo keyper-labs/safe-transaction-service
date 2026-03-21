@@ -349,12 +349,12 @@ impl InternalTxIndexer {
         // Emit IncomingEther/OutgoingEther for ether transfers (call_type=CALL, value>0)
         if inserted && call_type == Some(0) && value > BigDecimal::from(0) {
             if let Some(ref publisher) = self.event_publisher {
-                let tx_hash_hex = format!("0x{}", tx_hash_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                let tx_hash_hex = format!("0x{}", hex::encode(&tx_hash_bytes));
                 let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
                 // INCOMING_ETHER for the recipient
                 if let Some(ref to) = to_bytes {
                     let event = SafeEvent::IncomingEther {
-                        address: format!("0x{}", to.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        address: format!("0x{}", hex::encode(to)),
                         tx_hash: tx_hash_hex.clone(),
                         value: value.to_plain_string(),
                         chain_id: self.chain_id.clone(),
@@ -364,7 +364,7 @@ impl InternalTxIndexer {
                 // OUTGOING_ETHER for the sender
                 if let Some(ref from) = from_bytes {
                     let event = SafeEvent::OutgoingEther {
-                        address: format!("0x{}", from.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        address: format!("0x{}", hex::encode(from)),
                         tx_hash: tx_hash_hex,
                         value: value.to_plain_string(),
                         chain_id: self.chain_id.clone(),
@@ -404,7 +404,7 @@ impl InternalTxIndexer {
         let mut decoded_count = 0usize;
         for (itx_id, data, from_bytes) in &rows {
             // Convert data bytes to hex for selector matching
-            let data_hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+            let data_hex = hex::encode(data);
             if let Some(function_name) = match_selector(&data_hex) {
                 // For the safe_address field, use `_from` (the caller of the Safe function).
                 let safe_address = from_bytes.clone().unwrap_or_else(|| vec![0u8; 20]);

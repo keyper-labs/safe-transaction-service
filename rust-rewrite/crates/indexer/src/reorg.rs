@@ -114,8 +114,8 @@ impl ReorgService {
                 }
             } else {
                 // Hash mismatch — reorg detected.
-                let stored_hex = bytes_to_hex(block_hash);
-                let chain_hex = bytes_to_hex(&on_chain_hash);
+                let stored_hex = format!("0x{}", hex::encode(block_hash));
+                let chain_hex = format!("0x{}", hex::encode(&on_chain_hash));
                 warn!(
                     block = block_num,
                     stored_hash = %stored_hex,
@@ -256,11 +256,6 @@ fn hex_to_bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Encode raw bytes as a "0x..." hex string.
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    format!("0x{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,12 +265,6 @@ mod tests {
         let input = "0xabcdef1234";
         let expected = vec![0xab, 0xcd, 0xef, 0x12, 0x34];
         assert_eq!(hex_to_bytes(input), expected);
-    }
-
-    #[test]
-    fn bytes_to_hex_works() {
-        let bytes = vec![0xab, 0xcd, 0xef, 0x12, 0x34];
-        assert_eq!(bytes_to_hex(&bytes), "0xabcdef1234");
     }
 
     #[test]
@@ -298,7 +287,7 @@ mod tests {
     /// 2. A block with matching hash returns None and gets confirmed.
     ///
     /// Since we can't mock the RPC client in unit tests, we test the core
-    /// comparison logic: bytes_to_hex/hex_to_bytes roundtrip and confirmation threshold.
+    /// comparison logic: hex::encode/hex_to_bytes roundtrip and confirmation threshold.
     #[test]
     fn block_hash_comparison_logic() {
         // Simulate the hash comparison from check_reorgs.
@@ -410,13 +399,13 @@ mod tests {
         // block_child hash from Python mocks_internal_tx_indexer.py
         let child_hash = "0x08df561efd3d242263d8a117e32c1beb08454c87df0a287cf93fa39f0675cf04";
         let bytes = hex_to_bytes(child_hash);
-        let round_tripped = bytes_to_hex(&bytes);
+        let round_tripped = format!("0x{}", hex::encode(&bytes));
         assert_eq!(round_tripped, child_hash, "round-trip must preserve block hash");
 
         // block_parent hash
         let parent_hash = "0x3687ab83c99cbe562e3ea07abe2bfb56f082428794635bbd02161b0e2fbaaf8f";
         let bytes = hex_to_bytes(parent_hash);
-        let round_tripped = bytes_to_hex(&bytes);
+        let round_tripped = format!("0x{}", hex::encode(&bytes));
         assert_eq!(round_tripped, parent_hash, "round-trip must preserve parent hash");
     }
 

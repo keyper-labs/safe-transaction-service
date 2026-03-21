@@ -36,12 +36,7 @@ impl ProxyFactoryIndexer {
         // Build OR-topic array: [[topic0_a, topic0_b]] matches either signature.
         let topic0_list: Vec<serde_json::Value> = topics
             .iter()
-            .map(|t| {
-                serde_json::Value::String(format!(
-                    "0x{}",
-                    t.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                ))
-            })
+            .map(|t| serde_json::Value::String(format!("0x{}", hex::encode(t.as_slice()))))
             .collect();
 
         let filter = LogFilter {
@@ -447,12 +442,7 @@ impl ProxyFactoryIndexer {
         // Fetch all Safe events from this address at the deploy block
         let topic_strings: Vec<serde_json::Value> = safe_and_proxy_event_topics()
             .iter()
-            .map(|t| {
-                serde_json::Value::String(format!(
-                    "0x{}",
-                    t.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                ))
-            })
+            .map(|t| serde_json::Value::String(format!("0x{}", hex::encode(t.as_slice()))))
             .collect();
 
         let block_hex = block_to_hex(block_number);
@@ -658,13 +648,7 @@ mod tests {
         // v1.1.1: ProxyCreation(address proxy) — proxy in data, 32 bytes.
         // A valid Ethereum address is 20 bytes = 40 hex characters.
         use alloy_sol_types::SolEvent;
-        let topic0 = format!(
-            "0x{}",
-            ProxyCreationV111::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
+        let topic0 = format!("0x{}", hex::encode(ProxyCreationV111::SIGNATURE_HASH.as_slice()));
         // 20-byte address = 40 hex chars (address(0xaabbcc...))
         let proxy_addr = "aabbccddaabbccddaabbccddaabbccddaabbccdd";
         // ABI-encoded: 12 zero bytes (24 hex chars) + 20-byte address (40 hex chars) = 64 hex
@@ -685,13 +669,7 @@ mod tests {
         // v1.3.0: ProxyCreation(address proxy, address singleton)
         // proxy + singleton both in data (64 bytes = 128 hex chars total).
         use alloy_sol_types::SolEvent;
-        let topic0 = format!(
-            "0x{}",
-            ProxyCreationV130::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
+        let topic0 = format!("0x{}", hex::encode(ProxyCreationV130::SIGNATURE_HASH.as_slice()));
         // 40 hex chars each (20-byte addresses)
         let proxy_addr     = "1111111111111111111111111111111111111111";
         let singleton_addr = "2222222222222222222222222222222222222222";
@@ -715,13 +693,7 @@ mod tests {
         // proxy is indexed → in topics[1]; singleton is in data (32 bytes).
         // topic0 is SAME as v1.3.0 since `indexed` does not change the signature hash.
         use alloy_sol_types::SolEvent;
-        let topic0 = format!(
-            "0x{}",
-            ProxyCreationV130::SIGNATURE_HASH // same topic0 as v1.4.1
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
+        let topic0 = format!("0x{}", hex::encode(ProxyCreationV130::SIGNATURE_HASH.as_slice())); // same topic0 as v1.4.1
         // 40 hex chars each (20-byte addresses)
         let proxy_addr     = "abcdef1234567890abcdef1234567890abcdef12";
         let singleton_addr = "9999999999999999999999999999999999999999";
@@ -755,13 +727,7 @@ mod tests {
     fn proxy_factory_singleton_detection_v111() {
         // v1.1.1: ProxyCreation(address proxy) — only one data word.
         use alloy_sol_types::SolEvent;
-        let topic0 = format!(
-            "0x{}",
-            ProxyCreationV111::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
+        let topic0 = format!("0x{}", hex::encode(ProxyCreationV111::SIGNATURE_HASH.as_slice()));
         // Simulate the raw log from deploying a proxy with address 0xdead...beef.
         let proxy = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
         let data = format!("0x000000000000000000000000{proxy}");

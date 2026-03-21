@@ -7,9 +7,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    address::{parse_address, to_checksum_hex},
+    address::{require_address, to_checksum_hex},
     auth::recover_signer,
-    errors::{code_error, ApiError},
+    errors::ApiError,
     pagination::{LimitOffset, Page},
     state::AppState,
 };
@@ -26,13 +26,6 @@ fn sig_type_name(t: i16) -> &'static str {
         3 => "ETH_SIGN",
         _ => "UNKNOWN",
     }
-}
-
-fn bytes_to_hex(b: &[u8]) -> String {
-    format!(
-        "0x{}",
-        b.iter().map(|x| format!("{x:02x}")).collect::<String>()
-    )
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
@@ -90,7 +83,7 @@ fn build_message_response(
             created: c.created.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             modified: c.modified.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             owner: to_checksum_hex(&c.owner),
-            signature: bytes_to_hex(&c.signature),
+            signature: format!("0x{}", hex::encode(&c.signature)),
             signature_type: sig_type_name(c.signature_type).to_string(),
         })
         .collect();
@@ -112,7 +105,7 @@ fn build_message_response(
         if combined.is_empty() {
             None
         } else {
-            Some(bytes_to_hex(&combined))
+            Some(format!("0x{}", hex::encode(&combined)))
         }
     };
 
@@ -126,7 +119,7 @@ fn build_message_response(
         created: msg.created.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         modified: msg.modified.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         safe: to_checksum_hex(&msg.safe),
-        message_hash: bytes_to_hex(&msg.message_hash),
+        message_hash: format!("0x{}", hex::encode(&msg.message_hash)),
         message: msg.message.clone(),
         proposed_by: to_checksum_hex(&msg.proposed_by),
         safe_app_id: msg.safe_app_id,
@@ -186,16 +179,9 @@ pub async fn list_messages(
     lo: LimitOffset,
     Query(params): Query<MessageListParams>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     let repo = SafeMessageRepo { pool: &state.db };
@@ -244,16 +230,9 @@ pub async fn create_message(
     Path(address): Path<String>,
     Json(body): Json<CreateSafeMessageBody>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // Decode signature
@@ -327,7 +306,7 @@ pub async fn create_message(
             Json(serde_json::json!({
                 "non_field_errors": [format!(
                     "Message with hash {} for safe {} already exists in DB",
-                    bytes_to_hex(safe_message_hash.as_ref()),
+                    format!("0x{}", hex::encode(safe_message_hash.as_slice())),
                     address
                 )]
             })),
@@ -368,7 +347,7 @@ pub async fn create_message(
     {
         let event = SafeEvent::MessageCreated {
             address: to_checksum_hex(&addr_bytes),
-            message_hash: bytes_to_hex(safe_message_hash.as_ref()),
+            message_hash: format!("0x{}", hex::encode(safe_message_hash.as_slice())),
             chain_id: state.config.chain_id.clone(),
         };
         let _ = state.event_publisher.publish(&event).await;
@@ -582,9 +561,4 @@ mod tests {
         assert!(parse_hash("tooshort").is_none());
     }
 
-    #[test]
-    fn bytes_to_hex_works() {
-        assert_eq!(bytes_to_hex(&[0xde, 0xad]), "0xdead");
-        assert_eq!(bytes_to_hex(&[]), "0x");
-    }
 }

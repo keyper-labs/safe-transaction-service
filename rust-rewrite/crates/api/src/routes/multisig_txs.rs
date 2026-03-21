@@ -10,7 +10,7 @@ use sqlx::types::BigDecimal;
 use std::str::FromStr;
 
 use crate::{
-    address::{parse_address, to_checksum_hex},
+    address::{parse_address, require_address, to_checksum_hex},
     auth::recover_signer,
     errors::{code_error, ApiError},
     pagination::{LimitOffset, Page},
@@ -200,15 +200,6 @@ pub fn sig_type_name(t: i16) -> &'static str {
     }
 }
 
-pub fn bytes_to_hex_opt(b: &Option<Vec<u8>>) -> Option<String> {
-    b.as_ref().map(|v| {
-        format!(
-            "0x{}",
-            v.iter().map(|x| format!("{x:02x}")).collect::<String>()
-        )
-    })
-}
-
 pub fn bytes_to_checksum_opt(b: &Option<Vec<u8>>) -> Option<String> {
     b.as_ref().map(|v| to_checksum_hex(v))
 }
@@ -257,8 +248,8 @@ pub fn build_multisig_response(
         .map(|c| ConfirmationResponse {
             owner: to_checksum_hex(&c.owner),
             submission_date: fmt_dt(&c.created),
-            transaction_hash: bytes_to_hex_opt(&c.ethereum_tx_id),
-            signature: bytes_to_hex_opt(&c.signature),
+            transaction_hash: c.ethereum_tx_id.as_ref().map(|v| format!("0x{}", hex::encode(v))),
+            signature: c.signature.as_ref().map(|v| format!("0x{}", hex::encode(v))),
             signature_type: sig_type_name(c.signature_type).to_string(),
         })
         .collect();
@@ -274,7 +265,7 @@ pub fn build_multisig_response(
         safe: to_checksum_hex(&tx.safe),
         to: bytes_to_checksum_opt(&tx.to),
         value: tx.value.to_plain_string(),
-        data: bytes_to_hex_opt(&tx.data),
+        data: tx.data.as_ref().map(|v| format!("0x{}", hex::encode(v))),
         operation: tx.operation,
         gas_token: bytes_to_checksum_opt(&tx.gas_token),
         safe_tx_gas: tx.safe_tx_gas.to_string().parse::<i64>().unwrap_or(0),
@@ -286,14 +277,8 @@ pub fn build_multisig_response(
         modified: fmt_dt(&tx.modified),
         execution_date: exec_info.map(|ei| ei.execution_date.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
         block_number: exec_info.map(|ei| ei.block_number),
-        transaction_hash: bytes_to_hex_opt(&tx.ethereum_tx_id),
-        safe_tx_hash: format!(
-            "0x{}",
-            tx.safe_tx_hash
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        ),
+        transaction_hash: tx.ethereum_tx_id.as_ref().map(|v| format!("0x{}", hex::encode(v))),
+        safe_tx_hash: format!("0x{}", hex::encode(&tx.safe_tx_hash)),
         executor: exec_info.and_then(|ei| ei.executor.as_ref().map(|e| to_checksum_hex(e))),
         proposer: bytes_to_checksum_opt(&tx.proposer),
         proposed_by_delegate: bytes_to_checksum_opt(&tx.proposed_by_delegate),
@@ -321,7 +306,7 @@ pub fn build_multisig_response(
         }),
         confirmations_required: confirmations_required.map(|c| c as u64),
         trusted: tx.trusted,
-        signatures: bytes_to_hex_opt(&tx.signatures),
+        signatures: tx.signatures.as_ref().map(|v| format!("0x{}", hex::encode(v))),
         confirmations: confs,
     }
 }
@@ -367,16 +352,9 @@ pub async fn list_multisig_txs(
     RawQuery(raw_query): RawQuery,
     Query(filters): Query<MultisigTxFilters>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // Check view cache
@@ -577,8 +555,8 @@ pub async fn list_confirmations(
         .map(|c| ConfirmationResponse {
             owner: to_checksum_hex(&c.owner),
             submission_date: fmt_dt(&c.created),
-            transaction_hash: bytes_to_hex_opt(&c.ethereum_tx_id),
-            signature: bytes_to_hex_opt(&c.signature),
+            transaction_hash: c.ethereum_tx_id.as_ref().map(|v| format!("0x{}", hex::encode(v))),
+            signature: c.signature.as_ref().map(|v| format!("0x{}", hex::encode(v))),
             signature_type: sig_type_name(c.signature_type).to_string(),
         })
         .collect();
@@ -646,27 +624,13 @@ pub async fn propose_multisig_tx(
     Path(address): Path<String>,
     Json(body): Json<ProposeMultisigTxBody>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
-    let sender_bytes = match parse_address(&body.sender) {
+    let sender_bytes = match require_address(&body.sender, "Invalid sender address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid sender address",
-                vec![serde_json::Value::String(body.sender)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // Validate signature if provided — use safe-protocol's parse_signatures()
@@ -890,7 +854,7 @@ pub async fn propose_multisig_tx(
     {
         let event = SafeEvent::PendingMultisigTransaction {
             address: to_checksum_hex(&addr_bytes),
-            safe_tx_hash: format!("0x{}", tx.safe_tx_hash.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            safe_tx_hash: format!("0x{}", hex::encode(&tx.safe_tx_hash)),
             to: body.to.clone(),
             data: body.data.clone(),
             chain_id: state.config.chain_id.clone(),
@@ -1194,16 +1158,9 @@ pub async fn delete_multisig_tx(
     };
 
     // Parse sender address
-    let sender_bytes = match parse_address(&auth.sender) {
+    let sender_bytes = match require_address(&auth.sender, "Invalid sender address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid sender address",
-                vec![serde_json::Value::String(auth.sender)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // Parse and validate signature

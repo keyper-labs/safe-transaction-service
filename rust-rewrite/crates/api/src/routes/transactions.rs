@@ -10,8 +10,8 @@ use sqlx::types::BigDecimal;
 use std::str::FromStr;
 
 use crate::{
-    address::{parse_address, to_checksum_hex},
-    errors::{code_error, ApiError},
+    address::{parse_address, require_address, to_checksum_hex},
+    errors::ApiError,
     pagination::{LimitOffset, Page},
     routes::multisig_txs::{build_multisig_response, load_confirmations_required, load_exec_info, MultisigTxResponse},
     state::AppState,
@@ -54,7 +54,7 @@ fn transfer_id(
     log_index: Option<i32>,
     trace_address: Option<&str>,
 ) -> String {
-    let hash_hex: String = tx_hash.iter().map(|b| format!("{b:02x}")).collect();
+    let hash_hex = hex::encode(tx_hash);
     if transfer_type == "ETHER_TRANSFER" {
         let trace = trace_address.unwrap_or("[]");
         format!("i{hash_hex}{trace}")
@@ -73,7 +73,7 @@ pub fn transfer_row_to_response_with_token(
     row: &common::repositories::transfer::TransferRow,
     token_info: Option<TokenInfoResponse>,
 ) -> TransferResponse {
-    let tx_hash_hex: String = row.ethereum_tx_id.iter().map(|b| format!("{b:02x}")).collect();
+    let tx_hash_hex = hex::encode(&row.ethereum_tx_id);
 
     // Refine transfer type using token metadata (mirrors Django's
     // TransferWithTokenInfoResponseSerializer.get_type). ERC20 and ERC721
@@ -390,16 +390,9 @@ pub async fn list_transfers(
     RawQuery(raw_query): RawQuery,
     Query(filters): Query<TransferFilters>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // Check view cache
@@ -498,16 +491,9 @@ pub async fn list_incoming_transfers(
     Path(address): Path<String>,
     Query(filters): Query<TransferFilters>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     let limit = filters.limit.unwrap_or(100).min(200).max(1);
@@ -606,18 +592,8 @@ fn build_module_tx_response(
     tx: &common::models::module_transaction::ModuleTransaction,
     enrichment: Option<&ModuleTxEnrichment>,
 ) -> ModuleTransactionResponse {
-    let data_hex = tx.data.as_ref().map(|d| {
-        format!(
-            "0x{}",
-            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        )
-    });
-    let tx_hash_hex = enrichment.map(|e| {
-        e.ethereum_tx_id
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    });
+    let data_hex = tx.data.as_ref().map(|d| format!("0x{}", hex::encode(d)));
+    let tx_hash_hex = enrichment.map(|e| hex::encode(&e.ethereum_tx_id));
     ModuleTransactionResponse {
         safe: to_checksum_hex(&tx.safe),
         module: to_checksum_hex(&tx.module),
@@ -668,16 +644,9 @@ pub async fn list_module_txs(
     RawQuery(raw_query): RawQuery,
     Query(filters): Query<ModuleTxFilters>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // Check view cache
@@ -812,16 +781,9 @@ pub async fn all_transactions(
     Path(address): Path<String>,
     lo: LimitOffset,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // Use SmallPagination defaults: cap limit at 100
@@ -939,18 +901,9 @@ pub async fn all_transactions(
 
         // Check if this ethereum_tx_id corresponds to a module tx
         if let Some(mut mtxs) = module_by_tx.remove(&item.ethereum_tx_id) {
-            let tx_hash_hex: String = item
-                .ethereum_tx_id
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let tx_hash_hex = hex::encode(&item.ethereum_tx_id);
             for mtx in mtxs.drain(..) {
-                let data_hex = mtx.data.as_ref().map(|d| {
-                    format!(
-                        "0x{}",
-                        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                    )
-                });
+                let data_hex = mtx.data.as_ref().map(|d| format!("0x{}", hex::encode(d)));
                 let mod_data_decoded = mtx.data.as_ref().and_then(|d| {
                     if d.is_empty() { return None; }
                     state.decoder.get_data_decoded(d, Some(&mtx.to))
@@ -980,17 +933,13 @@ pub async fn all_transactions(
         }
 
         // Fallback: plain Ethereum transaction — enrich from history_ethereumtx
-        let tx_hash_hex: String = item
-            .ethereum_tx_id
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let tx_hash_hex = hex::encode(&item.ethereum_tx_id);
         let etx = eth_tx_by_hash.get(&item.ethereum_tx_id);
         results.push(AllTxItem::Ethereum(EthereumTxWithTransfersResponse {
             execution_date: item.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             from_addr: etx.and_then(|e| e._from.as_ref().map(|a| to_checksum_hex(a))),
             to: etx.and_then(|e| e.to.as_ref().map(|a| to_checksum_hex(a))),
-            data: etx.and_then(|e| e.data.as_ref().map(|d| format!("0x{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>()))),
+            data: etx.and_then(|e| e.data.as_ref().map(|d| format!("0x{}", hex::encode(d)))),
             tx_hash: Some(format!("0x{tx_hash_hex}")),
             block_number: etx.and_then(|e| e.block_id),
             transfers: item_transfers,
@@ -1153,8 +1102,7 @@ pub async fn get_transfer(
             match repo.find_erc20_by_tx_and_log(&tx_hash, log_index).await {
                 Ok(Some(row)) => {
                     let token_info = load_token_info(&token_repo, &row.address, logo_base_uri).await;
-                    let tx_hash_hex: String =
-                        row.ethereum_tx_id.iter().map(|b| format!("{b:02x}")).collect();
+                    let tx_hash_hex = hex::encode(&row.ethereum_tx_id);
                     let resp = SingleTransferResponse {
                         transfer_type: "ERC20_TRANSFER".to_string(),
                         execution_date: row.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
@@ -1178,8 +1126,7 @@ pub async fn get_transfer(
             match repo.find_erc721_by_tx_and_log(&tx_hash, log_index).await {
                 Ok(Some(row)) => {
                     let token_info = load_token_info(&token_repo, &row.address, logo_base_uri).await;
-                    let tx_hash_hex: String =
-                        row.ethereum_tx_id.iter().map(|b| format!("{b:02x}")).collect();
+                    let tx_hash_hex = hex::encode(&row.ethereum_tx_id);
                     let resp = SingleTransferResponse {
                         transfer_type: "ERC721_TRANSFER".to_string(),
                         execution_date: row.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
@@ -1204,8 +1151,7 @@ pub async fn get_transfer(
         ParsedTransferId::Internal(tx_hash, trace_address) => {
             match repo.find_ether_by_tx_and_trace(&tx_hash, &trace_address).await {
                 Ok(Some(row)) => {
-                    let tx_hash_hex: String =
-                        row.ethereum_tx_id.iter().map(|b| format!("{b:02x}")).collect();
+                    let tx_hash_hex = hex::encode(&row.ethereum_tx_id);
                     let resp = SingleTransferResponse {
                         transfer_type: "ETHER_TRANSFER".to_string(),
                         execution_date: row.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),

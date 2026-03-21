@@ -375,8 +375,8 @@ impl Erc20EventsIndexer {
 
                     // Emit token transfer events (Django signal parity)
                     if let Some(ref publisher) = self.event_publisher {
-                        let tx_hash_hex = format!("0x{}", tx_hash_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
-                        let token_addr_hex = format!("0x{}", token_addr_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                        let tx_hash_hex = format!("0x{}", hex::encode(&tx_hash_bytes));
+                        let token_addr_hex = format!("0x{}", hex::encode(&token_addr_bytes));
                         let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
 
                         let (value_str, token_id_str) = if is_erc721 {
@@ -390,7 +390,7 @@ impl Erc20EventsIndexer {
                         // Check if `to` is a Safe -> INCOMING_TOKEN
                         if safe_existed_at_block(safe_addresses, &to_bytes, block_num as u64) {
                             let event = SafeEvent::IncomingToken {
-                                address: format!("0x{}", to_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                                address: format!("0x{}", hex::encode(&to_bytes)),
                                 token_address: token_addr_hex.clone(),
                                 tx_hash: tx_hash_hex.clone(),
                                 value: value_str.clone(),
@@ -402,7 +402,7 @@ impl Erc20EventsIndexer {
                         // Check if `from` is a Safe -> OUTGOING_TOKEN
                         if safe_existed_at_block(safe_addresses, &from_bytes, block_num as u64) {
                             let event = SafeEvent::OutgoingToken {
-                                address: format!("0x{}", from_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                                address: format!("0x{}", hex::encode(&from_bytes)),
                                 token_address: token_addr_hex,
                                 tx_hash: tx_hash_hex,
                                 value: value_str,
@@ -859,13 +859,7 @@ mod tests {
     #[test]
     fn transfer_topic0_matches_keccak256_of_solidity_signature() {
         let expected = keccak256("Transfer(address,address,uint256)");
-        let expected_hex = format!(
-            "0x{}",
-            expected
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
+        let expected_hex = format!("0x{}", hex::encode(expected.as_slice()));
         assert_eq!(
             TRANSFER_TOPIC, expected_hex,
             "TRANSFER_TOPIC must match keccak256(\"Transfer(address,address,uint256)\")"
@@ -875,13 +869,7 @@ mod tests {
     #[test]
     fn transfer_topic0_matches_sol_event() {
         let sig_hash = Transfer::SIGNATURE_HASH;
-        let expected_hex = format!(
-            "0x{}",
-            sig_hash
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
+        let expected_hex = format!("0x{}", hex::encode(sig_hash.as_slice()));
         assert_eq!(TRANSFER_TOPIC, expected_hex);
     }
 
@@ -892,7 +880,7 @@ mod tests {
         let topic = format!("0x000000000000000000000000{addr}");
         let result = address_from_topic(&topic);
         assert_eq!(result.len(), 20);
-        let result_hex: String = result.iter().map(|b| format!("{b:02x}")).collect();
+        let result_hex = hex::encode(&result);
         assert_eq!(result_hex, addr);
     }
 
@@ -1009,14 +997,14 @@ mod tests {
         let to_bytes = address_from_topic(to_topic);
 
         // Verify 'from' address = 0x22d491bde2303f2f43325b2108d26f1eaba1e32b
-        let from_hex: String = from_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let from_hex = hex::encode(&from_bytes);
         assert_eq!(
             from_hex, "22d491bde2303f2f43325b2108d26f1eaba1e32b",
             "from address must match Python mock"
         );
 
         // Verify 'to' address = 0x6e5b7093ac36ea61da02fd1cceecf56fd6626d48
-        let to_hex: String = to_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let to_hex = hex::encode(&to_bytes);
         assert_eq!(
             to_hex, "6e5b7093ac36ea61da02fd1cceecf56fd6626d48",
             "to address must match Python mock"
@@ -1142,7 +1130,7 @@ mod tests {
         for (topic, expected_suffix) in test_cases {
             let bytes = address_from_topic(topic);
             assert_eq!(bytes.len(), 20);
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let hex = hex::encode(&bytes);
             assert!(
                 hex.ends_with(expected_suffix),
                 "address_from_topic({topic}) = {hex}, expected to end with {expected_suffix}"

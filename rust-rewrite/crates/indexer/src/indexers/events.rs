@@ -492,7 +492,7 @@ mod tests {
         // ExecutionSuccess/Failure must NOT produce an InternalTxDecoded row.
         // Only SafeMultiSigTransaction maps to "execTransaction".
         let to_t0 = |hash: B256| {
-            format!("0x{}", hash.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            format!("0x{}", hex::encode(hash.as_slice()))
         };
         assert_eq!(topic0_to_function_name(&to_t0(ExecutionSuccess::SIGNATURE_HASH)), None);
         assert_eq!(topic0_to_function_name(&to_t0(ExecutionFailure::SIGNATURE_HASH)), None);
@@ -501,27 +501,21 @@ mod tests {
     #[test]
     fn safe_module_transaction_maps_to_exec_from_module() {
         let hash = SafeModuleTransaction::SIGNATURE_HASH;
-        let t0 = format!("0x{}", hash.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let t0 = format!("0x{}", hex::encode(hash.as_slice()));
         assert_eq!(topic0_to_function_name(&t0), Some("execTransactionFromModule"));
     }
 
     #[test]
     fn changed_master_copy_maps_to_function_name() {
         let hash = ChangedMasterCopy::SIGNATURE_HASH;
-        let t0 = format!("0x{}", hash.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let t0 = format!("0x{}", hex::encode(hash.as_slice()));
         assert_eq!(topic0_to_function_name(&t0), Some("changeMasterCopy"));
     }
 
     #[test]
     fn topic0_to_function_name_known() {
         let hash_bytes = SafeSetup::SIGNATURE_HASH;
-        let t0 = format!(
-            "0x{}",
-            hash_bytes
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
+        let t0 = format!("0x{}", hex::encode(hash_bytes.as_slice()));
         assert_eq!(topic0_to_function_name(&t0), Some("setup"));
     }
 
@@ -550,25 +544,19 @@ mod tests {
         for t in &proxy_only {
             assert!(combined.contains(t), "missing ProxyCreation topic");
         }
-        // 19 Safe + 2 ProxyCreation = 21 unique topics
-        assert_eq!(combined.len(), 21);
+        // 18 Safe + 2 ProxyCreation = 20 unique topics
+        assert_eq!(combined.len(), 20);
     }
 
     #[test]
     fn is_proxy_creation_topic_works() {
         let v111 = format!(
             "0x{}",
-            ProxyCreationV111::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(ProxyCreationV111::SIGNATURE_HASH.as_slice())
         );
         let v130 = format!(
             "0x{}",
-            ProxyCreationV130::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(ProxyCreationV130::SIGNATURE_HASH.as_slice())
         );
         assert!(is_proxy_creation_topic(&v111));
         assert!(is_proxy_creation_topic(&v130));
@@ -582,10 +570,7 @@ mod tests {
         use crate::provider::EthLog;
         let topic0 = format!(
             "0x{}",
-            ProxyCreationV111::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(ProxyCreationV111::SIGNATURE_HASH.as_slice())
         );
         let proxy = "aabbccddaabbccddaabbccddaabbccddaabbccdd";
         let data = format!("0x000000000000000000000000{proxy}");
@@ -610,10 +595,7 @@ mod tests {
         use crate::provider::EthLog;
         let topic0 = format!(
             "0x{}",
-            ProxyCreationV130::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(ProxyCreationV130::SIGNATURE_HASH.as_slice())
         );
         let proxy = "1111111111111111111111111111111111111111";
         let singleton = "2222222222222222222222222222222222222222";

@@ -501,7 +501,7 @@ async fn main() -> anyhow::Result<()> {
 
                 let tx_hashes: Vec<String> = stubs
                     .iter()
-                    .map(|h| format!("0x{}", h.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+                    .map(|h| format!("0x{}", hex::encode(h)))
                     .collect();
 
                 match indexer::tx_enrichment::enrich_tx_hashes(&state.pool, rpc, &tx_hashes).await {

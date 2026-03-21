@@ -69,7 +69,7 @@ impl TxProcessorService {
 
         if pending.is_empty() {
             debug!(
-                safe = hex_addr(safe_address),
+                safe = format!("0x{}", hex::encode(safe_address)),
                 "no pending decoded txs, skipping"
             );
             return Ok(0);
@@ -96,7 +96,7 @@ impl TxProcessorService {
         // `has_prior_status` flag which broke when a batch was interrupted after
         // setup was marked processed but before SafeLastStatus was upserted.
         let mut has_state = has_prior_status;
-        let safe_hex = hex_addr(safe_address);
+        let safe_hex = format!("0x{}", hex::encode(safe_address));
 
         info!(
             safe = %safe_hex,
@@ -253,7 +253,7 @@ impl TxProcessorService {
                         nonce = new_state.nonce,
                         owners = new_state.owners.len(),
                         threshold = new_state.threshold,
-                        master_copy = %hex_addr(new_state.master_copy.as_slice()),
+                        master_copy = %format!("0x{}", hex::encode(new_state.master_copy.as_slice())),
                         "state transition OK"
                     );
                     state = new_state;
@@ -393,13 +393,13 @@ impl TxProcessorService {
                 nonce = state.nonce,
                 owners = state.owners.len(),
                 threshold = state.threshold,
-                master_copy = %hex_addr(state.master_copy.as_slice()),
+                master_copy = %format!("0x{}", hex::encode(state.master_copy.as_slice())),
                 "Safe state updated"
             );
 
             // Emit event if publisher is configured.
             if let Some(ref publisher) = self.event_publisher {
-                let addr_hex = hex_addr(safe_address);
+                let addr_hex = format!("0x{}", hex::encode(safe_address));
 
                 // Fetch ethereum_tx_id, block_number, and timestamp from the last
                 // state-changing InternalTx (timestamp used for staleness filter).
@@ -414,7 +414,7 @@ impl TxProcessorService {
 
                 let tx_hash_hex = itx_meta
                     .as_ref()
-                    .map(|(h, _, _)| hex_addr(h))
+                    .map(|(h, _, _)| format!("0x{}", hex::encode(h)))
                     .unwrap_or_default();
                 let block_num = itx_meta
                     .as_ref()
@@ -447,7 +447,7 @@ impl TxProcessorService {
 
                     let safe_tx_hash_hex = mtx_meta
                         .as_ref()
-                        .map(|(h, _)| hex_addr(h))
+                        .map(|(h, _)| format!("0x{}", hex::encode(h)))
                         .unwrap_or_default();
                     let failed_str = mtx_meta
                         .as_ref()
@@ -490,7 +490,7 @@ impl TxProcessorService {
                 let bytes: Vec<u8> = (0..h.len()).step_by(2)
                     .filter_map(|i| u8::from_str_radix(&h[i..i+2], 16).ok())
                     .collect();
-                hex_addr(&bytes)
+                format!("0x{}", hex::encode(&bytes))
             })
             .unwrap_or_default();
         let itx_meta: Option<(Vec<u8>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
@@ -504,7 +504,7 @@ impl TxProcessorService {
 
         let tx_hash_hex = itx_meta
             .as_ref()
-            .map(|(h, _)| hex_addr(h))
+            .map(|(h, _)| format!("0x{}", hex::encode(h)))
             .unwrap_or_default();
         let itx_timestamp = itx_meta
             .as_ref()
@@ -512,7 +512,7 @@ impl TxProcessorService {
             .unwrap_or_else(chrono::Utc::now);
 
         let event = SafeEvent::ModuleTransaction {
-            address: hex_addr(safe_address),
+            address: format!("0x{}", hex::encode(safe_address)),
             module: module_hex,
             tx_hash: tx_hash_hex,
             chain_id: self.chain_id.clone(),
@@ -667,7 +667,7 @@ async fn ensure_safe_contract(
 
     if result.rows_affected() > 0 {
         info!(
-            safe = hex_addr(safe_address),
+            safe = format!("0x{}", hex::encode(safe_address)),
             "TxProcessor: created SafeContract on setup (safety net)"
         );
     }
@@ -774,9 +774,9 @@ async fn insert_module_tx(
     .map_err(AppError::Database)?;
 
     debug!(
-        safe = hex_addr(safe_address),
+        safe = format!("0x{}", hex::encode(safe_address)),
         itx_id = decoded.internal_tx_id,
-        module = hex_addr(&module),
+        module = format!("0x{}", hex::encode(&module)),
         "inserted ModuleTransaction"
     );
     Ok(())
@@ -967,7 +967,7 @@ async fn insert_multisig_tx(
     let safe_tx_hash_bytes = safe_tx_hash.as_slice().to_vec();
 
     debug!(
-        safe = %hex_addr(&decoded.safe_address),
+        safe = %format!("0x{}", hex::encode(&decoded.safe_address)),
         safe_tx_hash = %safe_tx_hash,
         nonce = %nonce,
         "computed safe_tx_hash for execTransaction"
@@ -1067,14 +1067,14 @@ async fn insert_multisig_tx(
                     }
                 }
                 debug!(
-                    safe = %hex_addr(&decoded.safe_address),
+                    safe = %format!("0x{}", hex::encode(&decoded.safe_address)),
                     confirmations = sigs.len(),
                     "inserted MultisigConfirmation rows"
                 );
             }
             Err(e) => {
                 warn!(
-                    safe = %hex_addr(&decoded.safe_address),
+                    safe = %format!("0x{}", hex::encode(&decoded.safe_address)),
                     error = %e,
                     "failed to parse signatures for confirmations"
                 );
@@ -1101,10 +1101,6 @@ async fn insert_multisig_tx(
 }
 
 // ─── Conversion helpers ──────────────────────────────────────────────────────
-
-fn hex_addr(b: &[u8]) -> String {
-    format!("0x{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
-}
 
 /// Build an empty `SafeState` for a Safe we haven't seen before.
 fn initial_safe_state(safe_address: &[u8]) -> SafeState {
@@ -1780,19 +1776,6 @@ mod tests {
         assert!(json_to_addr_bytes(&serde_json::json!("0xabcd")).is_none());
         // Not a string
         assert!(json_to_addr_bytes(&serde_json::json!(42)).is_none());
-    }
-
-    // ── hex_addr helper test ──
-
-    #[test]
-    fn hex_addr_formats_correctly() {
-        let addr = vec![0xABu8, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89,
-                        0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89,
-                        0xAB, 0xCD, 0xEF, 0x42];
-        let formatted = hex_addr(&addr);
-        assert!(formatted.starts_with("0x"));
-        assert_eq!(formatted.len(), 42); // "0x" + 40 hex chars
-        assert_eq!(formatted, "0xabcdef0123456789abcdef0123456789abcdef42");
     }
 
     // ── initial_safe_state test ──

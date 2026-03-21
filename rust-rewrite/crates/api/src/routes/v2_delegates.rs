@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    address::{parse_address, to_checksum_hex},
+    address::{parse_address, require_address, to_checksum_hex},
     auth::{delegate_eip712_hash, recover_signer},
     errors::{code_error, ApiError},
     pagination::Page,
@@ -227,39 +227,18 @@ pub async fn create_delegate(
     Json(body): Json<CreateDelegateBody>,
 ) -> impl IntoResponse {
     // ── Parse addresses ──────────────────────────────────────────────────
-    let delegate_bytes = match parse_address(&body.delegate) {
+    let delegate_bytes = match require_address(&body.delegate, "Invalid delegate address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid delegate address",
-                vec![serde_json::Value::String(body.delegate)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
-    let delegator_bytes = match parse_address(&body.delegator) {
+    let delegator_bytes = match require_address(&body.delegator, "Invalid delegator address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid delegator address",
-                vec![serde_json::Value::String(body.delegator)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
     let safe_bytes = match body.safe.as_deref() {
-        Some(s) => match parse_address(s) {
+        Some(s) => match require_address(s, "Invalid safe address") {
             Ok(b) => Some(b.to_vec()),
-            Err(_) => {
-                return code_error(
-                    1,
-                    "Invalid safe address",
-                    vec![serde_json::Value::String(s.to_string())],
-                )
-                .into_response()
-            }
+            Err(r) => return r,
         },
         None => None,
     };
@@ -417,39 +396,18 @@ pub async fn delete_delegate(
     Json(body): Json<DeleteDelegateBody>,
 ) -> impl IntoResponse {
     // ── Parse addresses ──────────────────────────────────────────────────
-    let delegate_bytes = match parse_address(&delegate_address) {
+    let delegate_bytes = match require_address(&delegate_address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(delegate_address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
-    let delegator_bytes = match parse_address(&body.delegator) {
+    let delegator_bytes = match require_address(&body.delegator, "Invalid delegator address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid delegator address",
-                vec![serde_json::Value::String(body.delegator)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
     let safe_bytes = match body.safe.as_deref() {
-        Some(s) => match parse_address(s) {
+        Some(s) => match require_address(s, "Invalid safe address") {
             Ok(b) => Some(b.to_vec()),
-            Err(_) => {
-                return code_error(
-                    1,
-                    "Invalid safe address",
-                    vec![serde_json::Value::String(s.to_string())],
-                )
-                .into_response()
-            }
+            Err(r) => return r,
         },
         None => None,
     };

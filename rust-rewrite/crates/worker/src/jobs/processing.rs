@@ -71,9 +71,3 @@ pub async fn process_decoded_txs(
     }
 }
 
-/// Hex-encode a byte slice (used for logging).
-mod hex {
-    pub fn encode(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
-}

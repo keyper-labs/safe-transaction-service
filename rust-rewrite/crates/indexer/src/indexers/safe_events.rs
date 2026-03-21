@@ -54,10 +54,7 @@ impl SafeEventsIndexer {
         let topic0_list: Vec<serde_json::Value> = topics
             .iter()
             .map(|t| {
-                serde_json::Value::String(format!(
-                    "0x{}",
-                    t.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                ))
+                serde_json::Value::String(format!("0x{}", hex::encode(t.as_slice())))
             })
             .collect();
 
@@ -272,10 +269,10 @@ impl SafeEventsIndexer {
             // Emit INCOMING_ETHER event (SafeReceived = ether sent to this Safe)
             if value_bd != BigDecimal::from(0u64) {
                 if let Some(ref publisher) = self.event_publisher {
-                    let tx_hash_hex = format!("0x{}", tx_hash_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                    let tx_hash_hex = format!("0x{}", hex::encode(&tx_hash_bytes));
                     let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
                     let event = SafeEvent::IncomingEther {
-                        address: format!("0x{}", safe_addr_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        address: format!("0x{}", hex::encode(&safe_addr_bytes)),
                         tx_hash: tx_hash_hex.clone(),
                         value: value_bd.to_plain_string(),
                         chain_id: self.chain_id.clone(),
@@ -284,7 +281,7 @@ impl SafeEventsIndexer {
 
                     // Also emit OUTGOING_ETHER for the sender
                     let event = SafeEvent::OutgoingEther {
-                        address: format!("0x{}", sender_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        address: format!("0x{}", hex::encode(&sender_bytes)),
                         tx_hash: tx_hash_hex,
                         value: value_bd.to_plain_string(),
                         chain_id: self.chain_id.clone(),
@@ -489,10 +486,10 @@ impl SafeEventsIndexer {
 
                 // Emit OUTGOING_ETHER (Safe sending ether) + INCOMING_ETHER (recipient)
                 if let Some(ref publisher) = self.event_publisher {
-                    let tx_hash_hex = format!("0x{}", tx_hash_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                    let tx_hash_hex = format!("0x{}", hex::encode(&tx_hash_bytes));
                     let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
                     let event = SafeEvent::OutgoingEther {
-                        address: format!("0x{}", safe_addr_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        address: format!("0x{}", hex::encode(&safe_addr_bytes)),
                         tx_hash: tx_hash_hex.clone(),
                         value: child.value_bd.to_plain_string(),
                         chain_id: self.chain_id.clone(),
@@ -500,7 +497,7 @@ impl SafeEventsIndexer {
                     let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
 
                     let event = SafeEvent::IncomingEther {
-                        address: format!("0x{}", child.to_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                        address: format!("0x{}", hex::encode(&child.to_bytes)),
                         tx_hash: tx_hash_hex,
                         value: child.value_bd.to_plain_string(),
                         chain_id: self.chain_id.clone(),
@@ -592,10 +589,7 @@ impl SafeEventsIndexer {
             // in the address filter when the main scan ran.
             let setup_topic = format!(
                 "0x{}",
-                SafeSetup::SIGNATURE_HASH
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
+                hex::encode(SafeSetup::SIGNATURE_HASH.as_slice())
             );
             let block_hex = block_to_hex(block_number);
             let filter = LogFilter {
@@ -1013,10 +1007,7 @@ fn decode_safe_multisig_tx_args(log: &EthLog) -> Option<serde_json::Value> {
         checksum_addr(a.as_slice())
     };
     let bytes_hex = |b: &[u8]| -> String {
-        format!(
-            "0x{}",
-            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
-        )
+        format!("0x{}", hex::encode(b))
     };
 
     // Python stores U256 fields as JSON integers (not strings).
@@ -1086,10 +1077,7 @@ mod tests {
 
         let t0 = format!(
             "0x{}",
-            ExecutionSuccess::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(ExecutionSuccess::SIGNATURE_HASH.as_slice())
         );
         let name = SafeEventsIndexer::event_to_function_name(&t0);
         assert_eq!(name, None);
@@ -1121,10 +1109,7 @@ mod tests {
 
         let topic0 = format!(
             "0x{}",
-            SafeSetup::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(SafeSetup::SIGNATURE_HASH.as_slice())
         );
         // topics[1] = initiator (indexed) = address(1) padded to 32 bytes
         let topic1 = "0x0000000000000000000000000000000000000000000000000000000000000001";
@@ -1230,10 +1215,7 @@ mod tests {
     fn event_to_function_name_setup() {
         let t0 = format!(
             "0x{}",
-            SafeSetup::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(SafeSetup::SIGNATURE_HASH.as_slice())
         );
         assert_eq!(
             SafeEventsIndexer::event_to_function_name(&t0),
@@ -1247,10 +1229,7 @@ mod tests {
         use crate::indexers::events::SafeMultiSigTransaction;
         let t0 = format!(
             "0x{}",
-            SafeMultiSigTransaction::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(SafeMultiSigTransaction::SIGNATURE_HASH.as_slice())
         );
         assert_eq!(
             SafeEventsIndexer::event_to_function_name(&t0),
@@ -1264,10 +1243,7 @@ mod tests {
         use crate::indexers::events::AddedOwner;
         let t0 = format!(
             "0x{}",
-            AddedOwner::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(AddedOwner::SIGNATURE_HASH.as_slice())
         );
         assert_eq!(
             SafeEventsIndexer::event_to_function_name(&t0),
@@ -1280,10 +1256,7 @@ mod tests {
         use crate::indexers::events::RemovedOwner;
         let t0 = format!(
             "0x{}",
-            RemovedOwner::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(RemovedOwner::SIGNATURE_HASH.as_slice())
         );
         assert_eq!(
             SafeEventsIndexer::event_to_function_name(&t0),
@@ -1296,10 +1269,7 @@ mod tests {
         use crate::indexers::events::ChangedThreshold;
         let t0 = format!(
             "0x{}",
-            ChangedThreshold::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(ChangedThreshold::SIGNATURE_HASH.as_slice())
         );
         assert_eq!(
             SafeEventsIndexer::event_to_function_name(&t0),
@@ -1374,10 +1344,7 @@ mod tests {
 
         let execution_success_topic0 = format!(
             "0x{}",
-            ExecutionSuccess::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(ExecutionSuccess::SIGNATURE_HASH.as_slice())
         );
 
         // Valid event: topic0 only, txHash and payment in data (v1.3.0 layout)
@@ -1414,7 +1381,7 @@ mod tests {
             execution_success_topic0,
             format!(
                 "0x{}",
-                ExecutionSuccess::SIGNATURE_HASH.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                hex::encode(ExecutionSuccess::SIGNATURE_HASH.as_slice())
             ),
             "dangling event topic0 must be ExecutionSuccess"
         );
@@ -1480,7 +1447,7 @@ mod tests {
         use crate::indexers::events::*;
 
         let to_hex = |hash: alloy_primitives::B256| -> String {
-            format!("0x{}", hash.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            format!("0x{}", hex::encode(hash.as_slice()))
         };
 
         // Events that DO produce InternalTxDecoded rows
@@ -1524,10 +1491,7 @@ mod tests {
     fn decode_safe_setup_args_multiple_owners() {
         let topic0 = format!(
             "0x{}",
-            SafeSetup::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(SafeSetup::SIGNATURE_HASH.as_slice())
         );
         // topics[1] = initiator (indexed)
         let topic1 = "0x000000000000000000000000a21e2615ed32ce9ddfc53a1b0ccfe689e9152f25";
@@ -1587,10 +1551,7 @@ mod tests {
         let expected_hex = "0x442e715f626346e8c54381002da614f62bee8d27386535b2521ec8540898556e";
         let actual_hex = format!(
             "0x{}",
-            ExecutionSuccess::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(ExecutionSuccess::SIGNATURE_HASH.as_slice())
         );
         assert_eq!(
             actual_hex, expected_hex,
@@ -1605,10 +1566,7 @@ mod tests {
         let expected_hex = "0x141df868a6331af528e38c83b7aa03edc19be66e37ae67f9285bf4f8e3c6a1a8";
         let actual_hex = format!(
             "0x{}",
-            SafeSetup::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(SafeSetup::SIGNATURE_HASH.as_slice())
         );
         assert_eq!(
             actual_hex, expected_hex,
@@ -1624,10 +1582,7 @@ mod tests {
         let expected_hex = "0x4f51faf6c4561ff95f067657e43439f0f856d97c04d9ec9070a6199ad418e235";
         let actual_hex = format!(
             "0x{}",
-            ProxyCreationV130::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(ProxyCreationV130::SIGNATURE_HASH.as_slice())
         );
         assert_eq!(
             actual_hex, expected_hex,
@@ -1689,10 +1644,7 @@ mod tests {
         use crate::indexers::events::SafeReceived;
         let t0 = format!(
             "0x{}",
-            SafeReceived::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(SafeReceived::SIGNATURE_HASH.as_slice())
         );
         assert!(is_safe_received_event(&t0));
         assert!(!is_safe_received_event("0x0000000000000000000000000000000000000000000000000000000000000000"));
@@ -1705,10 +1657,7 @@ mod tests {
         use crate::indexers::events::SafeReceived;
         let t0 = format!(
             "0x{}",
-            SafeReceived::SIGNATURE_HASH
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(SafeReceived::SIGNATURE_HASH.as_slice())
         );
         // sender = 0x1111...1111
         let sender_topic = "0x0000000000000000000000001111111111111111111111111111111111111111";

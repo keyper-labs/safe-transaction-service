@@ -53,14 +53,6 @@ pub fn hex_to_bigdecimal(hex: &str) -> BigDecimal {
     BigDecimal::from(v)
 }
 
-/// Format raw bytes as a "0x..." lowercase hex string.
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    format!(
-        "0x{}",
-        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    )
-}
-
 // ── DB lookup helpers ───────────────────────────────────────────────────────
 
 /// Query DB for block numbers that already exist in `history_ethereumblock`.
@@ -112,7 +104,7 @@ pub async fn find_known_tx_hashes(
     .await
     .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
     // Convert back to "0x..." hex for set membership against the original hashes.
-    Ok(rows.into_iter().map(|b| bytes_to_hex(&b)).collect())
+    Ok(rows.into_iter().map(|b| format!("0x{}", hex::encode(&b))).collect())
 }
 
 // ── Block insert ────────────────────────────────────────────────────────────
@@ -515,12 +507,6 @@ mod tests {
     #[test]
     fn hex_to_bigdecimal_empty() {
         assert_eq!(hex_to_bigdecimal("0x"), BigDecimal::from(0u64));
-    }
-
-    #[test]
-    fn bytes_to_hex_roundtrip() {
-        let bytes = vec![0xde, 0xad, 0xbe, 0xef];
-        assert_eq!(bytes_to_hex(&bytes), "0xdeadbeef");
     }
 
     #[test]

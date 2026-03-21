@@ -158,25 +158,6 @@ async fn eth_call(rpc: &Arc<RpcClient>, to: &str, data: &str) -> Result<String, 
         .ok_or_else(|| "eth_call did not return a string".to_string())
 }
 
-/// Hex-encode bytes.
-mod hex {
-    pub fn encode(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    pub fn decode(hex: &str) -> Result<Vec<u8>, String> {
-        if hex.len() % 2 != 0 {
-            return Err("odd hex length".into());
-        }
-        (0..hex.len() / 2)
-            .map(|i| {
-                u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-                    .map_err(|e| format!("hex decode: {e}"))
-            })
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

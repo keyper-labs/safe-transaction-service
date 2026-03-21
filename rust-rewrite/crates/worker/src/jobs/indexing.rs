@@ -402,7 +402,7 @@ pub async fn index_safe_events(
                 // events for this Safe later in the same batch are NOT skipped.
                 if is_proxy_creation {
                     if let Some((proxy_bytes, _)) = extract_proxy_from_creation(log) {
-                        let proxy_hex = format!("0x{}", proxy_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                        let proxy_hex = format!("0x{}", hex::encode(&proxy_bytes));
                         known_safe_addrs.insert(proxy_hex);
                     }
                 }

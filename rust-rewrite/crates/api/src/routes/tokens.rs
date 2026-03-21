@@ -7,8 +7,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    address::{parse_address, to_checksum_hex},
-    errors::{code_error, ApiError},
+    address::{parse_address, require_address, to_checksum_hex},
+    errors::ApiError,
     pagination::{LimitOffset, Page},
     state::AppState,
 };
@@ -137,16 +137,9 @@ pub async fn get_token(
     State(state): State<AppState>,
     Path(address): Path<String>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Invalid ethereum address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid ethereum address",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     let repo = TokenRepo { pool: &state.db };

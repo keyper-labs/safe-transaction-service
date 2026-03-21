@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::{
-    address::{parse_address, to_checksum_hex},
-    errors::{code_error, ApiError},
+    address::{require_address, to_checksum_hex},
+    errors::ApiError,
     pagination::Page,
     state::AppState,
 };
@@ -51,16 +51,9 @@ pub async fn safe_info(
     State(state): State<AppState>,
     Path(address): Path<String>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
     // Check Safe exists
     let sc_repo = SafeContractRepo { pool: &state.db };
@@ -239,7 +232,7 @@ fn decode_bytes_value(args: &[u8], offset: usize) -> String {
     if length == 0 { return "0x".to_string(); }
     if offset + 32 + length > args.len() { return "0x".to_string(); }
     let bytes = &args[offset + 32..offset + 32 + length];
-    format!("0x{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    format!("0x{}", hex::encode(bytes))
 }
 
 #[utoipa::path(
@@ -259,16 +252,9 @@ pub async fn safe_creation(
     State(state): State<AppState>,
     Path(address): Path<String>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     let repo = SafeContractRepo { pool: &state.db };
@@ -278,9 +264,7 @@ pub async fn safe_creation(
         Err(e) => return ApiError::internal(&e.to_string()).into_response(),
     };
 
-    let setup_data_hex = info.setup_data.as_ref().map(|d| {
-        format!("0x{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>())
-    });
+    let setup_data_hex = info.setup_data.as_ref().map(|d| format!("0x{}", hex::encode(d)));
     let data_decoded = info.setup_data.as_deref().and_then(decode_setup_data);
     let salt_nonce_str = info.salt_nonce.as_ref().map(|n| {
         // BigDecimal → integer string (strip trailing ".0" if present)
@@ -292,13 +276,7 @@ pub async fn safe_creation(
     let response = SafeCreationResponse {
         created: Some(info.created.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
         creator: info.creator.as_ref().map(|c| to_checksum_hex(c)),
-        transaction_hash: Some(format!(
-            "0x{}",
-            info.transaction_hash
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        )),
+        transaction_hash: Some(format!("0x{}", hex::encode(&info.transaction_hash))),
         factory_address: info.factory_address.as_ref().map(|f| to_checksum_hex(f)),
         master_copy: info.master_copy.as_ref().map(|m| to_checksum_hex(m)),
         setup_data: setup_data_hex,
@@ -452,16 +430,9 @@ pub async fn safe_balances(
     Path(address): Path<String>,
     Query(params): Query<BalanceQueryParams>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Checksum address validation failed") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Checksum address validation failed",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     let only_trusted = parse_bool_param(&params.trusted);
@@ -788,9 +759,9 @@ pub async fn safe_export(
     Path(address): Path<String>,
     Query(params): Query<ExportParams>,
 ) -> impl IntoResponse {
-    let safe_addr = match parse_address(&address) {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
+    let safe_addr = match require_address(&address, "Checksum address validation failed") {
+        Ok(b) => b,
+        Err(r) => return r,
     };
 
     // Verify Safe exists
@@ -1026,8 +997,7 @@ SELECT COUNT(*) as count FROM export WHERE rn = 1
     let results: Vec<ExportTransactionResponse> = rows
         .iter()
         .map(|r| {
-            let tx_hash_hex: String =
-                r.transaction_hash.iter().map(|b| format!("{b:02x}")).collect();
+            let tx_hash_hex = hex::encode(&r.transaction_hash);
             ExportTransactionResponse {
                 safe: safe_hex.clone(),
                 from_addr: to_checksum_hex(&r.from_addr),

@@ -2213,3 +2213,90 @@ RPC Verification: **63 rust_correct, 0 python_correct** — Rust is never wrong.
 | **P2** | Owner/module list ordering | 17 MEDIUMs — same set, different linked-list traversal order vs event replay order |
 | **P2** | Transfers for Safe 0x0b2a31 | 1 MEDIUM — Python has 9 transfers, Rust has 0. To investigate. |
 | **P3** | gas_used NULL for ERC20-enriched rows | 1.8M rows have tx data but no receipt data (gas_used/status/logs). Could backfill with receipts if needed. |
+
+---
+
+## Pre-existing Integration Test Failures
+
+Discovered during P0 code quality refactoring (2026-03-21). These failures exist on the clean `b040e92a` commit and are **not** regressions. Tracked here for future resolution.
+
+### Test Environment
+
+```bash
+docker compose -f docker-compose.test.yml up -d
+DATABASE_URL=postgres://postgres:postgres@localhost:5435/safe_tx_test \
+REDIS_URL=redis://localhost:6381 \
+RABBITMQ_URL=amqp://guest:guest@localhost:5673 \
+cargo test --workspace -- --include-ignored
+```
+
+### Failures by Category
+
+#### 1. API about/health endpoint routing (2 tests)
+
+| Test | File | Error | Root Cause |
+|------|------|-------|------------|
+| `about_returns_json` | `api/src/routes/about.rs:409` | `left: 404, right: 200` | Test builds router without trailing-slash normalization layer, so `/api/v1/about` doesn't match `/api/v1/about/` |
+| `health_check_returns_200` | `api/src/routes/health.rs:39` | `left: 404, right: 200` | Same trailing-slash issue |
+
+**Fix:** Add trailing-slash layer to the test router, or adjust test URIs.
+
+#### 2. v2 parity mismatches (2 tests)
+
+| Test | File | Error | Root Cause |
+|------|------|-------|------------|
+| `test_v2_about_returns_json` | `api/tests/test_v2.rs:595` | `"Safe Transaction Indexer (Rust)" != "Safe Transaction Service"` | App returns Rust name, test expects Django name |
+| `test_v2_multisig_txs_invalid_ordering_returns_400` | `api/tests/test_v2.rs:327` | `left: 200, right: 422` | Rust silently ignores invalid ordering fields (Django DRF behavior), test expects 422 |
+
+**Fix:** Update test assertions to match Rust behavior, or decide on desired behavior.
+
+#### 3. Balance/token tests needing RPC (3 tests)
+
+| Test | File | Error | Root Cause |
+|------|------|-------|------------|
+| `test_balance_net_computation` | `api/tests/test_tokens.rs:598` | `should have an ERC20 balance entry` | Needs `eth_call` to query on-chain balances; test DB has transfers but no mock RPC |
+| `test_balances_with_erc20_transfer` | `api/tests/test_tokens.rs` | Similar | Same — balance endpoint calls RPC |
+| `test_safe_balances_returns_token_info` | `api/tests/test_services.rs` | 500 error | Same — balance service calls RPC |
+
+**Fix:** Mock the RPC client in balance tests, or set `ETHEREUM_NODE_URL` to a chain with the seeded test addresses.
+
+#### 4. Transfer filter queries returning 500 (3 tests)
+
+| Test | File | Error | Root Cause |
+|------|------|-------|------------|
+| `test_transfers_filter_erc20_false` | `api/tests/test_transfers.rs:1358` | `left: 500, right: 200` | Filter query hits SQL error — likely missing column or type mismatch in filter SQL |
+| `test_transfers_filter_erc721_only` | `api/tests/test_transfers.rs` | Same 500 | Same root cause |
+| `test_transfers_filter_ether_only_returns_empty` | `api/tests/test_transfers.rs` | Same 500 | Same root cause |
+
+**Fix:** Debug the SQL query in `TransferRepo` with filter parameters enabled. Likely a type cast issue in the WHERE clause.
+
+#### 5. Worker indexing tests needing live RPC (4 tests)
+
+| Test | File | Error | Root Cause |
+|------|------|-------|------------|
+| `test_reorg_service_recover_from_reorg_cleans_blocks` | `worker/tests/test_services.rs` | `blocks < 2000 should remain: left: 0, right: 2` | Needs `eth_getBlockByNumber` from a real chain |
+| `test_reorg_service_detects_mismatched_block_hash` | `worker/tests/test_services.rs` | Similar | Same — reorg detection fetches blocks via RPC |
+| `test_safe_events_process_log_inserts_rows` | `worker/tests/test_services.rs` | DB assertion | Needs RPC for `eth_getLogs` |
+| `test_safe_events_process_log_is_idempotent` | `worker/tests/test_services.rs` | DB assertion | Same |
+
+**Fix:** These are true integration tests needing a live chain. Either mock the RPC layer or run against a local devnet (Anvil/Hardhat).
+
+#### 6. Indexer tx processor test (1 test)
+
+| Test | File | Error | Root Cause |
+|------|------|-------|------------|
+| `process_for_safe_creates_multisig_transactions` | `indexer/tests/test_multisig_tx.rs` | Assertion failure | Needs seeded `InternalTxDecoded` rows with specific Safe addresses; test DB seed may be incomplete |
+
+**Fix:** Ensure `seed_qa.sql` includes the test data this test expects, or create test-specific fixtures.
+
+#### Summary
+
+| Category | Tests | Priority | Effort |
+|----------|-------|----------|--------|
+| Router trailing-slash in unit tests | 2 | P1 | Small |
+| v2 assertion mismatches | 2 | P2 | Small |
+| Balance tests need RPC mock | 3 | P2 | Medium |
+| Transfer filter SQL error | 3 | P1 | Small |
+| Worker tests need live RPC | 4 | P3 | Medium |
+| Indexer seed data gap | 1 | P2 | Small |
+| **Total** | **15** | | |

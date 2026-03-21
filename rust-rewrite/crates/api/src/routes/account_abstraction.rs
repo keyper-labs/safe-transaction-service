@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::types::BigDecimal;
 
 use crate::{
-    address::{parse_address, to_checksum_hex},
+    address::{require_address, to_checksum_hex},
     auth::recover_signer,
     errors::{code_error, ApiError},
     pagination::{LimitOffset, Page},
@@ -22,10 +22,6 @@ use common::repositories::account_abstraction::{
 use common::repositories::safe_last_status::SafeLastStatusRepo;
 
 // ─── Response types ──────────────────────────────────────────────────────────
-
-fn to_hex(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(bytes))
-}
 
 fn bd_to_string(bd: &sqlx::types::BigDecimal) -> String {
     bd.to_plain_string()
@@ -79,20 +75,20 @@ fn user_op_to_response(
     op: &common::models::account_abstraction::UserOperation,
 ) -> UserOperationResponse {
     UserOperationResponse {
-        ethereum_tx_hash: op.ethereum_tx_id.as_deref().map(to_hex),
+        ethereum_tx_hash: op.ethereum_tx_id.as_deref().map(|b| format!("0x{}", hex::encode(b))),
         sender: to_checksum_hex(&op.sender),
-        user_operation_hash: to_hex(&op.hash),
+        user_operation_hash: format!("0x{}", hex::encode(&op.hash)),
         nonce: bd_to_string(&op.nonce),
-        init_code: op.init_code.as_ref().map(|b| to_hex(b)),
-        call_data: op.call_data.as_ref().map(|b| to_hex(b)),
+        init_code: op.init_code.as_ref().map(|b| format!("0x{}", hex::encode(b))),
+        call_data: op.call_data.as_ref().map(|b| format!("0x{}", hex::encode(b))),
         call_gas_limit: bd_to_string(&op.call_gas_limit),
         verification_gas_limit: bd_to_string(&op.verification_gas_limit),
         pre_verification_gas: bd_to_string(&op.pre_verification_gas),
         max_fee_per_gas: bd_to_string(&op.max_fee_per_gas),
         max_priority_fee_per_gas: bd_to_string(&op.max_priority_fee_per_gas),
         paymaster: op.paymaster.as_ref().map(|b| to_checksum_hex(b)),
-        paymaster_data: op.paymaster_data.as_ref().map(|b| to_hex(b)),
-        signature: op.signature.as_ref().map(|b| to_hex(b)),
+        paymaster_data: op.paymaster_data.as_ref().map(|b| format!("0x{}", hex::encode(b))),
+        signature: op.signature.as_ref().map(|b| format!("0x{}", hex::encode(b))),
         entry_point: to_checksum_hex(&op.entry_point),
     }
 }
@@ -120,7 +116,7 @@ fn safe_op_to_response(
     SafeOperationResponse {
         created: op.created.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         modified: op.modified.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-        safe_operation_hash: to_hex(&op.hash),
+        safe_operation_hash: format!("0x{}", hex::encode(&op.hash)),
         valid_after: op.valid_after.map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
         valid_until: op.valid_until.map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
         module_address: to_checksum_hex(&op.module_address),
@@ -167,7 +163,7 @@ fn build_prepared_signature(
         }
     }
 
-    Some(to_hex(&sig_bytes))
+    Some(format!("0x{}", hex::encode(&sig_bytes)))
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -283,16 +279,9 @@ pub async fn list_safe_operations(
     pagination: LimitOffset,
     Query(params): Query<SafeOperationListParams>,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Invalid ethereum address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid ethereum address",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     let filter = params.to_filter();
@@ -488,16 +477,9 @@ pub async fn list_user_operations(
     Path(address): Path<String>,
     pagination: LimitOffset,
 ) -> impl IntoResponse {
-    let addr_bytes = match parse_address(&address) {
+    let addr_bytes = match require_address(&address, "Invalid ethereum address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid ethereum address",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     let user_op_repo = UserOperationRepo { pool: &state.db };
@@ -764,42 +746,21 @@ pub async fn create_safe_operation(
     Json(body): Json<CreateSafeOperationBody>,
 ) -> impl IntoResponse {
     // 1. Parse and validate Safe address
-    let safe_bytes = match parse_address(&address) {
+    let safe_bytes = match require_address(&address, "Invalid Safe address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid Safe address",
-                vec![serde_json::Value::String(address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // 2. Parse entry_point address
-    let entry_point_bytes = match parse_address(&body.entry_point) {
+    let entry_point_bytes = match require_address(&body.entry_point, "Invalid entry_point address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid entry_point address",
-                vec![serde_json::Value::String(body.entry_point)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // 3. Parse module_address
-    let module_bytes = match parse_address(&body.module_address) {
+    let module_bytes = match require_address(&body.module_address, "Invalid module_address") {
         Ok(b) => b,
-        Err(_) => {
-            return code_error(
-                1,
-                "Invalid module_address",
-                vec![serde_json::Value::String(body.module_address)],
-            )
-            .into_response()
-        }
+        Err(r) => return r,
     };
 
     // 4. Parse and validate signature (must be at least 65 bytes)
@@ -1228,12 +1189,6 @@ mod tests {
         let hash = "0xabcdef";
         let result = parse_hash(hash);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_to_hex() {
-        assert_eq!(to_hex(&[0xDE, 0xAD]), "0xdead");
-        assert_eq!(to_hex(&[]), "0x");
     }
 
     #[test]
