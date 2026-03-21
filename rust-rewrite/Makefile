@@ -7,16 +7,17 @@
 #   make cycle      — ship + parity (deploy then verify)
 # ──────────────────────────────────────────────────────────────────────────────
 
-NAMESPACE     := sonic-rust
-IMAGE         := registry.digitalocean.com/palmera/safe-tx-service-rust
-TAG           := latest
-PYTHON_URL    := https://prod.sonic.keypersafe.xyz
-RUST_URL      := http://localhost:8001
-PARITY_REPORT := /tmp/parity_report.json
-CYCLE_LOG     := parity_cycles.log
-BUGS_DOC      := INDEXER_BUGS_AND_FIXES.md
+NAMESPACE     ?= sonic-rust
+REGISTRY      ?= registry.digitalocean.com/palmera
+IMAGE         ?= $(REGISTRY)/safe-tx-service-rust
+TAG           ?= latest
+PYTHON_URL    ?= https://prod.sonic.keypersafe.xyz
+RUST_URL      ?= http://localhost:8001
+PARITY_REPORT ?= /tmp/parity_report.json
+CYCLE_LOG     ?= parity_cycles.log
+BUGS_DOC      ?= docs/operations/BUGS_AND_FIXES.md
 
-SAFE_ETH_RUST := ../../safe-eth-rust
+SAFE_ETH_RUST ?= $(HOME)/safe-eth-rust
 
 .PHONY: help build push ship parity cycle status logs-api logs-worker test check vendor
 

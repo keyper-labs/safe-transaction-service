@@ -1,0 +1,56 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rust-tx-api-config
+  namespace: sonic-rust
+data:
+  # ── Database ─────────────────────────────────────────────────────────────
+  # Set DATABASE_URL via a Secret + secretKeyRef in the deployment manifest.
+  # DATABASE_URL: "postgres://user:pass@host:5432/dbname"
+  DB_MIN_CONNECTIONS: "4"
+  DB_MAX_CONNECTIONS: "50"
+  DB_STATEMENT_TIMEOUT_MS: "60000"
+
+  # ── RPC ────────────────────────────────────────────────────────────────
+  # Comma-separated endpoints for round-robin. Set via Secret if keys are private.
+  # ETHEREUM_NODE_URL: "https://rpc.example.com"
+  ETHEREUM_TRACING_NODE_URL: ""
+
+  # ── Chain ────────────────────────────────────────────────────────────────
+  ETH_L2_NETWORK: "true"
+  ETH_REORG_BLOCKS: "200"
+  CHAIN_ID: "146"
+
+  # ── Redis (in-namespace) ────────────────────────────────────────────────
+  REDIS_URL: "redis://redis:6379/0"
+
+  # ── Events ──────────────────────────────────────────────────────────────
+  # Set EVENTS_QUEUE_URL via Secret if RabbitMQ credentials are private.
+  DISABLE_SERVICE_EVENTS: "true"
+
+  # ── Tokens ──────────────────────────────────────────────────────────────
+  TOKENS_LOGO_BASE_URI: "https://safe-transaction-assets.safe.global/"
+
+  # ── API ─────────────────────────────────────────────────────────────────
+  PORT: "8000"
+  DEBUG: "0"
+
+  # ── Indexing Tuning ─────────────────────────────────────────────────────
+  ETH_EVENTS_BLOCK_PROCESS_LIMIT: "3000"
+  ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX: "10000"
+  ETH_ERC20_BLOCK_PROCESS_LIMIT: "200"
+  ETH_ERC20_BLOCK_PROCESS_LIMIT_MAX: "10000"
+  ETH_PROXY_BLOCK_PROCESS_LIMIT: "200000"
+
+  # ── Shard Adaptive Tuning (all in ms) ───────────────────────────────────
+  SHARD_INITIAL_BATCH: "5000"
+  SHARD_ADAPTIVE_HALVE_MS: "120000"
+  SHARD_ADAPTIVE_SHRINK_MS: "90000"
+  SHARD_ADAPTIVE_GROW_MS: "15000"
+  SHARD_ADAPTIVE_DOUBLE_MS: "5000"
+
+  # ── Logging ─────────────────────────────────────────────────────────────
+  RUST_LOG: "debug,sqlx=warn,hyper=warn,tower=warn,h2=warn,rustls=warn"
+
+  # NOTE: TOTAL_SHARDS and POD_NAME (used to derive WORKER_SHARD_ID) are
+  # injected by the worker StatefulSet via env/downward API, not this ConfigMap.

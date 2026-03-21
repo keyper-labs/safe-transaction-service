@@ -75,7 +75,7 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
       REDIS_URL: redis://redis:6379
-      ETHEREUM_NODE_URL: "https://rpc.sentio.xyz/sonic-mainnet,https://rpc.soniclabs.com"
+      ETHEREUM_NODE_URL: "${ETHEREUM_NODE_URL:-https://rpc.soniclabs.com}"
       ETH_L2_NETWORK: "true"
       ETH_REORG_BLOCKS: "200"
       CHAIN_ID: "146"
@@ -104,7 +104,7 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
       REDIS_URL: redis://redis:6379
-      ETHEREUM_NODE_URL: "https://rpc.sentio.xyz/sonic-mainnet,https://rpc.soniclabs.com"
+      ETHEREUM_NODE_URL: "${ETHEREUM_NODE_URL:-https://rpc.soniclabs.com}"
       ETH_L2_NETWORK: "true"
       ETH_REORG_BLOCKS: "200"
       CHAIN_ID: "146"

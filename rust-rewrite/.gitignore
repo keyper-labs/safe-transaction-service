@@ -11,5 +11,5 @@ scripts/parity_debug*.json
 scripts/parity_baseline*.json
 scripts/sonic_baseline*.json
 
-# K8s configmaps with secrets (passwords, tokens)
-k8s/env-configmap.yaml
+# K8s secrets (not configmaps — those are credential-free now)
+k8s/**/secrets.yaml

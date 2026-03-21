@@ -29,8 +29,8 @@ fn hex_decode(hex: &str) -> Vec<u8> {
 }
 
 const DB_URL: &str = "postgres://postgres:postgres@localhost:5435/safe_tx_test";
-const RPC_URL: &str =
-    "https://lively-greatest-tab.quiknode.pro/542448ba03f1ac656c906cd4536bda8a7284e96b";
+// Override with ETHEREUM_NODE_URL env var
+const RPC_URL: &str = "https://rpc.soniclabs.com";
 
 async fn test_pool() -> sqlx::PgPool {
     let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DB_URL.into());

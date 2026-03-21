@@ -64,11 +64,10 @@ Two Rust namespaces exist on the DigitalOcean K8s cluster, each with its own dat
 
 **VPC-only access**: Both DBs are on private DigitalOcean IPs. To query from local machine, use `kubectl run` with a psql pod, or use the external Google Cloud SQL proxy IPs below.
 
-| Service | External IP (Google Cloud SQL) | DSN |
-|---------|-------------------------------|-----|
-| Python (Django) | `104.199.5.23:5432` | `postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@104.199.5.23:5432/postgres_sonic_migration` |
-| Rust (`sonic-rust`) | `34.38.61.238:5432` | `postgres://postgres:28K1llQpyk01RmfOgvMAzW5WbOM409z1@34.38.61.238:5432/sonic_rust` |
-| Rust (`sonic-test-rust`) | *(VPC only)* | `postgres://postgres:1BHpJj3wBoDJxDx5UietSYr5lpPfUWtX@10.73.176.189:5432/postgres_sonic-test-rust` |
+| Service | DSN |
+|---------|-----|
+| Python (Django) | Set via `--python-dsn` or `PYTHON_DSN` env var |
+| Rust | Set via `--rust-dsn` or `RUST_DSN` env var |
 
 The default `--rust-dsn` points to the `sonic-rust` DB (external IP). To target `sonic-test-rust` instead, use:
 

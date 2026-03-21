@@ -74,7 +74,7 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
       REDIS_URL: redis://redis:6379
-      ETHEREUM_NODE_URL: https://winter-warmhearted-aura.sonic-mainnet.quiknode.pro/0df2599a0026e82f300760139f18c2132104492b/
+      ETHEREUM_NODE_URL: ${ETHEREUM_NODE_URL:-https://rpc.soniclabs.com}
       ETH_L2_NETWORK: "true"
       ETH_REORG_BLOCKS: "200"
       PORT: "8000"
@@ -94,7 +94,7 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/safe_tx_test
       REDIS_URL: redis://redis:6379
-      ETHEREUM_NODE_URL: https://winter-warmhearted-aura.sonic-mainnet.quiknode.pro/0df2599a0026e82f300760139f18c2132104492b/
+      ETHEREUM_NODE_URL: ${ETHEREUM_NODE_URL:-https://rpc.soniclabs.com}
       ETH_L2_NETWORK: "true"
       ETH_REORG_BLOCKS: "200"
       # Batch sizes tuned for Sonic Mainnet (high log density)

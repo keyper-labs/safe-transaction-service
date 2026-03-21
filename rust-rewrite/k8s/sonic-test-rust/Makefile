@@ -74,7 +74,7 @@ rollback-ingress:
 # ── Ship (build + push + deploy by SHA) ────────────────────────────────────────
 
 ship:
-	cd ../.. && docker build --platform linux/amd64 -t $(IMAGE):$(TAG) -f Dockerfile .
+	docker build --platform linux/amd64 -t $(IMAGE):$(TAG) -f ../../Dockerfile ../..
 	docker push $(IMAGE):$(TAG)
 	$(eval DIGEST := $(shell docker inspect --format='{{index .RepoDigests 0}}' $(IMAGE):$(TAG) 2>/dev/null || docker image inspect $(IMAGE):$(TAG) --format='{{index .RepoDigests 0}}'))
 	@echo "Deploying image: $(DIGEST)"
