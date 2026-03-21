@@ -519,7 +519,7 @@ impl ProxyFactoryIndexer {
 /// - `createProxyWithCallback(address,bytes,uint256,address)` selector 0x1e52b518
 ///
 /// Returns (setup_data_bytes, salt_nonce_u64).
-pub fn decode_proxy_call_input(input: &[u8]) -> (Option<Vec<u8>>, Option<u64>) {
+pub(crate) fn decode_proxy_call_input(input: &[u8]) -> (Option<Vec<u8>>, Option<u64>) {
     if input.len() < 4 {
         return (None, None);
     }

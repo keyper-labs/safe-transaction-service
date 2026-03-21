@@ -32,6 +32,33 @@ impl ApiError {
     }
 }
 
+// ── From implementations for ergonomic `?` usage in handlers ──
+
+impl From<common::errors::AppError> for ApiError {
+    fn from(err: common::errors::AppError) -> Self {
+        match err {
+            common::errors::AppError::NotFound(msg) => ApiError(StatusCode::NOT_FOUND, msg),
+            common::errors::AppError::InvalidAddress(msg) => {
+                ApiError(StatusCode::UNPROCESSABLE_ENTITY, msg)
+            }
+            common::errors::AppError::InvalidSignature(msg) => {
+                ApiError(StatusCode::UNPROCESSABLE_ENTITY, msg)
+            }
+            common::errors::AppError::BadRequest(msg) => ApiError(StatusCode::BAD_REQUEST, msg),
+            other => ApiError(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        }
+    }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(err: sqlx::Error) -> Self {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {err}"),
+        )
+    }
+}
+
 /// Returns a Python-compatible error response body.
 /// Format: {"code": N, "message": "...", "arguments": [...]}
 pub fn code_error(
@@ -124,5 +151,76 @@ mod tests {
         let err = ApiError::bad_request("bad request");
         let response = err.into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // ── From<AppError> conversion tests ──
+
+    #[test]
+    fn from_app_error_not_found_maps_to_404() {
+        let app_err = common::errors::AppError::NotFound("Safe not found".into());
+        let api_err = ApiError::from(app_err);
+        assert_eq!(api_err.0, StatusCode::NOT_FOUND);
+        assert_eq!(api_err.1, "Safe not found");
+    }
+
+    #[test]
+    fn from_app_error_invalid_address_maps_to_422() {
+        let app_err = common::errors::AppError::InvalidAddress("bad address".into());
+        let api_err = ApiError::from(app_err);
+        assert_eq!(api_err.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(api_err.1, "bad address");
+    }
+
+    #[test]
+    fn from_app_error_invalid_signature_maps_to_422() {
+        let app_err = common::errors::AppError::InvalidSignature("bad sig".into());
+        let api_err = ApiError::from(app_err);
+        assert_eq!(api_err.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(api_err.1, "bad sig");
+    }
+
+    #[test]
+    fn from_app_error_bad_request_maps_to_400() {
+        let app_err = common::errors::AppError::BadRequest("missing field".into());
+        let api_err = ApiError::from(app_err);
+        assert_eq!(api_err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(api_err.1, "missing field");
+    }
+
+    #[test]
+    fn from_app_error_config_maps_to_500() {
+        let app_err = common::errors::AppError::Config("bad config".into());
+        let api_err = ApiError::from(app_err);
+        assert_eq!(api_err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(api_err.1.contains("bad config"));
+    }
+
+    #[test]
+    fn from_app_error_internal_maps_to_500() {
+        let app_err = common::errors::AppError::Internal("unexpected".into());
+        let api_err = ApiError::from(app_err);
+        assert_eq!(api_err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(api_err.1.contains("unexpected"));
+    }
+
+    #[test]
+    fn from_app_error_database_maps_to_500() {
+        // sqlx::Error doesn't have a simple constructor, so we use the AppError::Database
+        // variant with a PoolTimedOut error which is easy to construct.
+        let sqlx_err = sqlx::Error::PoolTimedOut;
+        let app_err = common::errors::AppError::Database(sqlx_err);
+        let api_err = ApiError::from(app_err);
+        assert_eq!(api_err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(api_err.1.contains("Database error"));
+    }
+
+    // ── From<sqlx::Error> conversion tests ──
+
+    #[test]
+    fn from_sqlx_error_maps_to_500() {
+        let sqlx_err = sqlx::Error::PoolTimedOut;
+        let api_err = ApiError::from(sqlx_err);
+        assert_eq!(api_err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(api_err.1.starts_with("Database error:"));
     }
 }

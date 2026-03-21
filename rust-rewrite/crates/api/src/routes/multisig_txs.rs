@@ -130,7 +130,7 @@ fn parse_datetime(s: &str) -> Option<DateTime<Utc>> {
 
 /// Format a DateTime<Utc> to match Python's isoformat() with Z suffix.
 /// Includes microseconds when non-zero (matching Django's DateTimeField output).
-pub fn fmt_dt(dt: &DateTime<Utc>) -> String {
+pub(crate) fn fmt_dt(dt: &DateTime<Utc>) -> String {
     let us = dt.nanosecond() / 1000;
     if us == 0 {
         dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
@@ -142,18 +142,18 @@ pub fn fmt_dt(dt: &DateTime<Utc>) -> String {
 // ── Execution info (from ethereum_tx + ethereum_block JOIN) ──────────────────
 
 #[derive(Debug)]
-pub struct MultisigExecInfo {
-    pub execution_date: DateTime<Utc>,
-    pub block_number: i32,
-    pub executor: Option<Vec<u8>>,
-    pub eth_gas_price: BigDecimal,
-    pub max_fee_per_gas: Option<BigDecimal>,
-    pub max_priority_fee_per_gas: Option<BigDecimal>,
-    pub gas_used: Option<BigDecimal>,
+pub(crate) struct MultisigExecInfo {
+    pub(crate) execution_date: DateTime<Utc>,
+    pub(crate) block_number: i32,
+    pub(crate) executor: Option<Vec<u8>>,
+    pub(crate) eth_gas_price: BigDecimal,
+    pub(crate) max_fee_per_gas: Option<BigDecimal>,
+    pub(crate) max_priority_fee_per_gas: Option<BigDecimal>,
+    pub(crate) gas_used: Option<BigDecimal>,
 }
 
 /// Load execution details for an executed multisig tx by its ethereum_tx_id.
-pub async fn load_exec_info(
+pub(crate) async fn load_exec_info(
     pool: &sqlx::PgPool,
     ethereum_tx_id: &[u8],
 ) -> Option<MultisigExecInfo> {
@@ -186,11 +186,11 @@ pub async fn load_exec_info(
 ///
 /// Re-exported from `common::repositories::multisig_transaction` so that
 /// existing call sites in the API crate continue to work.
-pub use common::repositories::multisig_transaction::load_confirmations_required;
+pub(crate) use common::repositories::multisig_transaction::load_confirmations_required;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-pub fn sig_type_name(t: i16) -> &'static str {
+pub(crate) fn sig_type_name(t: i16) -> &'static str {
     match t {
         0 => "CONTRACT_SIGNATURE",
         1 => "APPROVED_HASH",
@@ -200,17 +200,17 @@ pub fn sig_type_name(t: i16) -> &'static str {
     }
 }
 
-pub fn bytes_to_checksum_opt(b: &Option<Vec<u8>>) -> Option<String> {
+pub(crate) fn bytes_to_checksum_opt(b: &Option<Vec<u8>>) -> Option<String> {
     b.as_ref().map(|v| to_checksum_hex(v))
 }
 
 /// Public wrapper for parse_datetime, used by v2 handlers.
-pub fn parse_datetime_pub(s: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_datetime_pub(s: &str) -> Option<DateTime<Utc>> {
     parse_datetime(s)
 }
 
 /// Public wrapper for parse_hash, used by v2 handlers.
-pub fn parse_hash_pub(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn parse_hash_pub(s: &str) -> Option<Vec<u8>> {
     parse_hash(s)
 }
 
@@ -235,7 +235,7 @@ fn parse_hash(s: &str) -> Option<Vec<u8>> {
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
-pub fn build_multisig_response(
+pub(crate) fn build_multisig_response(
     tx: &common::models::multisig_transaction::MultisigTransaction,
     confirmations: Vec<common::models::multisig_confirmation::MultisigConfirmation>,
     exec_info: Option<&MultisigExecInfo>,

@@ -729,7 +729,7 @@ impl Erc20EventsIndexer {
 
 /// Extract a 20-byte address from a 32-byte padded topic hex string.
 /// Topics are `0x000000000000000000000000{20_byte_addr}`.
-pub fn address_from_topic(topic: &str) -> Vec<u8> {
+pub(crate) fn address_from_topic(topic: &str) -> Vec<u8> {
     let s = topic.strip_prefix("0x").unwrap_or(topic);
     if s.len() != 64 {
         return vec![0u8; 20];
@@ -744,7 +744,7 @@ pub fn address_from_topic(topic: &str) -> Vec<u8> {
 
 /// Parse a uint256 from an indexed topic (32-byte padded hex, e.g. ERC721 tokenId).
 /// Topics are "0x" + 64 hex chars representing a big-endian uint256.
-pub fn parse_uint256_from_topic(topic: &str) -> BigDecimal {
+pub(crate) fn parse_uint256_from_topic(topic: &str) -> BigDecimal {
     let s = topic.strip_prefix("0x").unwrap_or(topic);
     if s.is_empty() {
         return BigDecimal::from(0u64);
@@ -753,7 +753,7 @@ pub fn parse_uint256_from_topic(topic: &str) -> BigDecimal {
 }
 
 /// Parse a uint256 value from `data` field (32 bytes, big-endian hex).
-pub fn parse_uint256_from_data(data: &str) -> BigDecimal {
+pub(crate) fn parse_uint256_from_data(data: &str) -> BigDecimal {
     let s = data.strip_prefix("0x").unwrap_or(data);
     if s.is_empty() {
         return BigDecimal::from(0u64);

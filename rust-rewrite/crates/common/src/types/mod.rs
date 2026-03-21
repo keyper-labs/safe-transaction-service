@@ -1,3 +1,3 @@
-pub mod conversions;
+pub(crate) mod conversions;
 
-pub use conversions::*;
+pub(crate) use conversions::*;

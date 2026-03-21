@@ -543,7 +543,7 @@ const EXECUTION_FAILURE_TOPIC: &str =
 /// - For Safe >= 1.1.1 (v1.3.0 layout): look for `ExecutionFailure(bytes32, uint256)` where
 ///   `data[0..66]` == safe_tx_hash
 /// - For Safe >= 1.4.1: look for `ExecutionFailure` where `topics[1]` == safe_tx_hash
-pub fn is_failed(logs: &[serde_json::Value], safe_tx_hash: &str) -> bool {
+pub(crate) fn is_failed(logs: &[serde_json::Value], safe_tx_hash: &str) -> bool {
     let safe_tx_hash_lower = safe_tx_hash.to_lowercase();
 
     for log_entry in logs {
@@ -603,7 +603,7 @@ pub fn is_failed(logs: &[serde_json::Value], safe_tx_hash: &str) -> bool {
 ///
 /// Mirrors Python's `SafeTxProcessor.is_version_breaking_signatures()`.
 /// Breaking boundaries: V0 -> V1.0.0 (baseGas rename) and V1.0.0/V1.2.x -> V1.3.0 (chainId).
-pub fn is_version_breaking_signatures(old_version: &str, new_version: &str) -> bool {
+pub(crate) fn is_version_breaking_signatures(old_version: &str, new_version: &str) -> bool {
     use safe_protocol::SafeVersion;
     let old_v = match SafeVersion::from_str(old_version) {
         Ok(v) => v,

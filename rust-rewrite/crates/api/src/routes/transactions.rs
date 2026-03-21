@@ -63,13 +63,13 @@ fn transfer_id(
     }
 }
 
-pub fn transfer_row_to_response(
+pub(crate) fn transfer_row_to_response(
     row: &common::repositories::transfer::TransferRow,
 ) -> TransferResponse {
     transfer_row_to_response_with_token(row, None)
 }
 
-pub fn transfer_row_to_response_with_token(
+pub(crate) fn transfer_row_to_response_with_token(
     row: &common::repositories::transfer::TransferRow,
     token_info: Option<TokenInfoResponse>,
 ) -> TransferResponse {
@@ -128,7 +128,7 @@ pub fn transfer_row_to_response_with_token(
 ///
 /// Uses a single `WHERE address = ANY($1)` query to batch-load all token
 /// metadata, avoiding the N+1 pattern of individual `find_by_address` calls.
-pub async fn batch_load_token_info(
+pub(crate) async fn batch_load_token_info(
     pool: &sqlx::PgPool,
     rows: &[common::repositories::transfer::TransferRow],
     logo_base_uri: Option<&str>,
@@ -957,7 +957,7 @@ pub async fn all_transactions(
 /// Token info embedded in transfer responses.
 #[derive(Serialize, Clone, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct TokenInfoResponse {
+pub(crate) struct TokenInfoResponse {
     #[serde(rename = "type")]
     #[schema(rename = "type")]
     pub token_type: String,

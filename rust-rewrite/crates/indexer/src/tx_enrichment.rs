@@ -17,7 +17,7 @@ use crate::provider::{EthBlock, EthTransaction, EthTransactionReceipt, RpcClient
 
 /// Decode a "0x..." hex string into exactly `expected_len` bytes.
 /// Short inputs are left-padded with zeroes; long inputs are right-trimmed.
-pub fn hex_to_bytes_or_default(hex: &str, expected_len: usize) -> Vec<u8> {
+pub(crate) fn hex_to_bytes_or_default(hex: &str, expected_len: usize) -> Vec<u8> {
     let s = hex.trim_start_matches("0x");
     let raw: Vec<u8> = (0..s.len() / 2)
         .filter_map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
@@ -33,7 +33,7 @@ pub fn hex_to_bytes_or_default(hex: &str, expected_len: usize) -> Vec<u8> {
 }
 
 /// Decode a "0x..." hex string into raw bytes (variable length).
-pub fn hex_to_raw_bytes(hex: &str) -> Vec<u8> {
+pub(crate) fn hex_to_raw_bytes(hex: &str) -> Vec<u8> {
     let s = hex.trim_start_matches("0x");
     (0..s.len() / 2)
         .filter_map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
@@ -41,7 +41,7 @@ pub fn hex_to_raw_bytes(hex: &str) -> Vec<u8> {
 }
 
 /// Convert a "0x..." hex integer to a `BigDecimal`.
-pub fn hex_to_bigdecimal(hex: &str) -> BigDecimal {
+pub(crate) fn hex_to_bigdecimal(hex: &str) -> BigDecimal {
     let s = hex.trim_start_matches("0x");
     if s.is_empty() {
         return BigDecimal::from(0u64);

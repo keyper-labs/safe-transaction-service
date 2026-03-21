@@ -6,7 +6,7 @@ use crate::errors::ApiError;
 /// `signature` must be 65 bytes: [r (32), s (32), v (1)].
 /// `message_hash` should already be the hash of the prefixed message for personal_sign,
 /// or the raw EIP-712 hash for typed data.
-pub fn recover_signer(message_hash: &[u8; 32], signature: &[u8]) -> Result<[u8; 20], ApiError> {
+pub(crate) fn recover_signer(message_hash: &[u8; 32], signature: &[u8]) -> Result<[u8; 20], ApiError> {
     if signature.len() != 65 {
         return Err(ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -81,7 +81,7 @@ pub fn recover_signer(message_hash: &[u8; 32], signature: &[u8]) -> Result<[u8; 
 
 /// Compute Ethereum personal_sign message hash.
 /// personal_sign(msg) = keccak256("\x19Ethereum Signed Message:\n" + len(msg) + msg)
-pub fn personal_sign_hash(message: &[u8]) -> [u8; 32] {
+pub(crate) fn personal_sign_hash(message: &[u8]) -> [u8; 32] {
     use alloy_primitives::keccak256;
     let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
     let mut data = Vec::with_capacity(prefix.len() + message.len());
@@ -94,7 +94,7 @@ pub fn personal_sign_hash(message: &[u8]) -> [u8; 32] {
 ///
 /// Uses a 3600-second (1 hour) time step by default.
 /// If `previous` is true, returns the TOTP for the previous interval.
-pub fn calculate_totp(previous: bool) -> u64 {
+pub(crate) fn calculate_totp(previous: bool) -> u64 {
     let totp_tx: u64 = 3600;
     let mut totp_t0: u64 = 0;
     if previous {
@@ -113,7 +113,7 @@ pub fn calculate_totp(previous: bool) -> u64 {
 /// - Without `eth_sign`: `keccak256(address_hex + totp_str)`
 /// - With `eth_sign`: `keccak256("\x19Ethereum Signed Message:\n" + len(msg) + msg)`
 ///   where msg = `address_hex + totp_str`
-pub fn delegate_hash(address_hex: &str, eth_sign: bool, previous_totp: bool) -> [u8; 32] {
+pub(crate) fn delegate_hash(address_hex: &str, eth_sign: bool, previous_totp: bool) -> [u8; 32] {
     use alloy_primitives::keccak256;
 
     let totp = calculate_totp(previous_totp);
@@ -146,7 +146,7 @@ pub fn delegate_hash(address_hex: &str, eth_sign: bool, previous_totp: bool) -> 
 /// `chain_id`: if `Some`, includes chainId in the domain separator. If `None`, omits it.
 /// `delegate_address`: 20-byte raw address of the delegate.
 /// `previous_totp`: if true, uses the previous TOTP interval.
-pub fn delegate_eip712_hash(
+pub(crate) fn delegate_eip712_hash(
     delegate_address: &[u8; 20],
     chain_id: Option<u64>,
     previous_totp: bool,
@@ -218,7 +218,7 @@ pub fn delegate_eip712_hash(
 /// Domain: name="Safe Transaction Service", version="1.0", chainId, verifyingContract=safe_address
 ///
 /// Returns the final `keccak256("\x19\x01" ++ domainSeparator ++ structHash)`.
-pub fn delete_request_eip712_hash(
+pub(crate) fn delete_request_eip712_hash(
     safe_address: &[u8],
     safe_tx_hash: &[u8],
     chain_id: u64,

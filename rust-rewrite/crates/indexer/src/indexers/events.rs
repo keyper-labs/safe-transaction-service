@@ -260,7 +260,7 @@ pub struct DecodedEvent {
 // ─── Decode helpers ─────────────────────────────────────────────────────────
 
 /// Parse a "0x…" hex string into exactly 32 bytes.
-pub fn hex_to_b256(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn hex_to_b256(s: &str) -> Option<[u8; 32]> {
     let s = s.strip_prefix("0x").unwrap_or(s);
     if s.len() != 64 {
         return None;
@@ -293,7 +293,7 @@ pub fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
 /// For events where v1.3.0 and v1.4.1 differ only in indexed-ness, the v1.3.0
 /// layout is tried first; if `decode_raw_log` fails (because the param is in
 /// topics instead of data), the v1.4.1 variant is tried as a fallback.
-pub fn decode_log(log: &EthLog) -> Option<DecodedEvent> {
+pub(crate) fn decode_log(log: &EthLog) -> Option<DecodedEvent> {
     // Bring v1.4.1 variants into scope under V141 aliases.
     use v141::AddedOwner as AddedOwnerV141;
     use v141::ChangedFallbackHandler as ChangedFallbackHandlerV141;

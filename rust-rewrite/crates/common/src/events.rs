@@ -513,7 +513,7 @@ impl Drop for EventPublisher {
 // ─── Helper ──────────────────────────────────────────────────────────────────
 
 /// Format a byte slice as a `0x`-prefixed hex string.
-pub fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     format!("0x{}", hex::encode(bytes))
 }
 

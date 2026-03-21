@@ -724,7 +724,7 @@ pub fn parse_hex_u64(s: &str) -> Result<u64, IndexerError> {
 }
 
 /// Format a u64 block number as a "0x..." hex string for JSON-RPC filters.
-pub fn block_to_hex(n: u64) -> String {
+pub(crate) fn block_to_hex(n: u64) -> String {
     format!("0x{n:x}")
 }
 

@@ -768,7 +768,7 @@ fn checksum_hex(hex_str: &str) -> String {
 /// `_owners` (array of hex addresses), `_threshold` (u64), `fallbackHandler`.
 ///
 /// Returns `None` when the log cannot be decoded as a `SafeSetup` event.
-pub fn decode_safe_setup_args(log: &EthLog) -> Option<serde_json::Value> {
+pub(crate) fn decode_safe_setup_args(log: &EthLog) -> Option<serde_json::Value> {
     let all_topics: Vec<alloy_primitives::B256> = log
         .topics
         .iter()
@@ -811,7 +811,7 @@ pub fn decode_safe_setup_args(log: &EthLog) -> Option<serde_json::Value> {
 /// extracts named fields from each event type before storing them.
 ///
 /// Returns `None` when the event could not be decoded (caller should log and continue).
-pub fn decode_event_args(function_name: &str, log: &EthLog) -> Option<serde_json::Value> {
+pub(crate) fn decode_event_args(function_name: &str, log: &EthLog) -> Option<serde_json::Value> {
     match function_name {
         "addOwnerWithThreshold" => {
             // AddedOwner(address owner) — L2 event doesn't carry threshold.

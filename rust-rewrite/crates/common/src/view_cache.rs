@@ -150,12 +150,12 @@ pub async fn invalidate_multisig_cache(view_cache: &ViewCache, safe_address: &st
 }
 
 /// Invalidate cached transfer views for a Safe address.
-pub async fn invalidate_transfers_cache(view_cache: &ViewCache, safe_address: &str) {
+pub(crate) async fn invalidate_transfers_cache(view_cache: &ViewCache, safe_address: &str) {
     view_cache.remove(TRANSFERS_CACHE_TAG, safe_address).await;
 }
 
 /// Invalidate cached module transaction views for a Safe address.
-pub async fn invalidate_module_tx_cache(view_cache: &ViewCache, safe_address: &str) {
+pub(crate) async fn invalidate_module_tx_cache(view_cache: &ViewCache, safe_address: &str) {
     view_cache.remove(MODULE_TX_CACHE_TAG, safe_address).await;
 }
 
