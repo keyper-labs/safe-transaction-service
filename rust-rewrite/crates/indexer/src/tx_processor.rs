@@ -28,6 +28,56 @@ pub struct TxProcessorService {
     pub chain_id: String,
 }
 
+/// Mutable context carried through the processing loop for a single Safe.
+///
+/// Groups the state variables that are threaded through each decoded-tx
+/// iteration, avoiding a long parameter list on every helper method.
+struct ProcessingContext {
+    /// Current Safe state being built up.
+    state: SafeState,
+    /// Number of decoded txs successfully applied so far.
+    processed: usize,
+    /// The internal_tx_id of the last tx that actually changed Safe state.
+    /// Module txs and approveHash should NOT overwrite this.
+    last_state_change_itx_id: i64,
+    /// Whether we have established Safe state (either from DB or from
+    /// processing a setup event in this batch).
+    has_state: bool,
+    /// Pre-formatted "0x..." hex of the Safe address for log messages.
+    safe_hex: String,
+}
+
+impl ProcessingContext {
+    fn new(
+        safe_address: &[u8],
+        current_status: &Option<common::models::safe_last_status::SafeLastStatus>,
+    ) -> Self {
+        let has_prior_status = current_status.is_some();
+        let state = match current_status {
+            Some(ref s) => safe_state_from_status(s, safe_address),
+            None => initial_safe_state(safe_address),
+        };
+        let last_state_change_itx_id = current_status
+            .as_ref()
+            .map(|s| s.internal_tx_id)
+            .unwrap_or(0);
+
+        Self {
+            state,
+            processed: 0,
+            last_state_change_itx_id,
+            has_state: has_prior_status,
+            safe_hex: format!("0x{}", hex::encode(safe_address)),
+        }
+    }
+}
+
+/// Check if a function name corresponds to a module transaction.
+fn is_module_function(function_name: &str) -> bool {
+    function_name == "execTransactionFromModule"
+        || function_name == "execTransactionFromModuleReturnData"
+}
+
 impl TxProcessorService {
     /// Create a new `TxProcessorService` backed by the given connection pool.
     pub fn new(pool: sqlx::PgPool) -> Self {
@@ -65,6 +115,7 @@ impl TxProcessorService {
         let itd_repo = InternalTxDecodedRepo { pool: &self.pool };
         let status_repo = SafeLastStatusRepo { pool: &self.pool };
 
+        // 1. Load pending decoded transactions.
         let pending = itd_repo.pending_for_safe(safe_address).await?;
 
         if pending.is_empty() {
@@ -75,405 +126,574 @@ impl TxProcessorService {
             return Ok(0);
         }
 
-        // Load or build initial state.
+        // 2. Load or build initial Safe state.
         let current_status = status_repo.find_by_address(safe_address).await?;
-        let has_prior_status = current_status.is_some();
-
-        let mut state = match current_status {
-            Some(ref s) => safe_state_from_status(s, safe_address),
-            None => initial_safe_state(safe_address),
-        };
-
-        let mut processed = 0usize;
-        // Track the last internal_tx_id that actually changed Safe state.
-        // Module txs and approveHash should NOT overwrite this.
-        let mut last_state_change_itx_id: i64 = current_status
-            .as_ref()
-            .map(|s| s.internal_tx_id)
-            .unwrap_or(0);
-        // Track whether we have established Safe state (either from DB or from
-        // processing a setup event in this batch).  This replaces the old
-        // `has_prior_status` flag which broke when a batch was interrupted after
-        // setup was marked processed but before SafeLastStatus was upserted.
-        let mut has_state = has_prior_status;
-        let safe_hex = format!("0x{}", hex::encode(safe_address));
+        let mut ctx = ProcessingContext::new(safe_address, &current_status);
 
         info!(
-            safe = %safe_hex,
+            safe = %ctx.safe_hex,
             pending = pending.len(),
-            has_prior_status,
+            has_prior_status = current_status.is_some(),
             "processing decoded txs"
         );
 
+        // 3. Iterate over each decoded tx and apply.
         for decoded in &pending {
-            // If we have no Safe state and the current event is NOT "setup",
-            // skip state update but still mark as processed (matches Python behavior).
-            // Python: if not safe_last_status → processed_successfully = False, but
-            // the decoded tx IS always marked processed.
-            if !has_state && decoded.function_name != "setup" {
+            self.process_single_decoded_tx(
+                decoded,
+                safe_address,
+                &mut ctx,
+                &itd_repo,
+                &status_repo,
+            )
+            .await?;
+        }
+
+        // 4. Persist final state and emit events.
+        if ctx.processed > 0 {
+            self.persist_final_state(
+                &ctx,
+                &current_status,
+                &status_repo,
+            )
+            .await?;
+
+            self.emit_state_change_event(
+                safe_address,
+                &ctx,
+                current_status.is_none(),
+            )
+            .await;
+        }
+
+        Ok(ctx.processed)
+    }
+
+    /// Process a single decoded transaction within the processing loop.
+    ///
+    /// Dispatches to the appropriate handler based on function name and current
+    /// state, then marks the decoded tx as processed.
+    async fn process_single_decoded_tx(
+        &self,
+        decoded: &common::models::internal_tx_decoded::InternalTxDecoded,
+        safe_address: &[u8],
+        ctx: &mut ProcessingContext,
+        itd_repo: &InternalTxDecodedRepo<'_>,
+        status_repo: &SafeLastStatusRepo<'_>,
+    ) -> Result<(), AppError> {
+        // If we have no Safe state and the current event is NOT "setup",
+        // skip state update but still mark as processed (matches Python behavior).
+        if !ctx.has_state && decoded.function_name != "setup" {
+            self.handle_no_state_tx(decoded, safe_address, ctx, itd_repo).await?;
+            return Ok(());
+        }
+
+        // Module transactions: no state change, just insert rows.
+        if is_module_function(&decoded.function_name) {
+            self.handle_module_tx(decoded, safe_address, ctx, itd_repo).await?;
+            return Ok(());
+        }
+
+        // Decode to SafeFunction; skip unknown functions.
+        let func = match decode_to_safe_function(decoded) {
+            Some(f) => {
+                trace!(
+                    safe = %ctx.safe_hex,
+                    function = %decoded.function_name,
+                    itx_id = decoded.internal_tx_id,
+                    "decoded → {:?}",
+                    std::mem::discriminant(&f)
+                );
+                f
+            }
+            None => {
                 warn!(
-                    safe = %safe_hex,
+                    safe = %ctx.safe_hex,
                     function = %decoded.function_name,
                     itx_id = decoded.internal_tx_id,
-                    "no Safe state and no setup processed yet, marking as processed without state update"
+                    args_keys = ?decoded.arguments.as_object().map(|o| o.keys().collect::<Vec<_>>()),
+                    "unknown function name, skipping"
                 );
-
-                // Module transactions don't need Safe state — insert them even
-                // when we have no SafeLastStatus yet (mirrors Django which always
-                // creates the ModuleTransaction row regardless of state).
-                let is_module_tx = decoded.function_name == "execTransactionFromModule"
-                    || decoded.function_name == "execTransactionFromModuleReturnData";
-                if is_module_tx {
-                    if let Err(e) = insert_module_tx(&self.pool, decoded, safe_address).await {
-                        warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e, "failed to insert ModuleTransaction (no state)");
-                    } else {
-                        self.emit_module_tx_event(decoded, safe_address).await;
-                    }
-                    if let Err(e) = insert_relevant_tx(&self.pool, decoded.internal_tx_id, safe_address).await {
-                        warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e, "failed to insert SafeRelevantTransaction (no state)");
-                    }
-                }
-
                 itd_repo.mark_processed(decoded.internal_tx_id).await?;
-                continue;
+                return Ok(());
             }
+        };
 
-            // ── Module transactions: no state change, just insert rows ──
-            // execTransactionFromModule does NOT modify Safe state (nonce, owners,
-            // threshold, etc.).  Django handles these in a completely separate code
-            // path that never calls store_new_safe_status().  We skip the state
-            // machine entirely and just create ModuleTransaction +
-            // SafeRelevantTransaction rows.
-            let is_module_tx = decoded.function_name == "execTransactionFromModule"
-                || decoded.function_name == "execTransactionFromModuleReturnData";
-            if is_module_tx {
+        let is_exec = decoded.function_name == "execTransaction";
+
+        // Guard against out-of-order processing (sharded indexing).
+        if is_exec {
+            if self
+                .handle_out_of_order_exec(decoded, safe_address, ctx, itd_repo)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+
+        // Apply state transition via SafeProcessor.
+        self.apply_state_transition(
+            decoded,
+            safe_address,
+            func,
+            is_exec,
+            ctx,
+            itd_repo,
+            status_repo,
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    /// Handle a decoded tx when no Safe state has been established yet.
+    ///
+    /// Module transactions are still inserted (mirrors Django behavior).
+    /// All other non-setup txs are simply marked as processed without state update.
+    async fn handle_no_state_tx(
+        &self,
+        decoded: &common::models::internal_tx_decoded::InternalTxDecoded,
+        safe_address: &[u8],
+        ctx: &ProcessingContext,
+        itd_repo: &InternalTxDecodedRepo<'_>,
+    ) -> Result<(), AppError> {
+        warn!(
+            safe = %ctx.safe_hex,
+            function = %decoded.function_name,
+            itx_id = decoded.internal_tx_id,
+            "no Safe state and no setup processed yet, marking as processed without state update"
+        );
+
+        // Module transactions don't need Safe state — insert them even
+        // when we have no SafeLastStatus yet (mirrors Django which always
+        // creates the ModuleTransaction row regardless of state).
+        if is_module_function(&decoded.function_name) {
+            if let Err(e) = insert_module_tx(&self.pool, decoded, safe_address).await {
+                warn!(safe = %ctx.safe_hex, itx_id = decoded.internal_tx_id, error = %e, "failed to insert ModuleTransaction (no state)");
+            } else {
+                self.emit_module_tx_event(decoded, safe_address).await;
+            }
+            if let Err(e) = insert_relevant_tx(&self.pool, decoded.internal_tx_id, safe_address).await {
+                warn!(safe = %ctx.safe_hex, itx_id = decoded.internal_tx_id, error = %e, "failed to insert SafeRelevantTransaction (no state)");
+            }
+        }
+
+        itd_repo.mark_processed(decoded.internal_tx_id).await?;
+        Ok(())
+    }
+
+    /// Handle a module transaction (execTransactionFromModule / execTransactionFromModuleReturnData).
+    ///
+    /// Module txs do NOT modify Safe state (nonce, owners, threshold, etc.).
+    /// We skip the state machine entirely and just create ModuleTransaction +
+    /// SafeRelevantTransaction rows.
+    async fn handle_module_tx(
+        &self,
+        decoded: &common::models::internal_tx_decoded::InternalTxDecoded,
+        safe_address: &[u8],
+        ctx: &mut ProcessingContext,
+        itd_repo: &InternalTxDecodedRepo<'_>,
+    ) -> Result<(), AppError> {
+        debug!(
+            safe = %ctx.safe_hex,
+            function = %decoded.function_name,
+            itx_id = decoded.internal_tx_id,
+            "module tx — inserting without state change"
+        );
+        if let Err(e) = insert_module_tx(&self.pool, decoded, safe_address).await {
+            warn!(safe = %ctx.safe_hex, itx_id = decoded.internal_tx_id, error = %e,
+                "failed to insert ModuleTransaction");
+        } else {
+            self.emit_module_tx_event(decoded, safe_address).await;
+        }
+        if let Err(e) = insert_relevant_tx(&self.pool, decoded.internal_tx_id, safe_address).await {
+            warn!(safe = %ctx.safe_hex, itx_id = decoded.internal_tx_id, error = %e,
+                "failed to insert SafeRelevantTransaction for module tx");
+        }
+        itd_repo.mark_processed(decoded.internal_tx_id).await?;
+        ctx.processed += 1;
+        Ok(())
+    }
+
+    /// Handle an execTransaction whose nonce is already behind the current state.
+    ///
+    /// This occurs during sharded indexing when a later batch already advanced the
+    /// state past this event. We still create the MultisigTransaction row but do
+    /// NOT rewind the state.
+    ///
+    /// Returns `true` if the event was handled as out-of-order (caller should skip
+    /// further processing), `false` if it should proceed normally.
+    async fn handle_out_of_order_exec(
+        &self,
+        decoded: &common::models::internal_tx_decoded::InternalTxDecoded,
+        safe_address: &[u8],
+        ctx: &mut ProcessingContext,
+        itd_repo: &InternalTxDecodedRepo<'_>,
+    ) -> Result<bool, AppError> {
+        let event_nonce = match decoded.arguments.get("nonce").and_then(|v| v.as_u64()) {
+            Some(n) if n < ctx.state.nonce => n,
+            _ => return Ok(false),
+        };
+
+        info!(
+            safe = %ctx.safe_hex,
+            event_nonce,
+            state_nonce = ctx.state.nonce,
+            itx_id = decoded.internal_tx_id,
+            "out-of-order event: nonce already processed, creating MultisigTx without state change"
+        );
+
+        // Create MultisigTransaction + confirmations for this event
+        // even though the state already advanced past it.
+        let chain_id_u64: u64 = self.chain_id.parse().unwrap_or(1);
+        if let Err(e) = insert_multisig_tx(
+            &self.pool, decoded, &ctx.state, chain_id_u64,
+        ).await {
+            warn!(safe = %ctx.safe_hex, itx_id = decoded.internal_tx_id, error = %e,
+                "failed to insert MultisigTransaction (out-of-order)");
+        }
+        if let Err(e) = insert_relevant_tx(
+            &self.pool, decoded.internal_tx_id, safe_address,
+        ).await {
+            warn!(safe = %ctx.safe_hex, itx_id = decoded.internal_tx_id, error = %e,
+                "failed to insert SafeRelevantTransaction (out-of-order)");
+        }
+
+        // Build the correct SafeStatus for this nonce using the
+        // event's nonce rather than rewinding the live state.
+        let mut snapshot = ctx.state.clone();
+        snapshot.nonce = event_nonce + 1;
+        if let Err(e) = insert_safe_status(
+            &self.pool, decoded.internal_tx_id, &snapshot,
+        ).await {
+            warn!(safe = %ctx.safe_hex, itx_id = decoded.internal_tx_id, error = %e,
+                "failed to insert SafeStatus (out-of-order)");
+        }
+
+        itd_repo.mark_processed(decoded.internal_tx_id).await?;
+        ctx.processed += 1;
+        Ok(true)
+    }
+
+    /// Apply a SafeFunction via SafeProcessor and handle the resulting state transition.
+    ///
+    /// On success: updates state, inserts SafeStatus, handles setup checkpointing,
+    /// and inserts MultisigTransaction rows for execTransaction.
+    /// On error: logs warning and marks as processed.
+    async fn apply_state_transition(
+        &self,
+        decoded: &common::models::internal_tx_decoded::InternalTxDecoded,
+        safe_address: &[u8],
+        func: SafeFunction,
+        is_exec: bool,
+        ctx: &mut ProcessingContext,
+        itd_repo: &InternalTxDecodedRepo<'_>,
+        status_repo: &SafeLastStatusRepo<'_>,
+    ) -> Result<(), AppError> {
+        match SafeProcessor::apply(&ctx.state, func) {
+            Ok(new_state) => {
                 debug!(
-                    safe = %safe_hex,
+                    safe = %ctx.safe_hex,
                     function = %decoded.function_name,
                     itx_id = decoded.internal_tx_id,
-                    "module tx — inserting without state change"
+                    nonce = new_state.nonce,
+                    owners = new_state.owners.len(),
+                    threshold = new_state.threshold,
+                    master_copy = %format!("0x{}", hex::encode(new_state.master_copy.as_slice())),
+                    "state transition OK"
                 );
-                if let Err(e) = insert_module_tx(&self.pool, decoded, safe_address).await {
-                    warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e,
-                        "failed to insert ModuleTransaction");
-                } else {
-                    self.emit_module_tx_event(decoded, safe_address).await;
-                }
-                if let Err(e) = insert_relevant_tx(&self.pool, decoded.internal_tx_id, safe_address).await {
-                    warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e,
-                        "failed to insert SafeRelevantTransaction for module tx");
-                }
+                ctx.state = new_state;
                 itd_repo.mark_processed(decoded.internal_tx_id).await?;
-                processed += 1;
-                continue;
-            }
+                ctx.processed += 1;
 
-            let func = match decode_to_safe_function(decoded) {
-                Some(f) => {
-                    trace!(
-                        safe = %safe_hex,
-                        function = %decoded.function_name,
-                        itx_id = decoded.internal_tx_id,
-                        "decoded → {:?}",
-                        std::mem::discriminant(&f)
-                    );
-                    f
-                }
-                None => {
-                    warn!(
-                        safe = %safe_hex,
-                        function = %decoded.function_name,
-                        itx_id = decoded.internal_tx_id,
-                        args_keys = ?decoded.arguments.as_object().map(|o| o.keys().collect::<Vec<_>>()),
-                        "unknown function name, skipping"
-                    );
-                    itd_repo.mark_processed(decoded.internal_tx_id).await?;
-                    continue;
-                }
-            };
-
-            let is_exec = decoded.function_name == "execTransaction";
-
-            // ── Guard against out-of-order processing (sharded indexing) ──
-            // If this is an execTransaction and its nonce is already behind the
-            // current state, it means a later batch already advanced the state
-            // past this event.  We still create the MultisigTransaction row but
-            // do NOT rewind the state.
-            if is_exec {
-                if let Some(event_nonce) = decoded.arguments.get("nonce").and_then(|v| v.as_u64()) {
-                    if event_nonce < state.nonce {
-                        info!(
-                            safe = %safe_hex,
-                            event_nonce,
-                            state_nonce = state.nonce,
-                            itx_id = decoded.internal_tx_id,
-                            "out-of-order event: nonce already processed, creating MultisigTx without state change"
-                        );
-
-                        // Create MultisigTransaction + confirmations for this event
-                        // even though the state already advanced past it.
-                        let chain_id_u64: u64 = self.chain_id.parse().unwrap_or(1);
-                        if let Err(e) = insert_multisig_tx(
-                            &self.pool, decoded, &state, chain_id_u64,
-                        ).await {
-                            warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e,
-                                "failed to insert MultisigTransaction (out-of-order)");
-                        }
-                        if let Err(e) = insert_relevant_tx(
-                            &self.pool, decoded.internal_tx_id, safe_address,
-                        ).await {
-                            warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e,
-                                "failed to insert SafeRelevantTransaction (out-of-order)");
-                        }
-
-                        // Build the correct SafeStatus for this nonce using the
-                        // event's nonce rather than rewinding the live state.
-                        let mut snapshot = state.clone();
-                        snapshot.nonce = event_nonce + 1;
-                        if let Err(e) = insert_safe_status(
-                            &self.pool, decoded.internal_tx_id, &snapshot,
-                        ).await {
-                            warn!(safe = %safe_hex, itx_id = decoded.internal_tx_id, error = %e,
-                                "failed to insert SafeStatus (out-of-order)");
-                        }
-
-                        itd_repo.mark_processed(decoded.internal_tx_id).await?;
-                        processed += 1;
-                        continue;
-                    }
-                }
-            }
-
-            match SafeProcessor::apply(&state, func) {
-                Ok(new_state) => {
-                    debug!(
-                        safe = %safe_hex,
-                        function = %decoded.function_name,
-                        itx_id = decoded.internal_tx_id,
-                        nonce = new_state.nonce,
-                        owners = new_state.owners.len(),
-                        threshold = new_state.threshold,
-                        master_copy = %format!("0x{}", hex::encode(new_state.master_copy.as_slice())),
-                        "state transition OK"
-                    );
-                    state = new_state;
-                    itd_repo.mark_processed(decoded.internal_tx_id).await?;
-                    processed += 1;
-
-                    // Insert SafeStatus snapshot for state-changing functions only.
-                    // approveHash does NOT change Safe state (nonce/owners/threshold)
-                    // — Django never calls store_new_safe_status for approveHash.
-                    let is_approve_hash = decoded.function_name == "approveHash";
-                    if !is_approve_hash {
-                        if let Err(e) = insert_safe_status(
-                            &self.pool,
-                            decoded.internal_tx_id,
-                            &state,
-                        )
-                        .await
-                        {
-                            warn!(
-                                safe = %safe_hex,
-                                itx_id = decoded.internal_tx_id,
-                                error = %e,
-                                "failed to insert SafeStatus row"
-                            );
-                        }
-                        last_state_change_itx_id = decoded.internal_tx_id;
-
-                        // After processing setup, immediately persist SafeLastStatus
-                        // so that if the batch is interrupted (OOM, restart), the
-                        // next batch will see has_prior_status=true and won't skip
-                        // all remaining events.
-                        if decoded.function_name == "setup" {
-                            // Safety net: ensure SafeContract exists for this Safe.
-                            // Mirrors Django's TxProcessor which calls
-                            // SafeContract.objects.create() if it doesn't exist
-                            // (tx_processor.py:496). This catches any Safe that was
-                            // discovered via events but not yet registered.
-                            if let Err(e) = ensure_safe_contract(
-                                &self.pool,
-                                safe_address,
-                                decoded.internal_tx_id,
-                            ).await {
-                                warn!(
-                                    safe = %safe_hex,
-                                    itx_id = decoded.internal_tx_id,
-                                    error = %e,
-                                    "failed to ensure SafeContract on setup"
-                                );
-                            }
-
-                            let setup_status = safe_last_status_from_state(
-                                &state, decoded.internal_tx_id,
-                            );
-                            if let Err(e) = status_repo.upsert(&setup_status).await {
-                                warn!(
-                                    safe = %safe_hex,
-                                    itx_id = decoded.internal_tx_id,
-                                    error = %e,
-                                    "failed to upsert SafeLastStatus after setup"
-                                );
-                            } else {
-                                has_state = true;
-                                info!(
-                                    safe = %safe_hex,
-                                    itx_id = decoded.internal_tx_id,
-                                    "persisted SafeLastStatus after setup (crash-safe checkpoint)"
-                                );
-                            }
-                        }
-                    }
-
-                    // For execTransaction, also create SafeRelevantTransaction
-                    // and MultisigTransaction + MultisigConfirmation rows.
-                    if is_exec {
-                        if let Err(e) = insert_relevant_tx(
-                            &self.pool,
-                            decoded.internal_tx_id,
-                            safe_address,
-                        )
-                        .await
-                        {
-                            warn!(
-                                safe = %safe_hex,
-                                itx_id = decoded.internal_tx_id,
-                                error = %e,
-                                "failed to insert SafeRelevantTransaction"
-                            );
-                        }
-
-                        // Insert MultisigTransaction + MultisigConfirmation rows
-                        let chain_id_u64: u64 = self.chain_id.parse().unwrap_or(1);
-                        if let Err(e) = insert_multisig_tx(
-                            &self.pool,
-                            decoded,
-                            &state,
-                            chain_id_u64,
-                        )
-                        .await
-                        {
-                            warn!(
-                                safe = %safe_hex,
-                                itx_id = decoded.internal_tx_id,
-                                error = %e,
-                                "failed to insert MultisigTransaction"
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        safe = %safe_hex,
-                        function = %decoded.function_name,
-                        itx_id = decoded.internal_tx_id,
-                        error = %e,
-                        "SafeProcessor::apply error, marking as processed"
-                    );
-                    itd_repo.mark_processed(decoded.internal_tx_id).await?;
-                }
-            }
-        }
-
-        // Persist updated state only when something changed.
-        if processed > 0 {
-            let is_new = current_status.is_none();
-            let new_status = safe_last_status_from_state(&state, last_state_change_itx_id);
-            info!(
-                safe = %safe_hex,
-                last_itx_id = last_state_change_itx_id,
-                is_new,
-                "UPSERTING SafeLastStatus"
-            );
-            status_repo.upsert(&new_status).await?;
-
-            info!(
-                safe = %safe_hex,
-                processed,
-                nonce = state.nonce,
-                owners = state.owners.len(),
-                threshold = state.threshold,
-                master_copy = %format!("0x{}", hex::encode(state.master_copy.as_slice())),
-                "Safe state updated"
-            );
-
-            // Emit event if publisher is configured.
-            if let Some(ref publisher) = self.event_publisher {
-                let addr_hex = format!("0x{}", hex::encode(safe_address));
-
-                // Fetch ethereum_tx_id, block_number, and timestamp from the last
-                // state-changing InternalTx (timestamp used for staleness filter).
-                let itx_meta: Option<(Vec<u8>, i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-                    "SELECT ethereum_tx_id, block_number, timestamp FROM history_internaltx WHERE id = $1",
-                )
-                .bind(last_state_change_itx_id)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten();
-
-                let tx_hash_hex = itx_meta
-                    .as_ref()
-                    .map(|(h, _, _)| format!("0x{}", hex::encode(h)))
-                    .unwrap_or_default();
-                let block_num = itx_meta
-                    .as_ref()
-                    .map(|(_, b, _)| *b as i64)
-                    .unwrap_or(0);
-                let itx_timestamp = itx_meta
-                    .as_ref()
-                    .map(|(_, _, t)| *t)
-                    .unwrap_or_else(chrono::Utc::now);
-
-                let event = if is_new {
-                    SafeEvent::SafeCreated {
-                        address: addr_hex,
-                        tx_hash: tx_hash_hex,
-                        block_number: block_num,
-                        chain_id: self.chain_id.clone(),
-                    }
-                } else {
-                    // For ExecutedMultisigTransaction, fetch safe_tx_hash and failed
-                    // from the most recent MultisigTransaction for this Safe.
-                    let mtx_meta: Option<(Vec<u8>, Option<bool>)> = sqlx::query_as(
-                        "SELECT safe_tx_hash, failed FROM history_multisigtransaction \
-                         WHERE safe = $1 ORDER BY nonce DESC LIMIT 1",
+                // Insert SafeStatus snapshot for state-changing functions only.
+                // approveHash does NOT change Safe state (nonce/owners/threshold)
+                // — Django never calls store_new_safe_status for approveHash.
+                let is_approve_hash = decoded.function_name == "approveHash";
+                if !is_approve_hash {
+                    self.insert_safe_status_and_checkpoint(
+                        decoded,
+                        safe_address,
+                        ctx,
+                        status_repo,
                     )
-                    .bind(safe_address)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .ok()
-                    .flatten();
-
-                    let safe_tx_hash_hex = mtx_meta
-                        .as_ref()
-                        .map(|(h, _)| format!("0x{}", hex::encode(h)))
-                        .unwrap_or_default();
-                    let failed_str = mtx_meta
-                        .as_ref()
-                        .and_then(|(_, f)| *f)
-                        .unwrap_or(false)
-                        .to_string();
-
-                    SafeEvent::ExecutedMultisigTransaction {
-                        address: addr_hex,
-                        safe_tx_hash: safe_tx_hash_hex,
-                        tx_hash: tx_hash_hex,
-                        failed: failed_str,
-                        chain_id: self.chain_id.clone(),
-                    }
-                };
-                let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
-                if let Err(e) = publisher.publish_if_recent(&event, itx_timestamp, max_age).await {
-                    warn!(error = %e, "failed to publish event");
+                    .await;
                 }
 
-                // Note: IncomingEther/OutgoingEther events are emitted directly by the
-                // SafeEventsIndexer (L2) and InternalTxIndexer (L1) at insertion time.
+                // For execTransaction, also create SafeRelevantTransaction
+                // and MultisigTransaction + MultisigConfirmation rows.
+                if is_exec {
+                    self.insert_exec_transaction_rows(decoded, safe_address, ctx).await;
+                }
+            }
+            Err(e) => {
+                warn!(
+                    safe = %ctx.safe_hex,
+                    function = %decoded.function_name,
+                    itx_id = decoded.internal_tx_id,
+                    error = %e,
+                    "SafeProcessor::apply error, marking as processed"
+                );
+                itd_repo.mark_processed(decoded.internal_tx_id).await?;
             }
         }
+        Ok(())
+    }
 
-        Ok(processed)
+    /// Insert a SafeStatus snapshot and, if this is a "setup" event, persist a
+    /// crash-safe SafeLastStatus checkpoint.
+    async fn insert_safe_status_and_checkpoint(
+        &self,
+        decoded: &common::models::internal_tx_decoded::InternalTxDecoded,
+        safe_address: &[u8],
+        ctx: &mut ProcessingContext,
+        status_repo: &SafeLastStatusRepo<'_>,
+    ) {
+        if let Err(e) = insert_safe_status(
+            &self.pool,
+            decoded.internal_tx_id,
+            &ctx.state,
+        )
+        .await
+        {
+            warn!(
+                safe = %ctx.safe_hex,
+                itx_id = decoded.internal_tx_id,
+                error = %e,
+                "failed to insert SafeStatus row"
+            );
+        }
+        ctx.last_state_change_itx_id = decoded.internal_tx_id;
+
+        // After processing setup, immediately persist SafeLastStatus
+        // so that if the batch is interrupted (OOM, restart), the
+        // next batch will see has_prior_status=true and won't skip
+        // all remaining events.
+        if decoded.function_name == "setup" {
+            self.persist_setup_checkpoint(
+                decoded,
+                safe_address,
+                ctx,
+                status_repo,
+            )
+            .await;
+        }
+    }
+
+    /// Persist SafeLastStatus and SafeContract immediately after processing a "setup" event.
+    ///
+    /// This is a crash-safe checkpoint: if the batch is interrupted after setup
+    /// was marked processed, the next batch will see has_prior_status=true.
+    async fn persist_setup_checkpoint(
+        &self,
+        decoded: &common::models::internal_tx_decoded::InternalTxDecoded,
+        safe_address: &[u8],
+        ctx: &mut ProcessingContext,
+        status_repo: &SafeLastStatusRepo<'_>,
+    ) {
+        // Safety net: ensure SafeContract exists for this Safe.
+        // Mirrors Django's TxProcessor which calls
+        // SafeContract.objects.create() if it doesn't exist
+        // (tx_processor.py:496). This catches any Safe that was
+        // discovered via events but not yet registered.
+        if let Err(e) = ensure_safe_contract(
+            &self.pool,
+            safe_address,
+            decoded.internal_tx_id,
+        ).await {
+            warn!(
+                safe = %ctx.safe_hex,
+                itx_id = decoded.internal_tx_id,
+                error = %e,
+                "failed to ensure SafeContract on setup"
+            );
+        }
+
+        let setup_status = safe_last_status_from_state(
+            &ctx.state, decoded.internal_tx_id,
+        );
+        if let Err(e) = status_repo.upsert(&setup_status).await {
+            warn!(
+                safe = %ctx.safe_hex,
+                itx_id = decoded.internal_tx_id,
+                error = %e,
+                "failed to upsert SafeLastStatus after setup"
+            );
+        } else {
+            ctx.has_state = true;
+            info!(
+                safe = %ctx.safe_hex,
+                itx_id = decoded.internal_tx_id,
+                "persisted SafeLastStatus after setup (crash-safe checkpoint)"
+            );
+        }
+    }
+
+    /// Insert SafeRelevantTransaction and MultisigTransaction + MultisigConfirmation
+    /// rows for an execTransaction event.
+    async fn insert_exec_transaction_rows(
+        &self,
+        decoded: &common::models::internal_tx_decoded::InternalTxDecoded,
+        safe_address: &[u8],
+        ctx: &ProcessingContext,
+    ) {
+        if let Err(e) = insert_relevant_tx(
+            &self.pool,
+            decoded.internal_tx_id,
+            safe_address,
+        )
+        .await
+        {
+            warn!(
+                safe = %ctx.safe_hex,
+                itx_id = decoded.internal_tx_id,
+                error = %e,
+                "failed to insert SafeRelevantTransaction"
+            );
+        }
+
+        // Insert MultisigTransaction + MultisigConfirmation rows
+        let chain_id_u64: u64 = self.chain_id.parse().unwrap_or(1);
+        if let Err(e) = insert_multisig_tx(
+            &self.pool,
+            decoded,
+            &ctx.state,
+            chain_id_u64,
+        )
+        .await
+        {
+            warn!(
+                safe = %ctx.safe_hex,
+                itx_id = decoded.internal_tx_id,
+                error = %e,
+                "failed to insert MultisigTransaction"
+            );
+        }
+    }
+
+    /// Persist the final SafeLastStatus after all decoded txs have been processed.
+    async fn persist_final_state(
+        &self,
+        ctx: &ProcessingContext,
+        current_status: &Option<common::models::safe_last_status::SafeLastStatus>,
+        status_repo: &SafeLastStatusRepo<'_>,
+    ) -> Result<(), AppError> {
+        let is_new = current_status.is_none();
+        let new_status = safe_last_status_from_state(&ctx.state, ctx.last_state_change_itx_id);
+        info!(
+            safe = %ctx.safe_hex,
+            last_itx_id = ctx.last_state_change_itx_id,
+            is_new,
+            "UPSERTING SafeLastStatus"
+        );
+        status_repo.upsert(&new_status).await?;
+
+        info!(
+            safe = %ctx.safe_hex,
+            processed = ctx.processed,
+            nonce = ctx.state.nonce,
+            owners = ctx.state.owners.len(),
+            threshold = ctx.state.threshold,
+            master_copy = %format!("0x{}", hex::encode(ctx.state.master_copy.as_slice())),
+            "Safe state updated"
+        );
+        Ok(())
+    }
+
+    /// Emit a SafeCreated or ExecutedMultisigTransaction event after state changes.
+    async fn emit_state_change_event(
+        &self,
+        safe_address: &[u8],
+        ctx: &ProcessingContext,
+        is_new_safe: bool,
+    ) {
+        let Some(ref publisher) = self.event_publisher else { return };
+
+        let addr_hex = format!("0x{}", hex::encode(safe_address));
+
+        // Fetch ethereum_tx_id, block_number, and timestamp from the last
+        // state-changing InternalTx (timestamp used for staleness filter).
+        let itx_meta: Option<(Vec<u8>, i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            "SELECT ethereum_tx_id, block_number, timestamp FROM history_internaltx WHERE id = $1",
+        )
+        .bind(ctx.last_state_change_itx_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+
+        let tx_hash_hex = itx_meta
+            .as_ref()
+            .map(|(h, _, _)| format!("0x{}", hex::encode(h)))
+            .unwrap_or_default();
+        let block_num = itx_meta
+            .as_ref()
+            .map(|(_, b, _)| *b as i64)
+            .unwrap_or(0);
+        let itx_timestamp = itx_meta
+            .as_ref()
+            .map(|(_, _, t)| *t)
+            .unwrap_or_else(chrono::Utc::now);
+
+        let event = if is_new_safe {
+            SafeEvent::SafeCreated {
+                address: addr_hex,
+                tx_hash: tx_hash_hex,
+                block_number: block_num,
+                chain_id: self.chain_id.clone(),
+            }
+        } else {
+            self.build_executed_multisig_event(
+                safe_address,
+                addr_hex,
+                tx_hash_hex,
+            )
+            .await
+        };
+        let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
+        if let Err(e) = publisher.publish_if_recent(&event, itx_timestamp, max_age).await {
+            warn!(error = %e, "failed to publish event");
+        }
+
+        // Note: IncomingEther/OutgoingEther events are emitted directly by the
+        // SafeEventsIndexer (L2) and InternalTxIndexer (L1) at insertion time.
+    }
+
+    /// Build an ExecutedMultisigTransaction event by fetching the most recent
+    /// MultisigTransaction for the Safe.
+    async fn build_executed_multisig_event(
+        &self,
+        safe_address: &[u8],
+        addr_hex: String,
+        tx_hash_hex: String,
+    ) -> SafeEvent {
+        let mtx_meta: Option<(Vec<u8>, Option<bool>)> = sqlx::query_as(
+            "SELECT safe_tx_hash, failed FROM history_multisigtransaction \
+             WHERE safe = $1 ORDER BY nonce DESC LIMIT 1",
+        )
+        .bind(safe_address)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+
+        let safe_tx_hash_hex = mtx_meta
+            .as_ref()
+            .map(|(h, _)| format!("0x{}", hex::encode(h)))
+            .unwrap_or_default();
+        let failed_str = mtx_meta
+            .as_ref()
+            .and_then(|(_, f)| *f)
+            .unwrap_or(false)
+            .to_string();
+
+        SafeEvent::ExecutedMultisigTransaction {
+            address: addr_hex,
+            safe_tx_hash: safe_tx_hash_hex,
+            tx_hash: tx_hash_hex,
+            failed: failed_str,
+            chain_id: self.chain_id.clone(),
+        }
     }
 
     /// Emit a `MODULE_TRANSACTION` event after a successful `insert_module_tx`.

@@ -143,157 +143,114 @@ impl SafeEventsIndexer {
     ) -> Result<(), IndexerError> {
         let topic0 = log.topics.first().map(String::as_str).unwrap_or("");
 
-        // ── Handle ProxyCreation events ──────────────────────────────────────
-        // ProxyCreation events come from factory addresses, not Safe addresses.
-        // When found, we create a SafeContract entry and then fetch + process
-        // the SafeSetup event from the newly created Safe in the same block.
-        // This mirrors Django's SafeEventsIndexer._process_safe_creation_events().
+        // ── Dispatch by event type ───────────────────────────────────────────
         if is_proxy_creation_topic(topic0) {
             return self.handle_proxy_creation(log, block_timestamp, conn).await;
         }
 
-        // Check if this is a SafeReceived event (incoming ether transfer).
-        // SafeReceived does NOT produce an InternalTxDecoded row but DOES produce
-        // an InternalTx with call_type=CALL(0), real sender/value, plus a
-        // SafeRelevantTransaction row. Must be checked before event_to_function_name
-        // which returns None for SafeReceived.
-        let is_safe_received = is_safe_received_event(topic0);
+        if is_safe_received_event(topic0) {
+            return self.handle_safe_received(log, block_timestamp, conn).await;
+        }
 
         let function_name = match Self::event_to_function_name(topic0) {
             Some(name) => name,
-            None if is_safe_received => "SafeReceived", // sentinel, no InternalTxDecoded
             None => {
                 debug!(topic0, "no function_name mapping for event, skipping");
                 return Ok(());
             }
         };
 
-        // Parse block number.
-        let block_number = crate::provider::parse_hex_u64(&log.block_number)
-            .unwrap_or(0) as i32;
+        self.handle_safe_event(log, function_name, block_timestamp, conn).await
+    }
 
-        // Convert hex strings to raw bytes.
-        let tx_hash_bytes = hex_to_bytes(&log.transaction_hash).unwrap_or_default();
-        let safe_addr_bytes = hex_to_bytes(&log.address).unwrap_or_default();
-        let block_hash_bytes = hex_to_bytes(&log.block_hash).unwrap_or_default();
+    /// Handle a `SafeReceived(address indexed sender, uint256 value)` event.
+    ///
+    /// SafeReceived does NOT produce an `InternalTxDecoded` row but DOES produce
+    /// an `InternalTx` with `call_type=CALL(0)`, real sender/value, plus a
+    /// `SafeRelevantTransaction` row. Emits `INCOMING_ETHER` / `OUTGOING_ETHER`
+    /// events when the value is non-zero.
+    ///
+    /// Python: `call_type=CALL(0)`, `_from=sender`, `to=safe_address`, `value=event_value`.
+    async fn handle_safe_received(
+        &self,
+        log: &EthLog,
+        block_timestamp: DateTime<Utc>,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<(), IndexerError> {
+        let parsed = ParsedLog::from_log(log);
 
-        // Use the log_index as trace_address so each event within the same tx
-        // gets its own InternalTx row. Python does: trace_address = str(log_index).
-        // Without this, the UNIQUE(ethereum_tx_id, trace_address) constraint causes
-        // only the first event per tx to be stored, silently dropping the rest.
-        let log_index = crate::provider::parse_hex_u64(&log.log_index).unwrap_or(0);
-        let trace_address = log_index.to_string();
-        let transaction_index = crate::provider::parse_hex_u64(&log.transaction_index)
-            .unwrap_or(0) as i32;
+        upsert_ethereum_block(parsed.block_number, block_timestamp, &parsed.block_hash_bytes, conn).await?;
 
-        // ── 0. Upsert EthereumBlock (minimal row; full data filled by a later pass) ──
-        //    block_id is an FK to history_ethereumblock(number), so we must ensure
-        //    the block row exists before inserting the tx.
-        let parent_hash_placeholder = {
-            // Unique parent_hash per block to satisfy the UNIQUE constraint.
-            let mut ph = vec![0u8; 32];
-            let bn_bytes = block_number.to_be_bytes();
-            ph[..4].copy_from_slice(&bn_bytes);
-            ph
-        };
-        // Site A: minimal stub block — only fix corrupted timestamps, never
-        // overwrite block_hash/parent_hash/gas which may already have real data
-        // from the ERC20 or proxy factory indexers (Sites B/C).
-        sqlx::query(
-            "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
-             VALUES ($1, 0, 0, $2, $3, $4, false)
-             ON CONFLICT (number) DO UPDATE
-                SET timestamp = EXCLUDED.timestamp
-                WHERE history_ethereumblock.timestamp > EXCLUDED.timestamp",
+        let (sender_bytes, value_bd) = decode_safe_received(log);
+        let _: Option<i64> = sqlx::query_scalar(
+            r#"
+            INSERT INTO history_internaltx
+                (ethereum_tx_id, timestamp, block_number, _from, gas, data, "to", value, gas_used, tx_type, call_type, trace_address)
+            VALUES
+                ($1, $2, $3, $4, 50000, '\x', $5, $6, 50000, 0, 0, $7)
+            ON CONFLICT DO NOTHING
+            RETURNING id
+            "#,
         )
-        .bind(block_number)
+        .bind(&parsed.tx_hash_bytes)
         .bind(block_timestamp)
-        .bind(&block_hash_bytes)
-        .bind(&parent_hash_placeholder)
-        .execute(&mut *conn)
+        .bind(parsed.block_number)
+        .bind(&sender_bytes)            // _from = sender
+        .bind(&parsed.safe_addr_bytes)  // to = safe address
+        .bind(&value_bd)                // value = event value
+        .bind(&parsed.trace_address)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
-        // ── 1. EthereumTx row ──
-        // Full EthereumTx row (with _from, to, gas, etc.) is pre-inserted by
-        // tx_enrichment::enrich_tx_hashes() in the index_safe_events handler,
-        // BEFORE this method is called. No stub INSERT needed here.
-        // If the row is somehow missing, InternalTx INSERT will fail with FK
-        // violation — fail loud, not silently wrong.
-
-        // ── 2. Handle SafeReceived (incoming ether) ──────────────────────────────
-        // SafeReceived(address indexed sender, uint256 value)
-        // Python: call_type=CALL(0), _from=sender, to=safe_address, value=event_value
-        //         No InternalTxDecoded. Creates SafeRelevantTransaction.
-        if is_safe_received {
-            let (sender_bytes, value_bd) = decode_safe_received(log);
-            let _: Option<i64> = sqlx::query_scalar(
+        // Create SafeRelevantTransaction for incoming ether transfers
+        // (mirrors Python's `if internal_tx.is_ether_transfer` check)
+        if value_bd != BigDecimal::from(0u64) {
+            let _ = sqlx::query(
                 r#"
-                INSERT INTO history_internaltx
-                    (ethereum_tx_id, timestamp, block_number, _from, gas, data, "to", value, gas_used, tx_type, call_type, trace_address)
-                VALUES
-                    ($1, $2, $3, $4, 50000, '\x', $5, $6, 50000, 0, 0, $7)
+                INSERT INTO history_saferelevanttransaction (ethereum_tx_id, safe, "timestamp")
+                VALUES ($1, $2, $3)
                 ON CONFLICT DO NOTHING
-                RETURNING id
                 "#,
             )
-            .bind(&tx_hash_bytes)
+            .bind(&parsed.tx_hash_bytes)
+            .bind(&parsed.safe_addr_bytes)
             .bind(block_timestamp)
-            .bind(block_number)
-            .bind(&sender_bytes)        // _from = sender
-            .bind(&safe_addr_bytes)     // to = safe address
-            .bind(&value_bd)            // value = event value
-            .bind(&trace_address)
-            .fetch_optional(&mut *conn)
+            .execute(&mut *conn)
             .await
             .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
-
-            // Create SafeRelevantTransaction for incoming ether transfers
-            // (mirrors Python's `if internal_tx.is_ether_transfer` check)
-            if value_bd != BigDecimal::from(0u64) {
-                let _ = sqlx::query(
-                    r#"
-                    INSERT INTO history_saferelevanttransaction (ethereum_tx_id, safe, "timestamp")
-                    VALUES ($1, $2, $3)
-                    ON CONFLICT DO NOTHING
-                    "#,
-                )
-                .bind(&tx_hash_bytes)
-                .bind(&safe_addr_bytes)
-                .bind(block_timestamp)
-                .execute(&mut *conn)
-                .await
-                .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
-            }
-
-            // Emit INCOMING_ETHER event (SafeReceived = ether sent to this Safe)
-            if value_bd != BigDecimal::from(0u64) {
-                if let Some(ref publisher) = self.event_publisher {
-                    let tx_hash_hex = format!("0x{}", hex::encode(&tx_hash_bytes));
-                    let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
-                    let event = SafeEvent::IncomingEther {
-                        address: format!("0x{}", hex::encode(&safe_addr_bytes)),
-                        tx_hash: tx_hash_hex.clone(),
-                        value: value_bd.to_plain_string(),
-                        chain_id: self.chain_id.clone(),
-                    };
-                    let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
-
-                    // Also emit OUTGOING_ETHER for the sender
-                    let event = SafeEvent::OutgoingEther {
-                        address: format!("0x{}", hex::encode(&sender_bytes)),
-                        tx_hash: tx_hash_hex,
-                        value: value_bd.to_plain_string(),
-                        chain_id: self.chain_id.clone(),
-                    };
-                    let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
-                }
-            }
-
-            return Ok(());
         }
 
-        // ── 3. Upsert InternalTx (default: DELEGATE_CALL, value=0) ──────────────
+        // Emit INCOMING_ETHER + OUTGOING_ETHER events for non-zero ether transfers.
+        self.emit_safe_received_ether_events(
+            &parsed.tx_hash_bytes,
+            &parsed.safe_addr_bytes,
+            &sender_bytes,
+            &value_bd,
+            block_timestamp,
+        ).await;
+
+        Ok(())
+    }
+
+    /// Handle a generic Safe event (anything except ProxyCreation and SafeReceived).
+    ///
+    /// Inserts `InternalTx` (DELEGATE_CALL, value=0) + `InternalTxDecoded` rows,
+    /// enriches `EthereumTx._from` with the sender from `additionalInfo`, and
+    /// creates a child `InternalTx` for outgoing ether transfers when the event
+    /// is `execTransaction` with `value > 0` and empty `data`.
+    async fn handle_safe_event(
+        &self,
+        log: &EthLog,
+        function_name: &str,
+        block_timestamp: DateTime<Utc>,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<(), IndexerError> {
+        let parsed = ParsedLog::from_log(log);
+
+        upsert_ethereum_block(parsed.block_number, block_timestamp, &parsed.block_hash_bytes, conn).await?;
+
+        // ── Upsert InternalTx (DELEGATE_CALL, value=0) ──────────────────────
         // trace_address = str(log_index) to match Python behaviour and avoid
         // the UNIQUE(ethereum_tx_id, trace_address) collision when multiple
         // Safe events appear in the same transaction.
@@ -310,12 +267,12 @@ impl SafeEventsIndexer {
             RETURNING id
             "#,
         )
-        .bind(&tx_hash_bytes)
+        .bind(&parsed.tx_hash_bytes)
         .bind(block_timestamp)
-        .bind(block_number)
-        .bind(&safe_addr_bytes)
+        .bind(parsed.block_number)
+        .bind(&parsed.safe_addr_bytes)
         .bind(&null_address)
-        .bind(&trace_address)
+        .bind(&parsed.trace_address)
         .fetch_optional(&mut *conn)
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
@@ -332,94 +289,12 @@ impl SafeEventsIndexer {
             return Ok(());
         };
 
-        // ── 4. Insert InternalTxDecoded ──────────────────────────────────────────
-        let mut args = build_args_json(log);
+        // ── Build and insert InternalTxDecoded ───────────────────────────────
+        let mut args = build_decoded_args(log, function_name);
 
-        // Decode event-specific arguments and merge into the args JSON.
-        // This mirrors Python's SafeEventsIndexer._process_decoded_element()
-        // which extracts named fields (owner, _threshold, _masterCopy, nonce, etc.)
-        // from each event's ABI-encoded data before storing.
-        let event_args = if function_name == "setup" {
-            decode_safe_setup_args(log)
-        } else {
-            decode_event_args(function_name, log)
-        };
-
-        if let Some(extra) = event_args {
-            if let (Some(base), Some(extra_obj)) =
-                (args.as_object_mut(), extra.as_object())
-            {
-                for (k, v) in extra_obj {
-                    base.insert(k.clone(), v.clone());
-                }
-                debug!(
-                    function_name,
-                    keys = ?extra_obj.keys().collect::<Vec<_>>(),
-                    "decoded event args"
-                );
-            }
-        } else {
-            debug!(
-                function_name,
-                tx_hash = %log.transaction_hash,
-                "no event-specific args decoded (raw log data stored)"
-            );
-        }
-
-        // For setup events, look up the master copy (singleton) by reading
-        // the proxy's storage slot 0. This is how Safe proxies store the
-        // implementation address. The SafeSetup event's "initiator" is NOT
-        // the master copy — it's the address that called setup().
-        // Retry up to 3 times — a failed lookup produces a zero masterCopy
-        // that corrupts SafeLastStatus for the lifetime of the Safe.
+        // For setup events, resolve the master copy from the proxy's storage slot 0.
         if function_name == "setup" {
-            let mut mc_resolved = false;
-            for attempt in 0..3u32 {
-                if attempt > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(200 * 2u64.pow(attempt - 1))).await;
-                }
-                match self.client.get_storage_at(&log.address, "0x0").await {
-                    Ok(slot0_hex) => {
-                        if let Some(mc) = extract_address_from_padded_hex(&slot0_hex) {
-                            let is_zero = mc.strip_prefix("0x").unwrap_or(&mc).chars().all(|c| c == '0');
-                            if !is_zero {
-                                if let Some(obj) = args.as_object_mut() {
-                                    obj.insert(
-                                        "masterCopy".to_string(),
-                                        serde_json::Value::String(mc.clone()),
-                                    );
-                                }
-                                debug!(
-                                    master_copy = %mc,
-                                    safe = %log.address,
-                                    "resolved master copy from proxy slot 0"
-                                );
-                                mc_resolved = true;
-                            } else {
-                                debug!(
-                                    safe = %log.address,
-                                    "proxy slot 0 is zero, not setting masterCopy"
-                                );
-                            }
-                        }
-                        break; // RPC succeeded, stop retrying
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            safe = %log.address,
-                            attempt = attempt + 1,
-                            "failed to read proxy slot 0 for master copy, retrying"
-                        );
-                    }
-                }
-            }
-            if !mc_resolved {
-                tracing::warn!(
-                    safe = %log.address,
-                    "could not resolve master copy after 3 attempts — SafeLastStatus will have zero masterCopy"
-                );
-            }
+            self.resolve_master_copy(log, &mut args).await;
         }
 
         sqlx::query(
@@ -432,12 +307,12 @@ impl SafeEventsIndexer {
         .bind(itx_id)
         .bind(function_name)
         .bind(sqlx::types::Json(&args))
-        .bind(&safe_addr_bytes)
+        .bind(&parsed.safe_addr_bytes)
         .execute(&mut *conn)
         .await
         .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
 
-        // ── 4b. Enrich EthereumTx with sender from additionalInfo ────────────────
+        // ── Enrich EthereumTx with sender from additionalInfo ────────────────
         // The sender (msg.sender/executor) is decoded from additionalInfo and stored
         // in args["sender"]. Update the EthereumTx._from field so the API can show
         // the correct executor.
@@ -448,63 +323,184 @@ impl SafeEventsIndexer {
                         "UPDATE history_ethereumtx SET _from = $1 WHERE tx_hash = $2 AND _from = '\\x0000000000000000000000000000000000000000'",
                     )
                     .bind(&sender_bytes)
-                    .bind(&tx_hash_bytes)
+                    .bind(&parsed.tx_hash_bytes)
                     .execute(&mut *conn)
                     .await;
                 }
             }
         }
 
-        // ── 5. Child InternalTx for outgoing ether transfers ─────────────────────
+        // ── Child InternalTx for outgoing ether transfers ────────────────────
         // SafeMultiSigTransaction with value > 0 and empty data simulates an
         // ether transfer. Python creates a child InternalTx with:
         //   call_type=CALL(0), _from=safe, to=args["to"], value=args["value"],
         //   gas=23000, gas_used=23000, trace_address="{log_index},0"
         if function_name == "execTransaction" {
-            if let Some(child) = build_ether_transfer_child(log, &args) {
-                let child_trace = format!("{},0", log_index);
-                let _ = sqlx::query_scalar::<_, i64>(
-                    r#"
-                    INSERT INTO history_internaltx
-                        (ethereum_tx_id, timestamp, block_number, _from, gas, data, "to", value, gas_used, tx_type, call_type, trace_address)
-                    VALUES
-                        ($1, $2, $3, $4, 23000, '\x', $5, $6, 23000, 0, 0, $7)
-                    ON CONFLICT DO NOTHING
-                    RETURNING id
-                    "#,
-                )
-                .bind(&tx_hash_bytes)
-                .bind(block_timestamp)
-                .bind(block_number)
-                .bind(&safe_addr_bytes)       // _from = safe address
-                .bind(&child.to_bytes)        // to = destination
-                .bind(&child.value_bd)        // value = transfer amount
-                .bind(&child_trace)
-                .fetch_optional(&mut *conn)
-                .await
-                .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+            self.handle_ether_transfer_child(
+                log,
+                &args,
+                &parsed,
+                block_timestamp,
+                conn,
+            ).await?;
+        }
 
-                // Emit OUTGOING_ETHER (Safe sending ether) + INCOMING_ETHER (recipient)
-                if let Some(ref publisher) = self.event_publisher {
-                    let tx_hash_hex = format!("0x{}", hex::encode(&tx_hash_bytes));
-                    let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
-                    let event = SafeEvent::OutgoingEther {
-                        address: format!("0x{}", hex::encode(&safe_addr_bytes)),
-                        tx_hash: tx_hash_hex.clone(),
-                        value: child.value_bd.to_plain_string(),
-                        chain_id: self.chain_id.clone(),
-                    };
-                    let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
+        Ok(())
+    }
 
-                    let event = SafeEvent::IncomingEther {
-                        address: format!("0x{}", hex::encode(&child.to_bytes)),
-                        tx_hash: tx_hash_hex,
-                        value: child.value_bd.to_plain_string(),
-                        chain_id: self.chain_id.clone(),
-                    };
-                    let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
+    /// Emit `INCOMING_ETHER` and `OUTGOING_ETHER` events for a `SafeReceived` log
+    /// when the transferred value is non-zero.
+    async fn emit_safe_received_ether_events(
+        &self,
+        tx_hash_bytes: &[u8],
+        safe_addr_bytes: &[u8],
+        sender_bytes: &[u8],
+        value_bd: &BigDecimal,
+        block_timestamp: DateTime<Utc>,
+    ) {
+        if *value_bd == BigDecimal::from(0u64) {
+            return;
+        }
+        let Some(ref publisher) = self.event_publisher else { return };
+
+        let tx_hash_hex = format!("0x{}", hex::encode(tx_hash_bytes));
+        let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
+
+        let event = SafeEvent::IncomingEther {
+            address: format!("0x{}", hex::encode(safe_addr_bytes)),
+            tx_hash: tx_hash_hex.clone(),
+            value: value_bd.to_plain_string(),
+            chain_id: self.chain_id.clone(),
+        };
+        let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
+
+        // Also emit OUTGOING_ETHER for the sender
+        let event = SafeEvent::OutgoingEther {
+            address: format!("0x{}", hex::encode(sender_bytes)),
+            tx_hash: tx_hash_hex,
+            value: value_bd.to_plain_string(),
+            chain_id: self.chain_id.clone(),
+        };
+        let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
+    }
+
+    /// For `setup` events, look up the master copy (singleton) by reading the
+    /// proxy's storage slot 0. This is how Safe proxies store the implementation
+    /// address. The SafeSetup event's "initiator" is NOT the master copy — it's
+    /// the address that called `setup()`.
+    ///
+    /// Retries up to 3 times — a failed lookup produces a zero `masterCopy` that
+    /// corrupts `SafeLastStatus` for the lifetime of the Safe.
+    async fn resolve_master_copy(
+        &self,
+        log: &EthLog,
+        args: &mut serde_json::Value,
+    ) {
+        let mut mc_resolved = false;
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(200 * 2u64.pow(attempt - 1))).await;
+            }
+            match self.client.get_storage_at(&log.address, "0x0").await {
+                Ok(slot0_hex) => {
+                    if let Some(mc) = extract_address_from_padded_hex(&slot0_hex) {
+                        let is_zero = mc.strip_prefix("0x").unwrap_or(&mc).chars().all(|c| c == '0');
+                        if !is_zero {
+                            if let Some(obj) = args.as_object_mut() {
+                                obj.insert(
+                                    "masterCopy".to_string(),
+                                    serde_json::Value::String(mc.clone()),
+                                );
+                            }
+                            debug!(
+                                master_copy = %mc,
+                                safe = %log.address,
+                                "resolved master copy from proxy slot 0"
+                            );
+                            mc_resolved = true;
+                        } else {
+                            debug!(
+                                safe = %log.address,
+                                "proxy slot 0 is zero, not setting masterCopy"
+                            );
+                        }
+                    }
+                    break; // RPC succeeded, stop retrying
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        safe = %log.address,
+                        attempt = attempt + 1,
+                        "failed to read proxy slot 0 for master copy, retrying"
+                    );
                 }
             }
+        }
+        if !mc_resolved {
+            tracing::warn!(
+                safe = %log.address,
+                "could not resolve master copy after 3 attempts — SafeLastStatus will have zero masterCopy"
+            );
+        }
+    }
+
+    /// For `execTransaction` events with `value > 0` and empty `data`, insert a
+    /// child `InternalTx` simulating the outgoing ether transfer, and emit
+    /// `OUTGOING_ETHER` / `INCOMING_ETHER` events.
+    async fn handle_ether_transfer_child(
+        &self,
+        log: &EthLog,
+        args: &serde_json::Value,
+        parsed: &ParsedLog,
+        block_timestamp: DateTime<Utc>,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<(), IndexerError> {
+        let Some(child) = build_ether_transfer_child(log, args) else {
+            return Ok(());
+        };
+
+        let child_trace = format!("{},0", parsed.log_index);
+        let _ = sqlx::query_scalar::<_, i64>(
+            r#"
+            INSERT INTO history_internaltx
+                (ethereum_tx_id, timestamp, block_number, _from, gas, data, "to", value, gas_used, tx_type, call_type, trace_address)
+            VALUES
+                ($1, $2, $3, $4, 23000, '\x', $5, $6, 23000, 0, 0, $7)
+            ON CONFLICT DO NOTHING
+            RETURNING id
+            "#,
+        )
+        .bind(&parsed.tx_hash_bytes)
+        .bind(block_timestamp)
+        .bind(parsed.block_number)
+        .bind(&parsed.safe_addr_bytes)   // _from = safe address
+        .bind(&child.to_bytes)           // to = destination
+        .bind(&child.value_bd)           // value = transfer amount
+        .bind(&child_trace)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+
+        // Emit OUTGOING_ETHER (Safe sending ether) + INCOMING_ETHER (recipient)
+        if let Some(ref publisher) = self.event_publisher {
+            let tx_hash_hex = format!("0x{}", hex::encode(&parsed.tx_hash_bytes));
+            let max_age = chrono::Duration::minutes(common::events::EVENT_MAX_AGE_MINUTES);
+            let event = SafeEvent::OutgoingEther {
+                address: format!("0x{}", hex::encode(&parsed.safe_addr_bytes)),
+                tx_hash: tx_hash_hex.clone(),
+                value: child.value_bd.to_plain_string(),
+                chain_id: self.chain_id.clone(),
+            };
+            let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
+
+            let event = SafeEvent::IncomingEther {
+                address: format!("0x{}", hex::encode(&child.to_bytes)),
+                tx_hash: tx_hash_hex,
+                value: child.value_bd.to_plain_string(),
+                chain_id: self.chain_id.clone(),
+            };
+            let _ = publisher.publish_if_recent(&event, block_timestamp, max_age).await;
         }
 
         Ok(())
@@ -643,6 +639,111 @@ impl SafeEventsIndexer {
 
         Ok(())
     }
+}
+
+/// Common fields parsed from an `EthLog`, shared across event handlers.
+struct ParsedLog {
+    block_number: i32,
+    tx_hash_bytes: Vec<u8>,
+    safe_addr_bytes: Vec<u8>,
+    block_hash_bytes: Vec<u8>,
+    log_index: u64,
+    trace_address: String,
+    #[allow(dead_code)]
+    transaction_index: i32,
+}
+
+impl ParsedLog {
+    fn from_log(log: &EthLog) -> Self {
+        let block_number = crate::provider::parse_hex_u64(&log.block_number).unwrap_or(0) as i32;
+        let tx_hash_bytes = hex_to_bytes(&log.transaction_hash).unwrap_or_default();
+        let safe_addr_bytes = hex_to_bytes(&log.address).unwrap_or_default();
+        let block_hash_bytes = hex_to_bytes(&log.block_hash).unwrap_or_default();
+        let log_index = crate::provider::parse_hex_u64(&log.log_index).unwrap_or(0);
+        let trace_address = log_index.to_string();
+        let transaction_index = crate::provider::parse_hex_u64(&log.transaction_index).unwrap_or(0) as i32;
+        Self {
+            block_number,
+            tx_hash_bytes,
+            safe_addr_bytes,
+            block_hash_bytes,
+            log_index,
+            trace_address,
+            transaction_index,
+        }
+    }
+}
+
+/// Upsert a minimal `history_ethereumblock` row.
+///
+/// Block_id is an FK to `history_ethereumblock(number)`, so we must ensure the
+/// block row exists before inserting any tx. Only fixes corrupted timestamps;
+/// never overwrites `block_hash`/`parent_hash`/`gas` which may already have
+/// real data from the ERC20 or proxy factory indexers.
+async fn upsert_ethereum_block(
+    block_number: i32,
+    block_timestamp: DateTime<Utc>,
+    block_hash_bytes: &[u8],
+    conn: &mut sqlx::PgConnection,
+) -> Result<(), IndexerError> {
+    let parent_hash_placeholder = {
+        let mut ph = vec![0u8; 32];
+        let bn_bytes = block_number.to_be_bytes();
+        ph[..4].copy_from_slice(&bn_bytes);
+        ph
+    };
+    sqlx::query(
+        "INSERT INTO history_ethereumblock (number, gas_limit, gas_used, timestamp, block_hash, parent_hash, confirmed)
+         VALUES ($1, 0, 0, $2, $3, $4, false)
+         ON CONFLICT (number) DO UPDATE
+            SET timestamp = EXCLUDED.timestamp
+            WHERE history_ethereumblock.timestamp > EXCLUDED.timestamp",
+    )
+    .bind(block_number)
+    .bind(block_timestamp)
+    .bind(block_hash_bytes)
+    .bind(&parent_hash_placeholder)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| IndexerError::Database(common::errors::AppError::Database(e)))?;
+    Ok(())
+}
+
+/// Build the decoded JSON arguments for `history_internaltxdecoded.arguments`.
+///
+/// Starts with an empty object, then decodes event-specific arguments and merges
+/// them in. This mirrors Python's `SafeEventsIndexer._process_decoded_element()`
+/// which extracts named fields (owner, _threshold, _masterCopy, nonce, etc.)
+/// from each event's ABI-encoded data before storing.
+fn build_decoded_args(log: &EthLog, function_name: &str) -> serde_json::Value {
+    let mut args = build_args_json(log);
+
+    let event_args = if function_name == "setup" {
+        decode_safe_setup_args(log)
+    } else {
+        decode_event_args(function_name, log)
+    };
+
+    if let Some(extra) = event_args {
+        if let (Some(base), Some(extra_obj)) = (args.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra_obj {
+                base.insert(k.clone(), v.clone());
+            }
+            debug!(
+                function_name,
+                keys = ?extra_obj.keys().collect::<Vec<_>>(),
+                "decoded event args"
+            );
+        }
+    } else {
+        debug!(
+            function_name,
+            tx_hash = %log.transaction_hash,
+            "no event-specific args decoded (raw log data stored)"
+        );
+    }
+
+    args
 }
 
 /// Build the base JSON arguments object for `history_internaltxdecoded.arguments`.
