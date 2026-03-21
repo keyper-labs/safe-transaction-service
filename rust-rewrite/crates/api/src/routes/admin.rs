@@ -995,7 +995,7 @@ pub struct RpcEndpointHealth {
 }
 
 /// Mask an RPC URL to only show the domain part, hiding API keys.
-/// E.g. `https://winter-warmhearted-aura.sonic-mainnet.quiknode.pro/0df2599a...`
+/// E.g. `https://<subdomain>.sonic-mainnet.quiknode.pro/<api-key>`
 /// becomes `quiknode.pro`.
 fn mask_rpc_url(url: &str) -> String {
     // Try to parse host from URL

@@ -17,7 +17,7 @@ Usage:
   python parity_agent.py --suite api,filters,errors
 
   # Custom service URLs
-  python parity_agent.py --python-url https://prod.sonic.keypersafe.xyz --rust-url http://localhost:8000
+  python parity_agent.py --python-url https://your-python-service.example.com --rust-url http://localhost:8000
 
   # Save unified report + compare to baseline
   python parity_agent.py --json --save report.json
@@ -67,8 +67,8 @@ _load_dotenv()
 
 # ── Defaults (from .env or fallback) ─────────────────────────────────────────
 
-PYTHON_BASE = os.environ.get("PYTHON_BASE_URL", "https://prod.sonic.keypersafe.xyz")
-RUST_BASE = os.environ.get("RUST_BASE_URL", "https://prod.sonic-test-rust.keypersafe.xyz")
+PYTHON_BASE = os.environ.get("PYTHON_BASE_URL", "http://localhost:8888")
+RUST_BASE = os.environ.get("RUST_BASE_URL", "http://localhost:8000")
 PYTHON_DSN = os.environ.get("PYTHON_DSN", "")
 RUST_DSN = os.environ.get("RUST_DSN", "")
 

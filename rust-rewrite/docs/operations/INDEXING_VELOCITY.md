@@ -11,7 +11,7 @@
 ## RPC Endpoints (Run 11 — multi-endpoint round-robin)
 | # | Provider | URL | `eth_getLogs` Range Limit | Notes |
 |---|----------|-----|--------------------------|-------|
-| 0 | QuikNode (dedicated) | `winter-warmhearted-aura.sonic-mainnet.quiknode.pro` | **10,000 blocks** | Also 50 req/s rate limit |
+| 0 | QuikNode (dedicated) | `<subdomain>.sonic-mainnet.quiknode.pro` | **10,000 blocks** | Also 50 req/s rate limit |
 | 1 | Sentio (public) | `rpc.sentio.xyz/sonic-mainnet` | **No limit observed** | Replaced dRPC in v0.1.4 |
 | 2 | Sonic Labs (public) | `rpc.soniclabs.com` | **No limit observed** | |
 | 3 | Chainstack (public) | `sonic-mainnet.core.chainstack.com` | **10,000 blocks** | |

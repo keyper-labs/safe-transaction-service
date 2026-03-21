@@ -851,7 +851,7 @@ FROM history_safecontract WHERE address = $1
 
 ## DB Parity Check — Sonic Mainnet (2026-03-12)
 
-Direct PostgreSQL comparison of the Django production DB (`postgres_sonic_migration` on 104.199.5.23) vs the Rust DB (`sonic_rust` on 34.38.61.238). All 21 tables checked. On-chain RPC verification performed for disputed rows.
+Direct PostgreSQL comparison of the Django production DB (`postgres_sonic_migration`) vs the Rust DB (`sonic_rust`). All 21 tables checked. On-chain RPC verification performed for disputed rows.
 
 ### Indexing Status at Time of Check
 

@@ -59,8 +59,8 @@ Two Rust namespaces exist on the DigitalOcean K8s cluster, each with its own dat
 
 | Namespace | DB Host (VPC) | DB Name | Ingress URL |
 |-----------|---------------|---------|-------------|
-| `sonic-test-rust` | `10.73.176.189:5432` | `postgres_sonic-test-rust` | `https://prod.sonic-test-rust.keypersafe.xyz` |
-| `sonic-rust` | `10.73.176.184:5432` | `sonic_rust` | *(no public ingress)* |
+| `sonic-test-rust` | *(VPC internal)* | `postgres_sonic-test-rust` | Set via `RUST_BASE_URL` env var |
+| `sonic-rust` | *(VPC internal)* | `sonic_rust` | *(no public ingress)* |
 
 **VPC-only access**: Both DBs are on private DigitalOcean IPs. To query from local machine, use `kubectl run` with a psql pod, or use the external Google Cloud SQL proxy IPs below.
 
@@ -72,7 +72,7 @@ Two Rust namespaces exist on the DigitalOcean K8s cluster, each with its own dat
 The default `--rust-dsn` points to the `sonic-rust` DB (external IP). To target `sonic-test-rust` instead, use:
 
 ```bash
-python3 scripts/parity_agent.py --rust-url https://prod.sonic-test-rust.keypersafe.xyz
+python3 scripts/parity_agent.py --rust-url https://your-rust-service.example.com
 # For DB suite, use kubectl port-forward or run psql inside the cluster
 ```
 
@@ -195,10 +195,10 @@ python3 scripts/parity_agent.py [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--python-url URL` | `https://prod.sonic.keypersafe.xyz` | Python (Django) service base URL |
-| `--rust-url URL` | `https://prod.sonic-test-rust.keypersafe.xyz` | Rust service base URL |
-| `--python-dsn DSN` | `postgres://...@104.199.5.23:5432/postgres_sonic_migration` | Python PostgreSQL connection string |
-| `--rust-dsn DSN` | `postgres://...@34.38.61.238:5432/sonic_rust` | Rust PostgreSQL connection string |
+| `--python-url URL` | `$PYTHON_BASE_URL` | Python (Django) service base URL |
+| `--rust-url URL` | `$RUST_BASE_URL` | Rust service base URL |
+| `--python-dsn DSN` | `$PYTHON_DSN` | Python PostgreSQL connection string |
+| `--rust-dsn DSN` | `$RUST_DSN` | Rust PostgreSQL connection string |
 | `--suite SUITES` | all | Comma-separated: `api,db,filters,errors,pagination,writes,perf` |
 | `--safe ADDRESS` | *(auto-discover)* | Safe address to test (repeatable) |
 | `--no-discover` | false | Skip auto-discovery, only use `--safe` addresses |
@@ -438,7 +438,7 @@ To add a new skip field, add it to the `SKIP_FIELDS` set in `parity_agent.py`.
 ============================================================
  PARITY AGENT
 ============================================================
-  Python:  https://prod.sonic.keypersafe.xyz
+  Python:  https://your-python-service.example.com
   Rust:    http://localhost:8000
   Suites:  api, filters, errors, pagination, writes, perf
   Both services reachable

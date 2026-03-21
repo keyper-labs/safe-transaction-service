@@ -825,7 +825,7 @@ DEFER:    Phase G-2 (collectibles), G-3 (analytics)
 
 ### 15.1 Run — 2026-03-10 21:20 UTC
 
-**Environment**: Rust service running in `sonic-rust` k8s namespace on GKE, Python service at `prod.sonic.keypersafe.xyz`. Both pointed at Sonic mainnet (chain ID 146).
+**Environment**: Rust service running in `sonic-rust` k8s namespace, Python service on separate deployment. Both pointed at Sonic mainnet (chain ID 146).
 
 **Indexing Status at time of run** (from `history_indexingstatus` DB table, not `/about/indexing/` API):
 
