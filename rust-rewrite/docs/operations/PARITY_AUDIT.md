@@ -890,7 +890,7 @@ Both shard-1 indexers are at chain tip. Shard-0 is catching up (50% Safe Events,
 
 ### 15.4 Cluster Verification — 2026-03-11 (Image 0.2.5, Phases C–F)
 
-**Environment**: Rust API pod `api-6d7cdd4bf8-lh5w9` (image `registry.digitalocean.com/palmera/safe-tx-service-rust:0.2.5`) in `sonic-rust` K8s namespace on GKE. Port-forwarded via `kubectl port-forward svc/api 8000:8000`. 4 worker pods (worker-0 through worker-3). Sonic Mainnet (chain ID 146, L2).
+**Environment**: Rust API pod `api-6d7cdd4bf8-lh5w9` (image `registry.digitalocean.com/palmera/safe-transaction-service-rust:0.2.5`) in `sonic-rust` K8s namespace on GKE. Port-forwarded via `kubectl port-forward svc/api 8000:8000`. 4 worker pods (worker-0 through worker-3). Sonic Mainnet (chain ID 146, L2).
 
 **Test data**: Safe `0xb7ff0d...` (3,231 multisig txs), Safe `0x0b2a31...` (117k module txs), Safe `0x1af8aa...` (2 multisig, 1 transfer).
 
@@ -1208,7 +1208,7 @@ Same root cause as RC-10. The total counts differ because:
 ### 16.3 Deployment Notes
 
 - Docker images must be built with `--platform linux/amd64` for GKE (macOS builds produce ARM images)
-- Use explicit tags (not `:latest`) to avoid k8s image caching: `docker buildx build --platform linux/amd64 -t registry.digitalocean.com/palmera/safe-tx-service-rust:fix-ethtx --push .`
+- Use explicit tags (not `:latest`) to avoid k8s image caching: `docker buildx build --platform linux/amd64 -t registry.digitalocean.com/palmera/safe-transaction-service-rust:fix-ethtx --push .`
 - `imagePullPolicy: Always` is set but `:latest` tag can still be cached at the registry layer
 
 ### 16.4 Summary of All Root Causes

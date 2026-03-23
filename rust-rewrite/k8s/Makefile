@@ -6,7 +6,7 @@
 # ──────────────────────────────────────────────────────────────────────────────
 
 NAMESPACE   := sonic-rust
-IMAGE       := registry.digitalocean.com/palmera/safe-tx-service-rust
+IMAGE       ?= registry.digitalocean.com/palmera/safe-transaction-service-rust
 TAG         := latest
 
 .PHONY: help create-ns deploy-all infra app migrate status logs-api logs-worker restart-api restart-worker build push ship teardown

@@ -13,7 +13,7 @@ spec:
     spec:
       containers:
         - name: migrate
-          image: registry.digitalocean.com/palmera/safe-tx-service-rust:0.1.3
+          image: registry.digitalocean.com/palmera/safe-transaction-service-rust:0.1.0
           command:
             - /bin/sh
             - -c

@@ -9,7 +9,7 @@
 
 NAMESPACE     ?= sonic-rust
 REGISTRY      ?= registry.digitalocean.com/palmera
-IMAGE         ?= $(REGISTRY)/safe-tx-service-rust
+IMAGE         ?= $(REGISTRY)/safe-transaction-service-rust
 TAG           ?= latest
 PYTHON_URL    ?= http://localhost:8888
 RUST_URL      ?= http://localhost:8001
