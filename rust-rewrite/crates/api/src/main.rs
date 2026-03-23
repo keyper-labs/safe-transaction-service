@@ -1,6 +1,5 @@
 use std::net::SocketAddr;
 
-use axum::extract::Request;
 use common::events::EventPublisher;
 use common::logging::init_logging;
 use common::view_cache::ViewCache;

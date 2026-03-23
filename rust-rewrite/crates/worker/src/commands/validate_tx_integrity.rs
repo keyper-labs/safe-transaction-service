@@ -35,6 +35,7 @@ struct PendingTx {
 }
 
 /// A confirmation for a pending transaction.
+#[allow(dead_code)] // fields populated by sqlx::FromRow
 #[derive(Debug, sqlx::FromRow)]
 struct Confirmation {
     owner: Vec<u8>,

@@ -426,7 +426,7 @@ impl ProxyFactoryIndexer {
         proxy_hex: &str,
         block_number: u64,
         block_timestamp: chrono::DateTime<chrono::Utc>,
-        tx_hash_bytes: &[u8],
+        _tx_hash_bytes: &[u8],
     ) {
         use crate::indexers::events::safe_and_proxy_event_topics;
         use crate::indexers::safe_events::SafeEventsIndexer;

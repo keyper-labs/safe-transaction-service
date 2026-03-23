@@ -113,6 +113,7 @@ pub(crate) fn calculate_totp(previous: bool) -> u64 {
 /// - Without `eth_sign`: `keccak256(address_hex + totp_str)`
 /// - With `eth_sign`: `keccak256("\x19Ethereum Signed Message:\n" + len(msg) + msg)`
 ///   where msg = `address_hex + totp_str`
+#[cfg(test)]
 pub(crate) fn delegate_hash(address_hex: &str, eth_sign: bool, previous_totp: bool) -> [u8; 32] {
     use alloy_primitives::keccak256;
 

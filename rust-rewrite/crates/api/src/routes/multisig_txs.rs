@@ -19,7 +19,7 @@ use crate::{
 use common::events::SafeEvent;
 use common::repositories::{
     multisig_confirmation::MultisigConfirmationRepo,
-    multisig_transaction::{MultisigTransactionRepo, MultisigTxQueryFilter, validate_ordering},
+    multisig_transaction::{MultisigTransactionRepo, MultisigTxQueryFilter},
     safe_last_status::SafeLastStatusRepo,
 };
 use common::view_cache::{build_query_key, invalidate_multisig_cache, MULTISIG_TX_CACHE_TAG};
@@ -1229,6 +1229,7 @@ pub async fn delete_multisig_tx(
 
 // ── Estimation endpoint ─────────────────────────────────────────────────────
 
+#[allow(dead_code)] // fields read by serde deserialization
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EstimationRequest {

@@ -23,7 +23,7 @@ use crate::{
 use common::events::SafeEvent;
 use common::repositories::{
     multisig_confirmation::MultisigConfirmationRepo,
-    multisig_transaction::{MultisigTransactionRepo, MultisigTxQueryFilter, validate_ordering},
+    multisig_transaction::{MultisigTransactionRepo, MultisigTxQueryFilter},
 };
 use common::view_cache::{build_query_key, MULTISIG_TX_CACHE_TAG};
 

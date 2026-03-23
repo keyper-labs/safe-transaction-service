@@ -9,7 +9,8 @@ use crate::errors::IndexerError;
 /// Core trait that every blockchain indexer implements.
 ///
 /// Rust 1.75+ supports `async fn` in traits without the `async-trait` crate,
-/// and the workspace `rust-version = "1.81"` means we can use it directly.
+/// and the workspace `rust-version = "1.87"` means we can use it directly.
+#[allow(async_fn_in_trait)] // trait is internal, Send bound not needed
 pub trait EthereumIndexer {
     type Element: Send;
 

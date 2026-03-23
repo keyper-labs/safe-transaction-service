@@ -751,8 +751,10 @@ impl TxProcessorService {
 /// Safe < 1.1.1: `ExecutionFailed(bytes32 txHash)` — topic0 only
 /// Safe >= 1.1.1: `ExecutionFailure(bytes32 txHash, uint256 payment)` — txHash in data (v1.3.0)
 ///   or indexed (v1.4.1)
+#[cfg(test)]
 const EXECUTION_FAILED_TOPIC: &str =
     "0xabfd711ecdd15ae3a6b3ad16ff2e9d81aec026a39d16725ee164be4fbf857a7c";
+#[cfg(test)]
 const EXECUTION_FAILURE_TOPIC: &str =
     "0x23428b18acfb3ea64b08dc0c1d296ea9c09702c09083ca5272e64d115b687d23";
 
@@ -763,6 +765,7 @@ const EXECUTION_FAILURE_TOPIC: &str =
 /// - For Safe >= 1.1.1 (v1.3.0 layout): look for `ExecutionFailure(bytes32, uint256)` where
 ///   `data[0..66]` == safe_tx_hash
 /// - For Safe >= 1.4.1: look for `ExecutionFailure` where `topics[1]` == safe_tx_hash
+#[cfg(test)]
 pub(crate) fn is_failed(logs: &[serde_json::Value], safe_tx_hash: &str) -> bool {
     let safe_tx_hash_lower = safe_tx_hash.to_lowercase();
 
@@ -823,6 +826,7 @@ pub(crate) fn is_failed(logs: &[serde_json::Value], safe_tx_hash: &str) -> bool 
 ///
 /// Mirrors Python's `SafeTxProcessor.is_version_breaking_signatures()`.
 /// Breaking boundaries: V0 -> V1.0.0 (baseGas rename) and V1.0.0/V1.2.x -> V1.3.0 (chainId).
+#[cfg(test)]
 pub(crate) fn is_version_breaking_signatures(old_version: &str, new_version: &str) -> bool {
     use safe_protocol::SafeVersion;
     let old_v = match SafeVersion::from_str(old_version) {

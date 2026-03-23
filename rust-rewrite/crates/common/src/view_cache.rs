@@ -150,11 +150,13 @@ pub async fn invalidate_multisig_cache(view_cache: &ViewCache, safe_address: &st
 }
 
 /// Invalidate cached transfer views for a Safe address.
+#[allow(dead_code)]
 pub(crate) async fn invalidate_transfers_cache(view_cache: &ViewCache, safe_address: &str) {
     view_cache.remove(TRANSFERS_CACHE_TAG, safe_address).await;
 }
 
 /// Invalidate cached module transaction views for a Safe address.
+#[allow(dead_code)]
 pub(crate) async fn invalidate_module_tx_cache(view_cache: &ViewCache, safe_address: &str) {
     view_cache.remove(MODULE_TX_CACHE_TAG, safe_address).await;
 }
@@ -174,8 +176,8 @@ mod tests {
         // We can't construct a ViewCache without a real Redis ConnectionManager,
         // but we can verify the logic via is_enabled's contract:
         // timeout == 0 => disabled.
-        assert_eq!(0u64 > 0, false);
-        assert_eq!(300u64 > 0, true);
+        assert!(!{ 0u64 > 0 });
+        assert!({ 300u64 > 0 });
     }
 
     #[test]

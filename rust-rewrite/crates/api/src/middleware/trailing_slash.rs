@@ -6,6 +6,7 @@ use axum::response::Response;
 /// Middleware that appends a trailing slash to request paths that lack one.
 /// This mirrors Django's `APPEND_SLASH = True` behaviour, which the
 /// Safe client-gateway relies on (it sends requests without trailing slashes).
+#[allow(dead_code)]
 pub async fn append_trailing_slash(mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
 

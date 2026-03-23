@@ -63,6 +63,7 @@ fn transfer_id(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn transfer_row_to_response(
     row: &common::repositories::transfer::TransferRow,
 ) -> TransferResponse {
@@ -186,6 +187,8 @@ pub(crate) async fn batch_load_token_info(
 // ── Transfer query filters ───────────────────────────────────────────────────
 
 /// Query parameters for transfer endpoints, matching Django's TransferListFilter.
+/// Double-underscore field names match Django's query parameter convention.
+#[allow(non_snake_case)]
 #[derive(Deserialize, Default, Debug)]
 pub struct TransferFilters {
     // Pagination
@@ -306,6 +309,7 @@ impl TransferFilters {
 // ── Module transaction query filters ─────────────────────────────────────────
 
 /// Query parameters for module transaction endpoint, matching Django's ModuleTransactionFilter.
+#[allow(non_snake_case)]
 #[derive(Deserialize, Default, Debug)]
 pub struct ModuleTxFilters {
     pub limit: Option<i64>,
@@ -954,7 +958,7 @@ pub async fn all_transactions(
 /// Token info embedded in transfer responses.
 #[derive(Serialize, Clone, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct TokenInfoResponse {
+pub struct TokenInfoResponse {
     #[serde(rename = "type")]
     #[schema(rename = "type")]
     pub token_type: String,

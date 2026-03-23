@@ -279,8 +279,10 @@ impl<'a> SafeLastStatusRepo<'a> {
 
 // SQL strings used by the repository — exposed as constants so tests can
 // assert the correct operator is used without a live database connection.
+#[cfg(test)]
 const ADDRESSES_FOR_OWNER_SQL: &str =
     "WHERE owners @> ARRAY[$1::bytea]";
+#[cfg(test)]
 const ADDRESSES_FOR_MODULE_SQL: &str =
     "WHERE enabled_modules @> ARRAY[$1::bytea]";
 

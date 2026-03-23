@@ -76,6 +76,7 @@ pub fn to_checksum_hex(bytes: &[u8]) -> String {
 
 /// Check if an address string is a valid checksummed Ethereum address.
 /// Returns true only if it matches EIP-55 checksum.
+#[allow(dead_code)]
 pub fn is_checksum_address(s: &str) -> bool {
     match parse_address(s) {
         Ok(bytes) => to_checksum_hex(&bytes) == s,

@@ -194,6 +194,7 @@ impl RpcClient {
     }
 
     /// Pick the next URL via round-robin.
+    #[cfg(test)]
     fn next_url(&self) -> &str {
         let idx = self.id.load(Ordering::Relaxed) as usize % self.urls.len();
         &self.urls[idx]

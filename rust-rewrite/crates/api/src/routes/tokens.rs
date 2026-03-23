@@ -41,6 +41,7 @@ fn token_to_response(t: &common::models::token::Token, logo_base_uri: Option<&st
 }
 
 /// Query parameters for GET /api/v1/tokens/
+#[allow(non_snake_case)]
 #[derive(Debug, Deserialize, Default)]
 pub struct TokenListParams {
     pub name: Option<String>,

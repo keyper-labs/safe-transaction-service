@@ -293,6 +293,7 @@ pub fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
 /// For events where v1.3.0 and v1.4.1 differ only in indexed-ness, the v1.3.0
 /// layout is tried first; if `decode_raw_log` fails (because the param is in
 /// topics instead of data), the v1.4.1 variant is tried as a fallback.
+#[allow(dead_code)] // used in safe_events tests
 pub(crate) fn decode_log(log: &EthLog) -> Option<DecodedEvent> {
     // Bring v1.4.1 variants into scope under V141 aliases.
     use v141::AddedOwner as AddedOwnerV141;

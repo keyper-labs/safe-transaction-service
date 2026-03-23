@@ -890,7 +890,7 @@ pub(crate) fn decode_safe_setup_args(log: &EthLog) -> Option<serde_json::Value> 
     // Use string conversion to safely handle U256 → u64 (threshold is always small).
     let threshold: u64 = decoded.threshold.to_string().parse().unwrap_or(0);
 
-    let mut result = serde_json::json!({
+    let result = serde_json::json!({
         "_owners": owners,
         "_threshold": threshold,
         "fallbackHandler": checksum_addr(decoded.fallbackHandler.as_slice()),

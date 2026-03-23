@@ -23,6 +23,7 @@ impl ApiError {
         Self(StatusCode::BAD_REQUEST, msg.into())
     }
 
+    #[allow(dead_code)]
     pub fn unprocessable(msg: impl Into<String>) -> Self {
         Self(StatusCode::UNPROCESSABLE_ENTITY, msg.into())
     }

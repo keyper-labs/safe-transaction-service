@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use sqlx::types::BigDecimal;
@@ -10,7 +10,7 @@ use common::types::saturating_i32;
 use crate::{
     block_range::BlockRangeConfig,
     errors::IndexerError,
-    provider::{block_to_hex, FilterTrace, RpcClient},
+    provider::{FilterTrace, RpcClient},
 };
 
 /// Known Safe function selectors (first 4 bytes of keccak256 of the signature).
